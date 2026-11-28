@@ -201,6 +201,18 @@ class TaskAckRegistry:
             self._futures.pop(task_id, None)
             raise
         except TimeoutError:
+            # 3.13 unified asyncio.TimeoutError (the deadline signal)
+            # with builtin TimeoutError (the seam's typed transport
+            # failure, reconstructed by _on_failed): on 3.10 they were
+            # distinct classes and this handler matched only the
+            # deadline. The future's state discriminates — wait_for
+            # CANCELS it on deadline expiry; a terminal failure leaves
+            # it done-with-exception.
+            if future.done() and not future.cancelled():
+                # the task failed terminally with a typed transient —
+                # the exception crossed the ack seam; the documented
+                # contract re-raises it unchanged
+                raise
             self._futures.pop(task_id, None)
             cancel = getattr(self._scheduler, "cancel", None)
             # best-effort: queued tasks die now instead of delivering a

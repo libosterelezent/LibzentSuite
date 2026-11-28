@@ -615,6 +615,29 @@ class TransientTypingAcrossAckSeamTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(future, 1.0)
         self.assertIn("gateway hung", str(ctx.exception))
 
+    async def test_transport_timeout_crosses_the_seam_not_the_deadline(self) -> None:
+        """REGRESSION (the 3.13 alias unification): a terminal transport
+        TimeoutError (error_kind across the ack seam) must re-raise as
+        TimeoutError from wait_for_task — NOT land in the deadline
+        handler as SchedulerError with a spurious task cancel. On 3.10
+        asyncio.TimeoutError was a distinct class; the unified alias
+        collapsed the distinction and this test pins the discriminator."""
+        bus = EventBus()
+        registry = TaskAckRegistry(bus)
+        pending = asyncio.create_task(registry.wait_for_task(31, 5.0))
+        await asyncio.sleep(0)  # the waiter registers its future first
+        await bus.publish(
+            TaskFailed(
+                account="alpha",
+                task_id=31,
+                error="TimeoutError: gateway hung",
+                error_kind="TimeoutError",
+            )
+        )
+        with self.assertRaises(TimeoutError) as ctx:
+            await asyncio.wait_for(pending, 1.0)
+        self.assertIn("gateway hung", str(ctx.exception))
+
     async def test_server_rate_limit_stays_retried_invisible(self) -> None:
         """The scheduler always retries ServerRateLimit at least once; when
         it finally goes terminal it stays an OPAQUE SchedulerError here

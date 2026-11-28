@@ -439,7 +439,7 @@ The live Discord client is the better.py-self fork, adopted fully
   tests; CI gates it on 3.13 on Windows — the interpreter the root
   ``.python-version`` pin selects; ``uv run`` enforces it by recreating
   the environment on the pin (a direct pytest from another venv
-  bypasses it), other versions stay supported but ungated. Never
+  bypasses it); versions below 3.13 are no longer supported. Never
   weaken a test to reach green.
 - The project is platform-independent: no platform-only modules, and
   one suite that runs green on Linux and on native Windows — CI gates
