@@ -6,7 +6,7 @@
 
 ### Test Suite (hard requirement — merge blocked until green)
 
-- **Total tests**: [N] passed, [N] skipped, [N] xfailed on CI (`unittest (3.10)`)
+- **Total tests**: [N] passed, [N] skipped, [N] xfailed on CI (``unittest (3.13)``)
 - **Suite status**: [✅ GREEN / ❌ RED — link to the run]
 - **Local verification**: [N] narrow tests passed locally before push
 
