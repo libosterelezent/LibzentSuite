@@ -435,12 +435,12 @@ The live Discord client is the better.py-self fork, adopted fully
   plugin-data store → database), every step fault-tolerant.
 - Tests are deterministic: injected clocks, in-memory databases, the
   simulator adapter. No real credentials or network in routine tests.
-  Focused suites first, then adjacent, then the full suite (~1,715
-  tests; CI gates it on 3.13 on Windows — the interpreter the root
-  ``.python-version`` pin selects; ``uv run`` enforces it by recreating
-  the environment on the pin (a direct pytest from another venv
-  bypasses it); versions below 3.13 are no longer supported. Never
-  weaken a test to reach green.
+  Focused suites first, then adjacent, then the full suite (~1,716
+  tests; CI gates it on 3.13 on Windows; the root ``.python-version``
+  pin is uv's DEFAULT selection — ``UV_PYTHON`` or ``uv run --python``
+  override it, so the local gate requires 3.13 explicitly. Versions
+  below 3.13 are no longer supported). Never weaken a test to reach
+  green.
 - The project is platform-independent: no platform-only modules, and
   one suite that runs green on Linux and on native Windows — CI gates
   the Windows leg (the owner's platform); Linux stays supported. Tests

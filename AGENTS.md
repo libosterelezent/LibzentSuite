@@ -68,12 +68,13 @@ Keep the rules high-level. When a detail is needed, read the file that owns it (
 - **Never touch the real `state/` directory** from tests or scripts. It holds the live databases and the credentials key. Tests use disposable storage and clean up only what their own run created.
 - Cover failure paths, cancellation, duplicate calls, and races. For stateful operations, assert both the result and what was persisted.
 - Run narrow tests first, then the adjacent suites, then the full
-  suite. The one gated interpreter is Python 3.13 — CI and the local
-  gate both run it, and the root `.python-version` pin selects it for
-  uv (uv run recreates the project environment on the pin; 3.10
-  retired 2026-11-28: past its upstream EOL, its lock branch
-  accumulating advisories no fixed release could reach). Keep every
-  change 3.13-clean for dependencies, typing, and stdlib APIs.
+  suite. The one gated interpreter is Python 3.13 — CI runs it and
+  the local gate REQUIRES it. The root `.python-version` pin is uv's
+  DEFAULT selection (UV_PYTHON or `uv run --python` override it),
+  not enforcement — run the gate on 3.13 explicitly. 3.10 retired
+  2026-11-28: past its upstream EOL, its lock branch accumulating
+  advisories no fixed release could reach. Keep every change
+  3.13-clean for dependencies, typing, and stdlib APIs.
 - Never weaken a test to get green. Fix the cause, or document a pre-existing failure with evidence.
 - Coverage measures production code only. The coverage floor only rises.
 - Report exactly what you ran and what you didn't. Never claim a check passed unless it did.
