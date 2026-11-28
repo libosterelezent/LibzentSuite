@@ -24,6 +24,14 @@ nothing can ship until that hold is lifted; see
   <3.11 resolution branch carried a 17-CVE filelock advisory wave no
   fixed release could reach); the floor bump collapses the lock to a
   single clean resolution and deletes the interim audit exception.
+- The coverage floor rises 76% -> 80% (branch): the operator-tooling
+  scope correction (bench harnesses and the live probe join the
+  live-debugging omission — production code only is measured, per the
+  2026-11-17 precedent), `gen_knowledgebase` gains its AST-scan smoke
+  test (it stays measured), and the `GlobalSendLane` gets its own
+  deterministic suite (13.2% -> 89.3%: pass-through, spacing, jitter
+  stamps, priority ordering, pause/resume, drain, cancellation).
+  Total branch coverage: 80.9%.
 - The `expect` primitive (client-capability Track B): a send-coupled
   reactive window on the plugin services surface —
   `async with ctx.services.expect(check, timeout) as window:` enters

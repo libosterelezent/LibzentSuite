@@ -173,11 +173,11 @@ omit = [
 ]
 branch = true
 
-[tool.coverage.report]
-# floor set just under the first full measured level (77.0% branch
-# coverage, 2026-11-15); raise it as coverage grows — never lower it
-# without recording why
-fail_under = 76.0
+# floor raised with the coverage campaign of 2026-11-29: the scope
+# correction (operator tooling out), gen_knowledgebase measured, and
+# the lane suite lifted the branch total to 80.9% - raise it as
+# coverage grows, never lower it without recording why
+fail_under = 80.0
 precision = 1
 show_missing = false
 skip_covered = true
