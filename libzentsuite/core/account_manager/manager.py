@@ -71,7 +71,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from ..errors import AccountError, CredentialsError, SchedulerError
@@ -182,7 +182,7 @@ def _looks_like_auth_error(exc: BaseException) -> bool:
     return False
 
 
-class AccountStatus(str, Enum):
+class AccountStatus(StrEnum):
     """Lifecycle states of one account's connection."""
 
     CREATED = "created"
@@ -369,6 +369,7 @@ class AccountManager:
         profile_store: Any = None,  # account-owned plugin profiles (P3)
         lifecycle: Any = None,
         account_plugins: Any = None,
+        access: Any = None,
     ) -> None:
         """``limiter`` (optional) enriches details() with effective rate data;
         ``supervisor_tick`` is the supervisor's poll granularity in seconds;
@@ -387,6 +388,9 @@ class AccountManager:
         account_plugins table rows decide which plugins an account runs
         (ProfileManager no longer does). Unwired stacks degrade to ZERO
         attached plugins (fail-closed), never to "all plugins".
+        ``access`` (optional AccessManager) records each account's
+        Discord user id on its access row at connect (the per-account
+        admin gate); None on unwired stacks skips the recording.
 
         The constructor does NO repository I/O — persisted accounts are
         restored by awaiting :meth:`load` (the bootstrap does, right after
@@ -396,6 +400,7 @@ class AccountManager:
         self._logger = logger or logging.getLogger("libzent.accounts")
         self._accounts_repo = accounts_repo
         self._plugin_manager = plugin_manager
+        self._access = access
 
         # never consults it anymore (direct account→plugin assignments).
         self._scheduler = scheduler
@@ -1451,7 +1456,7 @@ class AccountManager:
                     self._background.add(inner)
                     inner.add_done_callback(self._reap_background)
                     await asyncio.wait_for(asyncio.shield(inner), timeout=5.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self._logger.error(
                     "plugin deactivation timed out for %s (continuing teardown)", name
                 )
@@ -1469,7 +1474,7 @@ class AccountManager:
                     self._background.add(disconnecting)
                     disconnecting.add_done_callback(self._reap_background)
                     await asyncio.wait_for(asyncio.shield(disconnecting), timeout=10.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     self._logger.error("client disconnect timed out for %s (force-reaping)", name)
                     force: Any = getattr(client, "_cancel_run_task", None)
                     if callable(force):
@@ -1482,7 +1487,7 @@ class AccountManager:
             if supervisor is not None:
                 try:
                     await asyncio.wait_for(asyncio.shield(supervisor), timeout=1.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     supervisor.cancel()
                     await asyncio.wait({supervisor}, timeout=1.0)  # bounded reap
                     if not supervisor.done():
@@ -1993,9 +1998,7 @@ class AccountManager:
         if name not in getattr(self, "_accounts", {name: None}):
             return  # removed mid-connect: never resurrect its access row
         try:
-            from ..plugin_manager.commands import COMMAND_HUB
-
-            access = COMMAND_HUB.access
+            access = self._access
             if access is not None:
                 await access.set_account_user_id(name, user_id)
         except Exception as exc:

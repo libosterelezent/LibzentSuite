@@ -7,7 +7,7 @@ version = "0.0.0"
 description = "Game-agnostic, multi-account Discord flow-orchestration framework"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 authors = [
     { name = "libosterelezent" },
 ]
@@ -28,9 +28,6 @@ classifiers = [
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Communications :: Chat",
@@ -114,7 +111,7 @@ dev = [
 # and formatting for this repository (one canonical config; no competing
 # Black/isort/pyflakes setups).
 exclude = ["knowledgebase","docs"]
-target-version = "py310"
+target-version = "py313"
 line-length = 100
 
 [tool.ruff.lint]
@@ -128,7 +125,7 @@ select = [
     "F",    # pyflakes (supersedes the CI pyflakes step)
     "W",    # pycodestyle warnings
     "I",    # isort — import sorting
-    "UP",   # pyupgrade — target Python 3.10+
+    "UP",   # pyupgrade - target Python 3.13+
     "B",    # flake8-bugbear — likely bugs
     "SIM",  # flake8-simplify
     "C4",   # flake8-comprehensions
@@ -205,7 +202,7 @@ timeout_method = "thread"
 [tool.pyright]
 include = ["libzentsuite"]
 exclude = ["dump", "**/__pycache__", ".venv"]
-pythonVersion = "3.10"
+pythonVersion = "3.13"
 typeCheckingMode = "basic"
 # flet is the optional [ui] extra — absent from the dev environment,
 # same per-module exception mypy had

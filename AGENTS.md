@@ -36,7 +36,7 @@ Keep the rules high-level. When a detail is needed, read the file that owns it (
 
 ## 4. Types and data
 
-- The baseline is **Python 3.10**. Annotate new and changed code fully.
+- The baseline is **Python 3.13**. Annotate new and changed code fully.
 - Prefer precise types to `Any`. Contain `Any` at dynamic boundaries and validate before data enters the domain.
 - Treat external input (JSON, HTTP payloads, env values, plugin manifests) as untrusted until validated. A `cast` is not validation.
 - Model absence as `T | None`. Use dataclasses, enums, or `TypedDict` for stable shapes. Keep plain dicts at serialization boundaries.
@@ -47,7 +47,7 @@ Keep the rules high-level. When a detail is needed, read the file that owns it (
 - **Agent rules and binding contracts** live only in `AGENTS.md` and `docs/architecture/`. Don't put coding rules, agent instructions, or lint policy in `docs/` or `knowledgebase/`.
 - **`docs/`** is the user-facing guide: installation, running the suite from the CLI and the UI, environment variables, commands, and plugin-author references. Keep it current with every feature or command change. It describes the code; when they disagree, the code wins.
 
-- **Platform note:** the project is platform-independent — no platform-only modules, and one suite that runs green on Linux and native Windows. CI runs it on Windows (the owner's platform) on 3.10; the suite stays green on Linux; keep both statements true.
+- **Platform note:** the project is platform-independent — no platform-only modules, and one suite that runs green on Linux and native Windows. CI runs it on Windows (the owner's platform) on 3.13; the suite stays green on Linux; keep both statements true.
 - **`knowledgebase/`** is local-only and append-only. Don't rewrite existing entries. Correct an earlier statement with a dated addendum. Record facts and decisions, never new rules.
 - **`dump/`** holds retired code. Leave it alone.
 - Public classes, functions, and subsystems get a docstring covering their contract. Add an append-only knowledgebase reference for them.
@@ -68,11 +68,13 @@ Keep the rules high-level. When a detail is needed, read the file that owns it (
 - **Never touch the real `state/` directory** from tests or scripts. It holds the live databases and the credentials key. Tests use disposable storage and clean up only what their own run created.
 - Cover failure paths, cancellation, duplicate calls, and races. For stateful operations, assert both the result and what was persisted.
 - Run narrow tests first, then the adjacent suites, then the full
-  suite. The one gated interpreter is Python 3.10 — CI and the local
-  gate both run it (the local 3.13 leg was retired 2026-11-25 as
-  duplicated effort; CI never had it), so keep every change 3.10-clean
-  for dependencies, typing, and stdlib APIs; other interpreters stay
-  supported but ungated.
+  suite. The one gated interpreter is Python 3.13 — CI runs it and
+  the local gate REQUIRES it. The root `.python-version` pin is uv's
+  DEFAULT selection (UV_PYTHON or `uv run --python` override it),
+  not enforcement — run the gate on 3.13 explicitly. 3.10 retired
+  2026-11-28: past its upstream EOL, its lock branch accumulating
+  advisories no fixed release could reach. Keep every change
+  3.13-clean for dependencies, typing, and stdlib APIs.
 - Never weaken a test to get green. Fix the cause, or document a pre-existing failure with evidence.
 - Coverage measures production code only. The coverage floor only rises.
 - Report exactly what you ran and what you didn't. Never claim a check passed unless it did.

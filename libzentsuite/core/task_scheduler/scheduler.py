@@ -488,7 +488,7 @@ class TaskScheduler:
                     # awaited: an owner failure surfaces HERE and its exception
                     # is retrieved, never leaked to the gc warning hook
                     await asyncio.wait_for(asyncio.shield(in_flight), timeout=30.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     # 30s join budget exhausted while the owner still drains:
                     # returning "success" here would let the caller close the
                     # database under a live teardown — fail loudly instead
@@ -1349,7 +1349,7 @@ class TaskScheduler:
                         started_mono=started_mono,
                     )
                     return
-                except (asyncio.TimeoutError, TimeoutError):
+                except TimeoutError:
                     # TERMINAL, never retried: a timed-out sender may already
                     # have the request on the wire (cancelling the wait
                     # cannot un-send it), so an automatic retry would

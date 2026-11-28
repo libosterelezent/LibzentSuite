@@ -28,7 +28,7 @@ orchestration. Plugins stay independent of the interface layer.
 **1,715 tests green, CI green, pyright ZERO** (equality ratchet at
 `.github/pyright-baseline`). The project is platform-independent: one
 suite, no platform-only modules, green on Linux and native Windows.
-CI runs it on Windows (the owner's platform) on 3.10; the local gate
+suite. CI runs it on Windows (the owner's platform) on 3.13; the local
 (`scripts/preflight.sh`, bash) proves the fast checks on any machine.
 pytest + xdist owns the runner (`-n auto --dist loadscope`); mypy
 retired with both its trees at ZERO, its pyproject section removed.
@@ -112,4 +112,5 @@ structure is tested and waiting.
 | Sync groups + fleet | 2026-11-14 | Workspace unification (`core/workspace/`) |
 | COMMANDS/CommandSpec/ArgSpec facade | 2026-11-15 | Cog declarations (the convergence) |
 | RemoteControl mention bridge + hub machinery | 2026-11-15 | The retirement wing (`dump/`) |
+| SelfCommandHub (the lean command seam holder) | 2026-11-28 | Direct wiring (access injection; library cogs own commands) |
 | Legacy template profiles | 2026-11-16 | Account-owned instances (the v15 fold) |

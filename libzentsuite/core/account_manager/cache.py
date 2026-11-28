@@ -358,7 +358,7 @@ async def resolve_dm_channel(
             channel_id = int(
                 await asyncio.wait_for(client.open_dm(user_id), timeout=_OPEN_DM_TIMEOUT_S)
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             raise ConnectionError(
                 f"account {account!r}: opening a DM with {user_id} timed "
                 f"out after {_OPEN_DM_TIMEOUT_S:.0f}s"

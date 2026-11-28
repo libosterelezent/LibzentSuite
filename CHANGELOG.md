@@ -17,6 +17,13 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
+- The project requires and pins Python 3.13, enforced by the root
+  `.python-version` and provisioned by every CI job — one interpreter,
+  locally and remotely, by construction. 3.10 retired the same day it
+  was pinned (its October 2026 EOL had already passed, and the lock's
+  <3.11 resolution branch carried a 17-CVE filelock advisory wave no
+  fixed release could reach); the floor bump collapses the lock to a
+  single clean resolution and deletes the interim audit exception.
 - The `expect` primitive (client-capability Track B): a send-coupled
   reactive window on the plugin services surface —
   `async with ctx.services.expect(check, timeout) as window:` enters
@@ -51,6 +58,16 @@ nothing can ship until that hold is lifted; see
   authorizations carried over from plans or summaries.
 
 ### Removed
+- The self-command hub (`core.plugin_manager.commands`): `COMMAND_HUB`,
+  `SelfCommandHub`, and its process-global seams. Command registration
+  is the library's cog surface (COG declarations hosted per
+  (account, plugin)) — the framework holds no command machinery of its
+  own. The account manager's access seam is direct constructor
+  injection (`AccountManager(access=...)`, wired by the bootstrap); the
+  simulator runner's hub save/restore dance and the test package's
+  seam-isolation wrapper went with it (the leakage class they guarded
+  is structurally impossible without the global). The file lives on in
+  `dump/fragments/commands_hub_seam_holder.py`.
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed

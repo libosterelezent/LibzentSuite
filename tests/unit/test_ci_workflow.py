@@ -4,7 +4,7 @@ The CI workflow's contracts that nothing online enforces.
 ``.github/workflows/tests.yml`` is read as data. What is pinned here:
 
 * the check name. master's ruleset requires it BY NAME
-  (``unittest (3.10)``): a renamed leg never reports, and every pull
+  (``unittest (3.13)``): a renamed leg never reports, and every pull
   request to master then waits on a check that does not exist.
 * the leg runs on Windows, the owner's platform, under bash.
 * one step per name, and no bare ``python3``. A duplicated step ran pyright
@@ -33,8 +33,8 @@ RULESET_BRANCH = "master"
 
 
 #: The interpreter CI runs (the declared minimum; the pyproject
-#: trove classifiers still list 3.10-3.13 for the library itself).
-CI_PYTHON = "3.10"
+#: classifiers match it).
+CI_PYTHON = "3.13"
 
 #: A mirror of master's ruleset (``required_status_checks``). Re-verify it
 #: against the live one with ``LZ_CHECK_RULESET=1`` whenever either side

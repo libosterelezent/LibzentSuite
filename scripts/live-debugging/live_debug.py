@@ -2121,7 +2121,7 @@ async def phase_simulation(h: Harness) -> None:
         )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=SCENARIO_BUDGET_S)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+        except (TimeoutError, asyncio.CancelledError):
             # timeout OR operator interruption: either way the child is
             # killed and reaped before the exception propagates — an
             # unreaped simulator process outlives the cancelled phase
@@ -2143,7 +2143,7 @@ async def phase_simulation(h: Harness) -> None:
             expectation="exit 0 with a passing summary",
             actual=f"exit={returncode} last line={summary_line!r}",
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         h.expect(
             False,
             what="main.py --sim export_basic respects its budget",
@@ -2165,7 +2165,7 @@ async def phase_simulation(h: Harness) -> None:
             expectation="scenario reports its send failures, not a vacuous pass",
             actual=f"{len(override_failures)} failure(s): {override_failures[:2]}",
         )
-    except asyncio.TimeoutError:
+    except TimeoutError:
         h.expect(
             False,
             what="production-dir override respects its budget",
@@ -2384,7 +2384,7 @@ async def run_pass(
             phase_start = time.monotonic()
             try:
                 await asyncio.wait_for(phase.run(harness), timeout=300.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 harness.report(
                     severity="critical",
                     summary=f"phase {phase.name!r} exceeded the 300s budget",

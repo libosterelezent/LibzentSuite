@@ -64,7 +64,7 @@ chmod 600 .env                        # POSIX — see the platform note below
 ```
 
 You need Git and [uv](https://docs.astral.sh/uv/) on `PATH` (the Discord client
-fork is a git dependency) and Python 3.10–3.13. A runtime-only install can
+fork is a git dependency) and Python 3.13. A runtime-only install can
 also use `pip install -r requirements.txt`.
 
 Dependency versions are pinned by `uv.lock` (the universal resolution
@@ -75,7 +75,7 @@ dependency group, which `uv sync --frozen` installs.
 
 
 > **Platforms** — the project is platform-independent: no platform-only modules, and one suite that runs green on every OS. CI runs it on Windows
-> (3.10) under bash; the preflight (`scripts/preflight.sh`, ruff + pyright) runs locally in seconds. Seven capability-bound
+> (3.13) under bash; the preflight (`scripts/preflight.sh`, ruff + pyright) runs locally in seconds. Seven capability-bound
 > tests skip with their reason (POSIX permission bits, symlinks without
 > Developer Mode). The commands below write `python3` for an ACTIVATED
 > project environment — `uv sync` installs it but does not activate it,
@@ -165,8 +165,8 @@ The framework itself ships with **no bundled plugins** — `plugins/` can
 stay empty and everything still boots (the loader simply discovers zero
 plugins). Plugins are self-describing packages: a `PluginBase` subclass
 with metadata, a `Setting` manifest, lifecycle hooks, optional declared
-self-commands (`COMMANDS` with the `ArgSpec` argument grammar) and
-optional chain declarations (`EMITS` / `FOLLOWS`).
+self-command COGs (the library's command classes) and optional chain
+declarations (`EMITS` / `FOLLOWS`).
 
 **The plugin development guide is
 [`knowledgebase/PLUGIN_SYSTEM.md`](knowledgebase/PLUGIN_SYSTEM.md)**
@@ -288,7 +288,7 @@ config/                global settings, rate policies, account files
 main.py                entrypoint
 ```
 
-Dependencies: Python ≥ 3.10; direct runtime constraints live in
+Dependencies: Python ≥ 3.13; direct runtime constraints live in
 `pyproject.toml`, with the exact pinned resolution in `uv.lock`
 (`requirements.txt` is the generated pip-compat export). Live mode
 additionally needs the user-account client fork `better.py-self`
