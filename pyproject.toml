@@ -151,23 +151,26 @@ docstring-code-format = true
 
 [tool.coverage.run]
 # the production tree only — tests measure the shipped code, not
-# themselves; main.py is the interactive entry point (never imported
-# by the suite) so it stays out of the measured set
+# themselves; the console entry point (``libzentsuite/__main__.py``) is
+# the interactive surface, never imported by the suite
 source = [
-    "core",
-    "adapters",
-    "database",
-    "interfaces",
-    "plugins",
-    "benchmark",
-    "parsers",
-    "scripts"
+    "libzentsuite",
+    "scripts",
+    "plugins"
 ]
 # operator-only tooling stays OUT of the product floor: the live-debugging
 # harness (2,060 lines) is a supervised diagnostic tool with its own test
 # file, not shipped surface — measuring it diluted the floor 76.8 -> 75.5
-# without a product meaning (2026-11-17; the floor itself is unchanged)
-omit = ["scripts/live-debugging/*"]
+# without a product meaning (2026-11-17; the floor itself is unchanged).
+# The bench harnesses and the live rate-header probe joined it 2026-11-29:
+# operator tools, not product — gen_knowledgebase STAYS measured (it has
+# contracts and a smoke test).
+omit = [
+    "scripts/live-debugging/*",
+    "scripts/bench_db.py",
+    "scripts/bench_hot.py",
+    "scripts/probe_rate_headers.py",
+]
 branch = true
 
 [tool.coverage.report]
