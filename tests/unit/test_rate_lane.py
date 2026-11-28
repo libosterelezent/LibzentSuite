@@ -149,8 +149,9 @@ class GlobalSendLaneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.lane.grants, 1)
         self.assertGreaterEqual(waited, 0.0)
         # the waiter held at a poll pass while paused: the hold time
-        # accumulated (the field existed but was never exercised)
-        self.assertGreaterEqual(h.lane.held_off_seconds, 0.0)
+        # accumulated (the field existed but was never exercised) -
+        # exactly one poll advance of 2.0s before the resume wake
+        self.assertAlmostEqual(h.lane.held_off_seconds, 2.0, places=5)
 
     async def test_disable_drains_parked_waiters(self) -> None:
         h = GatedHarness()

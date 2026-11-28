@@ -173,6 +173,8 @@ omit = [
 ]
 branch = true
 
+[tool.coverage.report]
+
 # floor raised with the coverage campaign of 2026-11-29: the scope
 # correction (operator tooling out), gen_knowledgebase measured, and
 # the lane suite lifted the branch total to 80.9% - raise it as
