@@ -45,7 +45,33 @@ jobs:
       - name: pip-audit the locked environment
         # discord-py-self (the git fork) is not on PyPI and is reported
         # as skipped — auditing it is inherently out of pip-audit's reach.
-        run: uv run --frozen pip-audit --skip-editable
+        #
+        # filelock 4.1.0 rides the lock's <3.11 branch (pulled by
+        # pip-audit's own cachecontrol[filecache] in the DEV group — never
+        # in the --no-dev requirements.txt, never runtime) and carries the
+        # 2026-11-28 advisory wave below; every fixed release (4.2.1+)
+        # requires Python>=3.11, so the 3.10 environment has NO fixable
+        # version. Ignored HERE, dev-scope-only, until filelock ships a
+        # 3.10-compatible fix — remove this list the day it does.
+        run: |
+          uv run --frozen pip-audit --skip-editable \
+            --ignore-vuln CVE-2026-112906 \
+            --ignore-vuln CVE-2026-112907 \
+            --ignore-vuln CVE-2026-112908 \
+            --ignore-vuln CVE-2026-112909 \
+            --ignore-vuln CVE-2026-112910 \
+            --ignore-vuln CVE-2026-112911 \
+            --ignore-vuln CVE-2026-112912 \
+            --ignore-vuln CVE-2026-112913 \
+            --ignore-vuln CVE-2026-112914 \
+            --ignore-vuln CVE-2026-112915 \
+            --ignore-vuln CVE-2026-112934 \
+            --ignore-vuln CVE-2026-112935 \
+            --ignore-vuln CVE-2026-112937 \
+            --ignore-vuln CVE-2026-112938 \
+            --ignore-vuln CVE-2026-112939 \
+            --ignore-vuln CVE-2026-112940 \
+            --ignore-vuln CVE-2026-112941
 
   static-security:
     name: Bandit (production tree, medium+)
