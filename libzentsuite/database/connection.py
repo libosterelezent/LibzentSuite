@@ -158,7 +158,7 @@ class _TaskGuard:
         try:
             await asyncio.wait_for(self._lock.acquire(), timeout)
             return True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return False
 
     def release(self) -> None:

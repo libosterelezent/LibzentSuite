@@ -774,7 +774,7 @@ class PluginManager:
             return
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if fence:
                 # teardown proceeds now; the epoch bump makes the
                 # still-running activation abort/undo its remaining

@@ -226,7 +226,7 @@ class PersistQueue:
                 if not outer_cancel_pending():
                     return  # our own wait_for timeout: clean stop
                 raise
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 with self._lock:
                     self.dropped += len(self._carry) + self._q.qsize()
                 self._drain_counted()

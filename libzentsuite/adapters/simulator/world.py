@@ -30,7 +30,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -118,7 +118,7 @@ def to_discord_message(world: SimWorld, message: WorldMessage) -> DiscordMessage
             if message.reference_message_id
             else None
         ),
-        created_at=datetime.fromtimestamp(message.ts, tz=timezone.utc),
+        created_at=datetime.fromtimestamp(message.ts, tz=UTC),
     )
 
 

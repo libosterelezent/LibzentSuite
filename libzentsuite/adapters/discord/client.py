@@ -893,7 +893,7 @@ class RealDiscordClient:
                         "live client connect aborted by a concurrent stop"
                     )
                 raise AccountError("live client connected without a user (bad token?)")
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await self._cancel_run_task()
             await self._close_library_client()
             raise AccountError(
@@ -1065,7 +1065,7 @@ class RealDiscordClient:
         except asyncio.CancelledError:
             if outer_cancel_pending():
                 raise  # OUR caller was cancelled: never eat it
-        except (asyncio.TimeoutError, Exception):
+        except (TimeoutError, Exception):
             # reap window exhausted: keep a strong ref so the still-running
             # task cannot be garbage-collected mid-flight
             self._zombie_tasks.add(task)
@@ -1489,7 +1489,7 @@ class RealDiscordClient:
         task = asyncio.get_running_loop().create_task(component.click())
         try:
             return await asyncio.wait_for(asyncio.shield(task), CLICK_TIMEOUT_S)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # asyncio.TimeoutError — NOT the bare builtin: on Python 3.10
             # the two only alias on 3.11+, and the bare except let the
             # raw asyncio.TimeoutError escape past the transient

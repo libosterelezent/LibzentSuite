@@ -200,7 +200,7 @@ class TaskAckRegistry:
             # it lingers until a terminal event that may never come
             self._futures.pop(task_id, None)
             raise
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._futures.pop(task_id, None)
             cancel = getattr(self._scheduler, "cancel", None)
             # best-effort: queued tasks die now instead of delivering a
@@ -791,7 +791,7 @@ class AccountPluginServices:
         unsubscribe = self._subscribe_waits(_handler)
         try:
             return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return None
         finally:
             unsubscribe()
@@ -841,7 +841,7 @@ class AccountPluginServices:
                     break
                 try:  # each match restarts the idle window
                     event = await asyncio.wait_for(queue.get(), timeout=idle_timeout)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     break
                 if failure:
                     break  # woken by the failure sentinel, not a match

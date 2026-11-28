@@ -71,7 +71,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from ..errors import AccountError, CredentialsError, SchedulerError
@@ -182,7 +182,7 @@ def _looks_like_auth_error(exc: BaseException) -> bool:
     return False
 
 
-class AccountStatus(str, Enum):
+class AccountStatus(StrEnum):
     """Lifecycle states of one account's connection."""
 
     CREATED = "created"
@@ -1456,7 +1456,7 @@ class AccountManager:
                     self._background.add(inner)
                     inner.add_done_callback(self._reap_background)
                     await asyncio.wait_for(asyncio.shield(inner), timeout=5.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self._logger.error(
                     "plugin deactivation timed out for %s (continuing teardown)", name
                 )
@@ -1474,7 +1474,7 @@ class AccountManager:
                     self._background.add(disconnecting)
                     disconnecting.add_done_callback(self._reap_background)
                     await asyncio.wait_for(asyncio.shield(disconnecting), timeout=10.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     self._logger.error("client disconnect timed out for %s (force-reaping)", name)
                     force: Any = getattr(client, "_cancel_run_task", None)
                     if callable(force):
@@ -1487,7 +1487,7 @@ class AccountManager:
             if supervisor is not None:
                 try:
                     await asyncio.wait_for(asyncio.shield(supervisor), timeout=1.0)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     supervisor.cancel()
                     await asyncio.wait({supervisor}, timeout=1.0)  # bounded reap
                     if not supervisor.done():

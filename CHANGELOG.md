@@ -17,16 +17,13 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
-- The root `.python-version` pins the project interpreter to 3.10 — the
-  gated interpreter, locally and on CI, by construction: uv builds the
-  project environment on the pin (the local `.venv` converted), so every
-  `uv run` — tests, preflight, the fast-edit tooling — matches the runner
-  exactly instead of riding the dev interpreter (a full local suite green
-  on 3.13 certified nothing about 3.10; PR #37's runner legs exposed the
-  split). Every CI job provisions the pinned interpreter now — the
-  audit/build legs rode a 3.11 runner default that uv's only-system
-  mode could not reconcile with the pin. Other interpreters stay
-  supported but ungated.
+- The project requires and pins Python 3.13, enforced by the root
+  `.python-version` and provisioned by every CI job — one interpreter,
+  locally and remotely, by construction. 3.10 retired the same day it
+  was pinned (its October 2026 EOL had already passed, and the lock's
+  <3.11 resolution branch carried a 17-CVE filelock advisory wave no
+  fixed release could reach); the floor bump collapses the lock to a
+  single clean resolution and deletes the interim audit exception.
 - The `expect` primitive (client-capability Track B): a send-coupled
   reactive window on the plugin services surface —
   `async with ctx.services.expect(check, timeout) as window:` enters

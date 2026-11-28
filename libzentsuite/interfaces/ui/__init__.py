@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from typing import Any, TypeAlias
+from typing import Any
 from urllib.request import Request, urlopen
 
 LOG = logging.getLogger("libzent.ui")
@@ -71,7 +71,7 @@ class ApiClient:
 #: a page builder: renders one page's flet controls into the shell. The
 #: flet param/return stay Any because flet is deliberately absent from the
 #: type-check environment (see the mypy override in pyproject.toml).
-PageBuilder: TypeAlias = Callable[[Any, ApiClient], Any]
+type PageBuilder = Callable[[Any, ApiClient], Any]
 
 
 def build_app(client: ApiClient) -> Callable[[Any], None]:

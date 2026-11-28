@@ -331,7 +331,7 @@ class _TerminalTriggerNursery:
                 # not pin it before accounts and database.close() ever
                 # run. The budget cancels the shield, not the reap.
                 await asyncio.wait_for(asyncio.shield(reap), timeout=5.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 if not reap.done():
                     ROOT_LOGGER.warning(
                         "terminal trigger reap exceeded the 5s join budget; "
@@ -1018,7 +1018,7 @@ async def _assemble(
             try:
                 await asyncio.wait_for(cooldown_resync_stop_evt.wait(), timeout=30.0)
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             try:
                 await cooldowns.resync()
