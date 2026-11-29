@@ -1644,6 +1644,151 @@ class RealDiscordClient:
             out.append(convert_message(msg, dm=self._is_dm_channel(getattr(msg, "channel", None))))
         return out
 
+    # ---------------------------------------------------- Track A lifecycle
+    async def _lifecycle_target(self, channel_id: int, message_id: int) -> Any:
+        """The id-only PartialMessage a lifecycle action acts on.
+
+        No fetch: the partial carries just the ids (exactly like the
+        reaction path — ``channel.get_partial_message``). Falls back to a
+        resolved message for channel types without a partial factory.
+        Raises TargetGone when the channel is not in the account's cache.
+        """
+        client = self._require_client()
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            raise TargetGone(self._account, f"channel {channel_id} not in cache")
+        partial = getattr(channel, "get_partial_message", None)
+        if callable(partial):
+            return partial(int(message_id))
+        return await self._resolve_message(channel_id, int(message_id))
+
+    async def edit_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Edit a message's content; returns the edited message's rich DTO."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            edited = await target.edit(content=str(content))
+            return convert_message(edited, dm=self._is_dm_channel(edited.channel))
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def delete_message(self, channel_id: int, message_id: int) -> None:
+        """Delete a message."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            await target.delete()
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def reply_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Reply to a message; returns the new message's rich DTO."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            sent = await target.reply(str(content))
+            return convert_message(sent, dm=self._is_dm_channel(getattr(sent, "channel", None)))
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def forward_message(
+        self, channel_id: int, message_id: int, target_channel_id: int
+    ) -> Any:
+        """Forward a message to another channel; returns the forward's DTO."""
+        try:
+            client = self._require_client()
+            destination = client.get_channel(int(target_channel_id))
+            if destination is None:
+                raise TargetGone(self._account, f"channel {target_channel_id} not in cache")
+            target = await self._lifecycle_target(channel_id, message_id)
+            sent = await target.forward(destination)
+            return convert_message(sent, dm=self._is_dm_channel(getattr(sent, "channel", None)))
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def ack_message(self, channel_id: int, message_id: int) -> None:
+        """Ack one message (read-state realism)."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            await target.ack()
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def ack_channel(self, channel_id: int) -> None:
+        """Ack the channel's newest message (no-op when it has none).
+
+        Implemented as a single-message ack rather than ``Client.bulk_ack``:
+        the bulk route keys on the connection's private read-state map, while
+        the partial-message ack produces the same read-state effect through
+        public surface only.
+        """
+        client = self._require_client()
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            raise TargetGone(self._account, f"channel {channel_id} not in cache")
+        last_id = getattr(channel, "last_message_id", None)
+        if last_id is None:
+            return  # nothing ever landed: nothing to ack
+        partial: Any = getattr(channel, "get_partial_message", None)
+        if not callable(partial):
+            raise TargetGone(self._account, f"channel {channel_id} has no message surface")
+        try:
+            ack_target: Any = partial(int(last_id))
+            await ack_target.ack()
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def remove_reaction(self, channel_id: int, message_id: int, emoji: str) -> None:
+        """Remove this account's own reaction from a message."""
+        try:
+            client = self._require_client()
+            target = await self._lifecycle_target(channel_id, message_id)
+            await target.remove_reaction(emoji, client.user)
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        """The user's profile (raw library ``UserProfile``); None when
+        Discord refuses (unknown user, no shared guild)."""
+        try:
+            return await self._require_client().fetch_user_profile(int(user_id))
+        except Exception as exc:
+            if type(exc).__name__ in ("NotFound", "Forbidden"):
+                return None
+            raise
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        """The user's mutual friends (raw library ``User`` objects); None
+        when the user cannot be resolved, [] when there are none (or
+        Discord refuses the social view)."""
+        user = await self.fetch_user(int(user_id))
+        if user is None:
+            return None
+        try:
+            return list(await user.fetch_mutual_friends())
+        except Exception as exc:
+            if type(exc).__name__ in ("NotFound", "Forbidden"):
+                return []
+            raise
+
     # ---------------------------------------------------------- observability
     @property
     def latency_ms(self) -> float | None:

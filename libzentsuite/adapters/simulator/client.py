@@ -74,6 +74,9 @@ class SimClient:
         self.open_dm_calls: list[int] = []
         #: button clicks performed (observable for capability tests)
         self.button_clicks: list[tuple[int, str]] = []
+        #: per-account read state (channel_id -> last acked message id;
+        # observable for read-state realism tests)
+        self.acked: dict[int, int] = {}
 
     # -------------------------------------------------------------- lifecycle
     async def connect(self) -> None:
@@ -259,6 +262,117 @@ class SimClient:
         ]
         matches.sort(key=lambda m: m.id, reverse=True)
         return [self._world._to_dto(m) for m in matches[: int(limit)]]
+
+    # -------------------------------------------------- Track A lifecycle
+    def _world_message(self, channel_id: int, message_id: int) -> Any:
+        """A known message in the channel, TargetGone when it is gone."""
+        for message in self._world.history.get(channel_id, []):
+            if message.id == message_id:
+                return message
+        raise TargetGone("", f"message {message_id} not in channel {channel_id}")
+
+    async def edit_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Edit a message (the world pushes the edit event to subscribers)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._world_message(channel_id, message_id)
+        edited = self._world.edit_message(message_id, str(content))
+        return self._as_discord_message(edited, dm=edited.dm)
+
+    async def delete_message(self, channel_id: int, message_id: int) -> None:
+        """Delete a message (the world pushes the delete event)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._world_message(channel_id, message_id)
+        self._world.delete_message(message_id)
+
+    async def reply_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Reply: a new message in the same channel referencing the target."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._world_message(channel_id, message_id)
+        replied = self._world.deliver(
+            channel_id,
+            self.user_id,
+            str(content),
+            dm=self._world.dm_channels.get(channel_id, False),
+            reference_message_id=int(message_id),
+        )
+        return self._as_discord_message(replied, dm=replied.dm)
+
+    async def forward_message(
+        self, channel_id: int, message_id: int, target_channel_id: int
+    ) -> Any:
+        """Forward: a plain content copy into the target channel.
+
+        Stand-in fidelity: live forwarding posts an embed-wrapped snapshot;
+        the world has no forward embed, so the sim delivers the raw content.
+        """
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_channel(int(target_channel_id))
+        original = self._world_message(channel_id, message_id)
+        forwarded = self._world.deliver(
+            int(target_channel_id),
+            self.user_id,
+            original.content,
+            dm=self._world.dm_channels.get(int(target_channel_id), False),
+        )
+        return self._as_discord_message(forwarded, dm=forwarded.dm)
+
+    async def ack_message(self, channel_id: int, message_id: int) -> None:
+        """Ack one message (per-account read state, observable in ``acked``)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._world_message(channel_id, message_id)
+        self.acked[int(channel_id)] = int(message_id)
+
+    async def ack_channel(self, channel_id: int) -> None:
+        """Ack the channel's last message (no-op when it has none, like live)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        messages = self._world.history.get(channel_id, [])
+        if messages:
+            self.acked[int(channel_id)] = messages[-1].id
+
+    async def remove_reaction(self, channel_id: int, message_id: int, emoji: str) -> None:
+        """Remove this account's reaction from a message (world.react remove)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        message = self._world_message(channel_id, message_id)
+        self._world.react(self.user_id, message.id, str(emoji), kind="remove")
+
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        """A profile namespace for a known user; None when unknown.
+
+        The namespace mirrors the fork's ``UserProfile`` attribute names
+        (user/bio/premium_type/mutual_guilds/mutual_friends) so sim and
+        live duck-type the same surface.
+        """
+        self._guard_connection()
+        if int(user_id) not in self._world.users:
+            return None
+        name = self._world.users[int(user_id)]
+        return SimpleNamespace(
+            user=SimpleNamespace(id=int(user_id), name=name),
+            bio="",
+            premium_type=None,
+            mutual_guilds=(),
+            mutual_friends=[
+                SimpleNamespace(id=fid, name=self._world.users.get(fid, ""))
+                for fid in self._world.friendships.get(int(user_id), [])
+            ],
+        )
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        """The user's friends as namespaces (None when the user is unknown)."""
+        self._guard_connection()
+        if int(user_id) not in self._world.users:
+            return None
+        return [
+            SimpleNamespace(id=fid, name=self._world.users.get(fid, ""))
+            for fid in self._world.friendships.get(int(user_id), [])
+        ]
 
     # ---------------------------------------------------------- observability
     @property

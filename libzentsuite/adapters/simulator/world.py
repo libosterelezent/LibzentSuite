@@ -184,6 +184,9 @@ class SimWorld:
         #: channel_id -> pinned messages in PIN order (world.pin appends;
         # the sim adapter returns them newest-pinned-first, like the fork)
         self.pins: dict[int, list[WorldMessage]] = {}
+        #: user_id -> friend ids (scenario-seeded friend graph; empty by
+        # default — mutual_friends stands in for the social read)
+        self.friendships: dict[int, list[int]] = {}
         #: observability for consumed one-shot server limits (ts + details)
         self.blocked_sends: list[dict[str, float | int | bool | None]] = []
         #: channel_id -> deletion timestamp (evidence for abort checks)
