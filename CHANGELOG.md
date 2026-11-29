@@ -73,6 +73,17 @@ nothing can ship until that hold is lifted; see
   matching stamp. AGENTS.md 10 tightened to match - no
   equivalent-evidence substitutes for the gate, no
   authorizations carried over from plans or summaries.
+- Track A reads: `search_messages`, `channel_history` and
+  `channel_pins` join the PluginServices surface — server-side reads
+  for parser packs, paced on a new `read` action class (default 2.0 s,
+  own clock per account: a read grant never queues behind the send
+  lane), with read 429s reported to the limiter so the next read
+  waits the cooldown out. Entries are the frozen rich DTO in the
+  library's pagination order (newest-first; history with an `after`
+  cursor pages forward oldest-first). Offline reads raise
+  `ConnectionError` instead of answering a silent empty list. The
+  simulator gains world pin state (pin/unpin with delete cascade)
+  and a guild-scope search stand-in.
 
 ### Removed
 - The self-command hub (`core.plugin_manager.commands`): `COMMAND_HUB`,

@@ -48,11 +48,11 @@ first release.*
 
 `docs/plans/client-capability-adoption.md`. Track B (the `expect`
 primitive — a send-coupled reactive window that subscribes before
-the send, race-free by construction) is shipped: game logic
-expressiveness is unblocked today. Next: Track A reads (search,
-history, pins), then Track A lifecycle (edit, delete, reply,
-forward, ack). Track C (the direct client connection) is already
-shipped.
+the send, race-free by construction) and the Track A reads
+(`search_messages` / `channel_history` / `channel_pins`, paced on
+their own `read` class) are shipped: parser packs can read Discord
+today. Next: Track A lifecycle (edit, delete, reply, forward, ack).
+Track C (the direct client connection) is already shipped.
 
 ### 2 — Overseer + Task Runner (core infrastructure)
 
