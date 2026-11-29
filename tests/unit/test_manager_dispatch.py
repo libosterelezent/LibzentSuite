@@ -14,8 +14,9 @@ Contracts under test (libzentsuite/core/plugin_manager/manager.py):
   cancel and returns immediately when nothing is in flight.
 
 Assertions are state-based (drop counters, the per-account task
-bookkeeping, task outcomes); the one exception is the warning gate,
-observed through a logger double -- no log capture anywhere.
+bookkeeping, task outcomes); the exceptions are the warning gate (a
+logger double) and the quiesce join (a traced asyncio.wait -- a clock
+gap cannot prove a join never happened) -- no log capture anywhere.
 """
 
 from __future__ import annotations
@@ -167,6 +168,53 @@ def message(account: str, message_id: int, content: str) -> MessageReceived:
     )
 
 
+async def await_handler_start(
+    gate: asyncio.Event, which: str, timeout: float = 10.0
+) -> None:
+    """Bounded handler-start wait.
+
+    A plain ``gate.wait()`` hangs the whole test when admission drops
+    the event; the bound turns that hang into a failure that names
+    what never started. 10s is a failure guard, far above any
+    legitimate dispatch start -- not a timing constraint.
+    """
+    try:
+        await asyncio.wait_for(gate.wait(), timeout=timeout)
+    except TimeoutError:
+        raise AssertionError(
+            f"{which} never started within {timeout}s -- admission "
+            "dropped the event or the dispatch path is wedged"
+        ) from None
+
+
+async def quiesce_with_traced_joins(
+    manager: PluginManager, account: str
+) -> list[tuple[frozenset[asyncio.Task[None]], float | None]]:
+    """Await ``_quiesce_dispatch`` with ``asyncio.wait`` traced: every
+    join the bounded wait performs is recorded as ``(task set,
+    timeout)``.
+
+    The empty-in-flight paths assert the trace is EMPTY -- the fast
+    path returns without ever joining, which a clock-read gap cannot
+    prove. The straggler path asserts the join carried the in-flight
+    task and the CONFIGURED grace timeout, so a cancel-before-grace
+    regression fails on the trace before it fails on the outcome.
+    """
+    joins: list[tuple[frozenset[asyncio.Task[None]], float | None]] = []
+    original_wait = asyncio.wait
+
+    async def traced_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+        joins.append((frozenset(fs), kwargs.get("timeout")))
+        return await original_wait(fs, *args, **kwargs)
+
+    asyncio.wait = traced_wait
+    try:
+        await manager._quiesce_dispatch(account)
+    finally:
+        asyncio.wait = original_wait
+    return joins
+
+
 class TestFloodBound(unittest.IsolatedAsyncioTestCase):
     """``_on_message``'s two-tier drop-newest admission."""
 
@@ -207,7 +255,7 @@ class TestFloodBound(unittest.IsolatedAsyncioTestCase):
 
         inst.handle_event = handler
         bus.publish_nowait(message("alpha", 1, "one"))
-        await gates[0].wait()
+        await await_handler_start(gates[0], "the parked handler (message one)")
         return manager, bus, gates, release, delivered, finished
 
     async def test_under_limit_dispatch_proceeds(self) -> None:
@@ -220,14 +268,15 @@ class TestFloodBound(unittest.IsolatedAsyncioTestCase):
             manager.dispatch_stats("alpha"), {"in_flight": 1, "running": 1, "dropped": 0}
         )
         bus.publish_nowait(message("alpha", 2, "two"))
-        await gates[1].wait()
+        await await_handler_start(gates[1], "the second parked handler (message two)")
         self.assertEqual(
             manager.dispatch_stats("alpha"), {"in_flight": 2, "running": 2, "dropped": 0}
         )
         self.assertNotIn("alpha", manager._dispatch_dropped)
         self.assertEqual(delivered, ["one", "two"])
+        tasks = set(manager._pending_by_account["alpha"])  # the two admitted tasks
         release.set()
-        await asyncio.sleep(0.05)  # dispatch tick: the parked handlers unwind
+        await asyncio.gather(*tasks)  # completion is awaited, never slept for
         self.assertEqual(sorted(finished), [1, 2])
         self.assertEqual(
             manager.dispatch_stats("alpha"), {"in_flight": 0, "running": 0, "dropped": 0}
@@ -241,14 +290,14 @@ class TestFloodBound(unittest.IsolatedAsyncioTestCase):
         task is created for it -- drop-newest never kills in-flight work."""
         manager, bus, gates, release, delivered, finished = await self._one_parked_running()
         bus.publish_nowait(message("alpha", 2, "two"))
-        await gates[1].wait()
+        await await_handler_start(gates[1], "the second parked handler (message two)")
         # at the limit: 2 running, backlog 2 (tier 2 needs 8) -- only
         # tier 1 can trip in this state
         self.assertEqual(
             manager.dispatch_stats("alpha"), {"in_flight": 2, "running": 2, "dropped": 0}
         )
         bus.publish_nowait(message("alpha", 3, "three"))
-        await asyncio.sleep(0.05)  # dispatch tick: the third event is checked
+        await bus.drain(timeout=2.0)  # bus delivery is contractual, not a sleep
         self.assertEqual(manager._dispatch_dropped["alpha"], 1)
         self.assertEqual(
             manager.dispatch_stats("alpha"), {"in_flight": 2, "running": 2, "dropped": 1}
@@ -256,8 +305,9 @@ class TestFloodBound(unittest.IsolatedAsyncioTestCase):
         # the dropped event never became a task and never reached a handler
         self.assertEqual(len(manager._pending_by_account["alpha"]), 2)
         self.assertEqual(delivered, ["one", "two"])
+        tasks = set(manager._pending_by_account["alpha"])  # the two admitted tasks
         release.set()
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*tasks)  # completion is awaited, never slept for
         self.assertEqual(sorted(finished), [1, 2])
         self.assertIsNone(manager._pending_by_account.get("alpha"))
 
@@ -270,17 +320,15 @@ class TestFloodBound(unittest.IsolatedAsyncioTestCase):
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
         spy = manager._accounts["alpha"]["spy"].instance  # instant handle_event
-        await asyncio.sleep(0.05)  # settle activation's own bus traffic
-        # Pin the dispatcher to ONE zero-yield slice: the tier-2 window
-        # exists only while created tasks are unscheduled, and the bus's
-        # slice budget (128 events / 4 ms) would otherwise make it
-        # timing-dependent. 9 events is far under the event bound anyway.
-        bus.SLICE_EVENTS = 2**31
-        bus.SLICE_BUDGET_S = float("inf")
+        await bus.drain(timeout=2.0)  # settle activation's own bus traffic, bounded
+        # The burst is submitted DIRECTLY to _on_message with no yield
+        # between calls: the created tasks stay unscheduled for the whole
+        # burst, so the tier-2 window (backlog at 4x the limit, running
+        # == 0) is an explicit synchronous boundary -- no slice budget
+        # to pin and no loop turn to hope for.
         for i in range(1, 10):  # 9 events, no awaits in between
-            bus.publish_nowait(message("alpha", i, f"burst-{i}"))
-        await asyncio.sleep(0)  # one loop turn: the whole burst is checked
-        self.assertEqual(manager._dispatch_dropped["alpha"], 1)
+            manager._on_message(message("alpha", i, f"burst-{i}"))
+        self.assertEqual(manager._dispatch_dropped["alpha"], 1)  # immediate, before any yield
         # nothing STARTED (running 0: tier 1 cannot have tripped) yet the
         # backlog hit 4x the limit: this is the tier-2 drop
         self.assertEqual(
@@ -289,7 +337,8 @@ class TestFloodBound(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("alpha", manager._dispatch_started)
         # the 8 admitted tasks run (instant handlers) and reap; the 9th
         # event was never delivered
-        await asyncio.sleep(0.05)
+        tasks = set(manager._pending_by_account["alpha"])
+        await asyncio.gather(*tasks)  # the admitted tasks complete, deterministically
         self.assertEqual(
             manager.dispatch_stats("alpha"), {"in_flight": 0, "running": 0, "dropped": 1}
         )
@@ -305,16 +354,17 @@ class TestFloodBound(unittest.IsolatedAsyncioTestCase):
             logger=log
         )
         bus.publish_nowait(message("alpha", 2, "two"))
-        await gates[1].wait()
+        await await_handler_start(gates[1], "the second parked handler (message two)")
         for i in range(101, 152):  # 51 more events against the full bound
             bus.publish_nowait(message("alpha", i, f"flood-{i}"))
-        await asyncio.sleep(0.05)  # dispatch tick: the burst is checked
+        await bus.drain(timeout=2.0)  # the whole burst is delivered, contractually
         self.assertEqual(manager._dispatch_dropped["alpha"], 51)
         self.assertEqual(len(delivered), 2)  # only the two pre-flood events were delivered
         flood = [w for w in log.warnings if str(w[0]).startswith("dispatch queue full")]
         self.assertEqual([w[-1] for w in flood], [1, 50])
+        tasks = set(manager._pending_by_account["alpha"])  # the two admitted tasks
         release.set()
-        await asyncio.sleep(0.05)
+        await asyncio.gather(*tasks)  # completion is awaited, never slept for
         self.assertEqual(sorted(finished), [1, 2])
         self.assertEqual(
             manager.dispatch_stats("alpha"), {"in_flight": 0, "running": 0, "dropped": 51}
@@ -331,15 +381,17 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
     async def test_no_tasks_returns_immediately(self) -> None:
         """Nothing in flight: the join returns without waiting out the
         grace. The grace is left at 1.0s for this path (nothing has to
-        trigger): a waited join would cost a full second, so an
-        immediate return is unmistakable."""
+        trigger): a waited join would cost a full second, and the traced
+        asyncio.wait proves no join EVER ran -- a clock gap alone can
+        false-pass."""
         manager, _, _ = make_manager(dispatch_grace_s=1.0, dispatch_inflight_limit=2)
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
         loop = asyncio.get_running_loop()
         t0 = loop.time()
-        await manager._quiesce_dispatch("alpha")
+        joins = await quiesce_with_traced_joins(manager, "alpha")
         self.assertLess(loop.time() - t0, 0.5)  # half the grace: no wait happened
+        self.assertEqual(joins, [])  # the fast path returns WITHOUT joining
         self.assertNotIn("alpha", manager._pending_by_account)
         self.assertEqual(
             manager.dispatch_stats("alpha"), {"in_flight": 0, "running": 0, "dropped": 0}
@@ -350,7 +402,8 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
         the same way. The production flow reaps finished tasks before
         any observer can see them (the done callback pops the set), so
         this transient state is constructed directly: a completed task
-        added to the account's set."""
+        added to the account's set. The traced asyncio.wait proves the
+        join never ran at all."""
         manager, _, _ = make_manager(dispatch_grace_s=1.0, dispatch_inflight_limit=2)
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
@@ -359,39 +412,49 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
         await finished
         manager._pending_by_account.setdefault("alpha", set()).add(finished)
         t0 = loop.time()
-        await manager._quiesce_dispatch("alpha")
+        joins = await quiesce_with_traced_joins(manager, "alpha")
         self.assertLess(loop.time() - t0, 0.5)  # did not wait out the grace
+        self.assertEqual(joins, [])  # a done task never triggers the join either
         # quiesce leaves done-task bookkeeping to the reaper: untouched
         self.assertEqual(manager._pending_by_account["alpha"], {finished})
 
     async def test_fast_path_joins_handlers_within_grace(self) -> None:
         """Handlers finishing inside the grace are joined, never
-        cancelled: their writes land and the tasks complete normally."""
+        cancelled: their writes land and the tasks complete normally.
+        SEPARATE release gates make the all-handlers contract observable:
+        after one handler finishes the join stays pending -- a join that
+        waited for only ONE task would return early and miss the other."""
         manager, bus, _ = make_manager(dispatch_grace_s=0.1, dispatch_inflight_limit=2)
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
         inst = manager._accounts["alpha"]["spy"].instance
         gates = [asyncio.Event() for _ in range(2)]
-        release = asyncio.Event()
+        releases = [asyncio.Event() for _ in range(2)]  # one per handler
         landed: list[int] = []
         order = 0
 
         async def handler(ctx: Any, event: Any) -> None:
             nonlocal order
-            gates[order].set()
+            idx = order
             order += 1
-            await release.wait()  # parked: deterministic, no grace race
+            gates[idx].set()
+            await releases[idx].wait()  # parked: deterministic, no grace race
             landed.append(event.message_id)
 
         inst.handle_event = handler
         bus.publish_nowait(message("alpha", 1, "one"))
-        await gates[0].wait()
+        await await_handler_start(gates[0], "the first parked handler (message one)")
         bus.publish_nowait(message("alpha", 2, "two"))
-        await gates[1].wait()
+        await await_handler_start(gates[1], "the second parked handler (message two)")
         tasks = set(manager._pending_by_account["alpha"])
         self.assertEqual(len(tasks), 2)
-        release.set()  # both handlers finish inside the grace join
-        await manager._quiesce_dispatch("alpha")
+        quiescing = asyncio.create_task(manager._quiesce_dispatch("alpha"))
+        await asyncio.sleep(0)  # the join reaches its wait (both handlers parked)
+        releases[0].set()  # handler one finishes INSIDE the grace
+        await asyncio.sleep(0)  # the completion lands; the join may react
+        self.assertFalse(quiescing.done())  # still joining: handler two is parked
+        releases[1].set()  # handler two finishes too
+        await quiescing  # the join returns: both handlers joined within the grace
         self.assertEqual(sorted(landed), [1, 2])  # both ran to completion
         for task in tasks:
             self.assertTrue(task.done())
@@ -403,27 +466,38 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
     async def test_straggler_cancelled_and_reaped_after_grace(self) -> None:
         """A handler that outlives the grace is cancelled and reaped: the
         join returns bounded (never the handler's own runtime) and the
-        straggler's writes never land."""
+        straggler's writes never land. The handler parks on an Event
+        (only the cancel can end it), and the traced join proves the
+        CONFIGURED grace was waited on the in-flight task BEFORE the
+        cancellation -- a cancel-immediately regression shows up in the
+        trace before it shows up in the outcome."""
         manager, bus, _ = make_manager(dispatch_grace_s=0.1, dispatch_inflight_limit=2)
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
         inst = manager._accounts["alpha"]["spy"].instance
         started = asyncio.Event()
+        parked = asyncio.Event()  # never set: only the cancel ends the handler
         ghost_writes: list[str] = []
 
         async def handler(ctx: Any, event: Any) -> None:
             started.set()
-            await asyncio.sleep(10.0)  # outlives the grace by 100x
+            await parked.wait()  # parks past any grace
             ghost_writes.append("ghost-row")  # must never land
 
         inst.handle_event = handler
         bus.publish_nowait(message("alpha", 1, "one"))
-        await started.wait()
+        await await_handler_start(started, "the straggler handler (message one)")
         task = next(iter(manager._pending_by_account["alpha"]))
         loop = asyncio.get_running_loop()
         t0 = loop.time()
-        await manager._quiesce_dispatch("alpha")
+        joins = await quiesce_with_traced_joins(manager, "alpha")
         self.assertLess(loop.time() - t0, 1.0)  # 10x the grace: bounded
+        # the join received the in-flight task and the CONFIGURED grace
+        # (both joins: the grace join and the post-cancel re-reap)
+        self.assertEqual(len(joins), 2)
+        for join_tasks, join_timeout in joins:
+            self.assertEqual(join_tasks, {task})
+            self.assertEqual(join_timeout, manager._dispatch_grace_s)
         self.assertTrue(task.cancelled())  # cancelled, not joined
         self.assertEqual(ghost_writes, [])
         await asyncio.sleep(0.05)  # the done-callback reap
@@ -457,7 +531,7 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
 
         inst.handle_event = handler
         bus.publish_nowait(message("alpha", 1, "one"))
-        await started.wait()
+        await await_handler_start(started, "the surviving handler (message one)")
         task = next(iter(manager._pending_by_account["alpha"]))
         loop = asyncio.get_running_loop()
         t0 = loop.time()

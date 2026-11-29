@@ -203,15 +203,28 @@ class FakeProfileRepo:
 
 
 class FakeBindingRepo:
-    """account_plugins stand-in: a bindings() reader."""
+    """account_plugins stand-in: a bindings() reader.
 
-    def __init__(self, bindings: dict[str, str | None]) -> None:
+    ``bindings`` is the default mapping served for every account;
+    ``per_account`` overrides specific accounts so two accounts can
+    hold DIFFERENT bindings -- a same-map-for-everyone double cannot
+    tell an account-scoped read from a global one.
+    """
+
+    def __init__(
+        self,
+        bindings: Mapping[str, str | None],
+        per_account: Mapping[str, Mapping[str, str | None]] | None = None,
+    ) -> None:
         self._bindings = dict(bindings)
+        self._per_account = {a: dict(b) for a, b in (per_account or {}).items()}
         self.broken = False
 
     async def bindings(self, account: str) -> dict[str, str | None]:
         if self.broken:
             raise RuntimeError("binding read failed")
+        if account in self._per_account:
+            return dict(self._per_account[account])
         return dict(self._bindings)
 
 
@@ -376,11 +389,27 @@ class TestReloadValidation(_TempPluginDirTestCase):
         source = self.plugin_dir / "spy" / "__init__.py"
         good = source.read_text()
         source.write_text("def broken(:\n")
+        # trace the rescan so the test can TELL a scan failure from an
+        # unknown-name rejection (the message check below does the rest)
+        scans: list[int] = []
+        orig_discover = manager._loader.discover
+
+        def traced_discover() -> Any:
+            scans.append(1)
+            return orig_discover()
+
+        loader_seam: Any = manager._loader
+        loader_seam.discover = traced_discover
         try:
-            with self.assertRaises(PluginError):
+            with self.assertRaises(PluginError) as caught:
                 await manager.reload_plugin("nope")  # unknown name, broken tree
         finally:
             source.write_text(good)
+        # the raise came FROM THE SCAN: the message names the import
+        # failure, not the unknown name, and the rescan ran exactly once
+        self.assertIn("error importing plugin", str(caught.exception))
+        self.assertNotIn("unknown plugin", str(caught.exception))
+        self.assertEqual(len(scans), 1)
         self.assertIn("spy", manager.names())  # the loader records survived
 
     async def test_reload_of_vanished_plugin_restores_record_and_runtime(self) -> None:
@@ -436,7 +465,7 @@ class TestReloadChoreography(_TempPluginDirTestCase):
         self.assertEqual(new_a.settings["greeting"], "hi")
         # and the replacement receives events again (alpha-scoped only)
         bus.publish_nowait(message("alpha", 1, "hi"))
-        await asyncio.sleep(0.05)
+        await bus.drain(timeout=2.0)  # bus delivery is contractual, not a sleep
         self.assertEqual(len(new_a.instance.seen), 1)
         self.assertEqual(new_b.instance.seen, [])
 
@@ -588,7 +617,25 @@ class TestReloadChoreography(_TempPluginDirTestCase):
         bus.publish_nowait(message("alpha", 1, "x"))
         await started.wait()
         reloading = asyncio.create_task(manager.reload_plugin("spy"))
-        await quiesce_entered.wait()  # the reload reached its quiesce join
+        # bounded: a reload that finishes WITHOUT quiescing fails here
+        # with a diagnostic instead of hanging on quiesce_entered.wait()
+        quiesce_task = asyncio.create_task(quiesce_entered.wait())
+        done, _ = await asyncio.wait(
+            {quiesce_task, reloading}, timeout=10.0, return_when=asyncio.FIRST_COMPLETED
+        )
+        quiesce_task.cancel()  # the watcher is obsolete now; never leaks
+        with contextlib.suppress(asyncio.CancelledError):
+            await quiesce_task
+        if reloading in done:
+            self.fail(
+                "reload_plugin finished without quiescing dispatch -- the "
+                "in-flight handler was never joined"
+            )
+        self.assertIn(
+            quiesce_task,
+            done,
+            "neither quiesce nor reload completion within 10s -- the reload is wedged",
+        )
         self.assertFalse(reloading.done())  # parked on the in-flight handler
         release.set()
         out = await reloading
@@ -962,6 +1009,7 @@ class TestSetEnabledBranches(unittest.IsolatedAsyncioTestCase):
 
         await manager.set_enabled("alpha", "spy", False)  # inactive: no on_disable
         await manager.set_enabled("alpha", "spy", True)  # stopped: no activation
+        self.assertIs(repo.states[("alpha", "spy")], True)  # the enable PERSISTED
         await manager.set_enabled("alpha", "spy", True)  # already enabled: no-op
         await manager.set_enabled("alpha", "spy", False)  # disabled again, still quiet
         await manager.set_enabled("alpha", "spy", False)  # already disabled: no-op
@@ -1006,26 +1054,36 @@ class TestRefreshSettings(unittest.IsolatedAsyncioTestCase):
         profiles = FakeProfileRepo()
         bindings = FakeBindingRepo({"spy": "pro"})
         manager, _, _ = make_manager(repo=FakeRepo(db=FakeDb(profiles, bindings)))
-        await manager.attach_account("alpha", allowed={"spy"})
+        await manager.attach_account("alpha", allowed={"spy", "echo"})
         await manager.attach_account("beta", allowed={"spy"})
         return manager, profiles
 
     async def test_refresh_scopes_to_account_and_plugin(self) -> None:
         manager, profiles = await self._attached()
         alpha_rt = manager._accounts["alpha"]["spy"]
+        alpha_echo = manager._accounts["alpha"]["echo"]  # the SECOND plugin on alpha
         beta_rt = manager._accounts["beta"]["spy"]
         self.assertEqual(alpha_rt.settings["greeting"], "hi")  # binding dangled
+        spy_live = manager.live_settings("alpha", "spy")
+        echo_live = manager.live_settings("alpha", "echo")
+        echo_before = dict(echo_live)
 
         # the profile record appears after attach (a profile edit)
         profiles.records[("spy", "pro")] = SimpleNamespace(settings={"greeting": "profile-hi"})
 
         self.assertEqual(await manager.refresh_settings("alpha", "spy"), 1)
         self.assertEqual(alpha_rt.settings["greeting"], "profile-hi")
+        # the SAME dict object, not just equal content: refresh re-resolves
+        # IN PLACE, so every context holding the live view keeps it
+        self.assertIs(manager.live_settings("alpha", "spy"), spy_live)
+        # the un-targeted runtime on the same account is untouched
+        self.assertIs(manager.live_settings("alpha", "echo"), echo_live)
+        self.assertEqual(echo_live, echo_before)
         self.assertEqual(beta_rt.settings["greeting"], "hi")  # out of scope
 
         self.assertEqual(await manager.refresh_settings("beta", None), 1)  # alpha skipped
         self.assertEqual(beta_rt.settings["greeting"], "profile-hi")
-        self.assertEqual(await manager.refresh_settings(), 2)  # every live runtime
+        self.assertEqual(await manager.refresh_settings(), 3)  # every live runtime
         self.assertEqual(await manager.refresh_settings("alpha", "nope"), 0)  # no targets
 
     async def test_refresh_failure_keeps_previous_values(self) -> None:
@@ -1129,7 +1187,11 @@ class TestDispatchInternals(unittest.IsolatedAsyncioTestCase):
         # the bus routes only the four message types here; the filter is
         # the handler's own contract, so it is driven directly
         manager._on_message(PluginEnabledChanged(account="alpha", plugin="spy", enabled=True))
-        await asyncio.sleep(0.05)
+        # the call is synchronous: whatever it admitted exists the
+        # moment it returned -- checked immediately, not after a sleep
+        self.assertEqual(manager._pending_by_account, {})
+        self.assertEqual(manager._dispatch_dropped, {})
+        await asyncio.sleep(0)  # a loop turn: a wrongly-admitted task would run now
         self.assertEqual(spy.seen, [])
         self.assertEqual(manager._pending_by_account, {})
 
@@ -1142,8 +1204,11 @@ class TestDispatchInternals(unittest.IsolatedAsyncioTestCase):
         # enqueue the event synchronously, then swap the account map
         # BEFORE the dispatch task is ever scheduled
         manager._on_message(message("alpha", 1, "x"))
-        manager._accounts["alpha"] = {}
-        await asyncio.sleep(0.05)
+        # the task exists NOW (created synchronously) but has not run yet
+        task = next(iter(manager._pending_by_account["alpha"]))
+        manager._accounts["alpha"] = {}  # the swap: the snapshot goes stale
+        await task  # the task RUNS on the stale snapshot and skips, deterministically
+        await asyncio.sleep(0)  # the done-callback reap
         self.assertEqual(inst.seen, [])
         self.assertEqual(spy.error_count, 0)  # skipped, not blamed
         self.assertIsNone(manager._pending_by_account.get("alpha"))
@@ -1159,20 +1224,21 @@ class TestDispatchInternals(unittest.IsolatedAsyncioTestCase):
         spy = manager._accounts["alpha"]["spy"]
         spy.ctx = None  # the documented invalidation
         bus.publish_nowait(message("alpha", 1, "hi"))
-        await asyncio.sleep(0.05)
+        await bus.drain(timeout=2.0)  # delivery is contractual, not a sleep
         self.assertEqual(len(spy.instance.seen), 1)  # delivered anyway
         assert spy.ctx is not None
         self.assertIs(spy.ctx.services, made["spy"])  # rebuilt from the factory
 
     async def test_dispatch_skips_when_the_facade_is_unwired(self) -> None:
-        manager, bus, _ = make_manager()
+        manager, _, _ = make_manager()
         await manager.attach_account("alpha", allowed={"spy"})
         await manager.activate_account("alpha", FakeServices("alpha"))
         spy = manager._accounts["alpha"]["spy"]
         spy.ctx = None
         manager._services["alpha"] = lambda _name: None  # the account is going down
-        bus.publish_nowait(message("alpha", 1, "x"))
-        await asyncio.sleep(0.05)
+        manager._on_message(message("alpha", 1, "x"))  # synchronous admission
+        task = next(iter(manager._pending_by_account["alpha"]))  # the task exists NOW
+        await task  # the dispatch RAN -- and skipped, gracefully
         self.assertEqual(spy.instance.seen, [])
         self.assertEqual(spy.error_count, 0)  # skipped, never fed services=None
         self.assertIsNone(spy.last_error)
@@ -1296,9 +1362,14 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({s.name for s in api.schema()}, {"greeting", "count", "enabled_flag"})
 
     async def test_binding_reads_the_bound_profile_name(self) -> None:
-        bindings = FakeBindingRepo({"spy": "pro"})
-        _manager, api = self._api(bindings=bindings)
-        self.assertEqual(await api.binding(), "pro")
+        bindings = FakeBindingRepo(
+            {"spy": "default"},
+            per_account={"alpha": {"spy": "pro"}, "beta": {"spy": "other"}},
+        )
+        manager, api = self._api(bindings=bindings)
+        self.assertEqual(await api.binding(), "pro")  # alpha's OWN binding
+        beta_api = _ManagerSettingsApi(manager, "beta", "spy")
+        self.assertEqual(await beta_api.binding(), "other")  # per-account, not global
         bindings.broken = True  # the reader fails: degrade, never raise
         self.assertIsNone(await api.binding())
         _manager2, api2 = self._api()  # no binding for the plugin
@@ -1330,7 +1401,9 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
         )
         bindings = FakeBindingRepo({"spy": "pro"})
         manager, api = self._api(
-            profiles=profiles, bindings=bindings, global_layer={"spy": {"count": 99}}
+            profiles=profiles,
+            bindings=bindings,
+            global_layer={"spy": {"greeting": "global-hi", "count": 99, "enabled_flag": False}},
         )
         # the account layer (highest): a validated override
         await manager._settings.set_plugin_setting(
@@ -1339,12 +1412,16 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
 
         out = await api.effective()
 
+        # enabled_flag carries a GLOBAL-ONLY value: neither the profile
+        # nor the account overrides it, so removing the global layer
+        # would change the result -- and greeting proves the profile
+        # layer beats a global value that WOULD otherwise apply
         self.assertEqual(
             out,
             {
-                "greeting": "profile-hi",  # profile beats global
+                "greeting": "profile-hi",  # profile beats the global "global-hi"
                 "count": 9,  # account beats everything
-                "enabled_flag": True,  # untouched default
+                "enabled_flag": False,  # the global layer's own, unopposed value
                 "channels": {"channels": ["7"]},  # the scope rides along
             },
         )
