@@ -143,6 +143,17 @@ class SimClient:
         if channel_id not in self._world.channels:
             raise TargetGone("", f"channel {channel_id} vanished")
 
+    def _guard_visibility(self, channel_id: int) -> None:
+        """Raise TargetGone for a DM channel of a foreign pair.
+
+        Live parity: a foreign DM never enters the account's cache
+        (get_channel -> None -> TargetGone), so the world's global state
+        must not leak it through the reads and lifecycle verbs either —
+        can_see is the same filter the event fan-out applies.
+        """
+        if not self.can_see(channel_id):
+            raise TargetGone("", f"channel {channel_id} is a foreign DM pair")
+
     async def send_message(self, channel_id: int, content: str) -> DiscordMessage:
         """Deliver a guild-channel message through the world.
 
@@ -214,9 +225,13 @@ class SimClient:
         """
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        if limit <= 0:
+            return []  # [-0:] would slice the WHOLE history otherwise
         messages = list(self._world.history.get(channel_id, []))
         if after is not None:
-            return [self._world._to_dto(m) for m in messages if m.id > after][:limit]
+            bounded = [m for m in messages if m.id > after and (before is None or m.id < before)]
+            return [self._world._to_dto(m) for m in bounded][:limit]
         if before is not None:
             messages = [m for m in messages if m.id < before]
         return [self._world._to_dto(m) for m in reversed(messages[-limit:])]
@@ -225,6 +240,7 @@ class SimClient:
         """The channel's pinned messages (newest-pinned-first, like the fork)."""
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         pins = self._world.pins.get(channel_id, [])
         return [self._world._to_dto(m) for m in reversed(pins)]
 
@@ -249,6 +265,7 @@ class SimClient:
             raise ValueError("search needs exactly one of channel_id / guild_id")
         if channel_id is not None:
             self._guard_channel(channel_id)
+            self._guard_visibility(channel_id)
             channel_ids = [int(channel_id)]
         else:
             channel_ids = [cid for cid, is_dm in self._world.dm_channels.items() if not is_dm]
@@ -275,14 +292,16 @@ class SimClient:
         """Edit a message (the world pushes the edit event to subscribers)."""
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         self._world_message(channel_id, message_id)
         edited = self._world.edit_message(message_id, str(content))
-        return self._as_discord_message(edited, dm=edited.dm)
+        return self._world._to_dto(edited)
 
     async def delete_message(self, channel_id: int, message_id: int) -> None:
         """Delete a message (the world pushes the delete event)."""
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         self._world_message(channel_id, message_id)
         self._world.delete_message(message_id)
 
@@ -290,6 +309,7 @@ class SimClient:
         """Reply: a new message in the same channel referencing the target."""
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         self._world_message(channel_id, message_id)
         replied = self._world.deliver(
             channel_id,
@@ -298,7 +318,7 @@ class SimClient:
             dm=self._world.dm_channels.get(channel_id, False),
             reference_message_id=int(message_id),
         )
-        return self._as_discord_message(replied, dm=replied.dm)
+        return self._world._to_dto(replied)
 
     async def forward_message(
         self, channel_id: int, message_id: int, target_channel_id: int
@@ -310,7 +330,9 @@ class SimClient:
         """
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         self._guard_channel(int(target_channel_id))
+        self._guard_visibility(int(target_channel_id))
         original = self._world_message(channel_id, message_id)
         forwarded = self._world.deliver(
             int(target_channel_id),
@@ -318,12 +340,13 @@ class SimClient:
             original.content,
             dm=self._world.dm_channels.get(int(target_channel_id), False),
         )
-        return self._as_discord_message(forwarded, dm=forwarded.dm)
+        return self._world._to_dto(forwarded)
 
     async def ack_message(self, channel_id: int, message_id: int) -> None:
         """Ack one message (per-account read state, observable in ``acked``)."""
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         self._world_message(channel_id, message_id)
         self.acked[int(channel_id)] = int(message_id)
 
@@ -331,6 +354,7 @@ class SimClient:
         """Ack the channel's last message (no-op when it has none, like live)."""
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         messages = self._world.history.get(channel_id, [])
         if messages:
             self.acked[int(channel_id)] = messages[-1].id
@@ -339,6 +363,7 @@ class SimClient:
         """Remove this account's reaction from a message (world.react remove)."""
         self._guard_connection()
         self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
         message = self._world_message(channel_id, message_id)
         self._world.react(self.user_id, message.id, str(emoji), kind="remove")
 

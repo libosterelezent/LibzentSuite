@@ -438,6 +438,49 @@ class TestReads(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await client.search_messages("karma", channel_id=1, guild_id=2)
 
+    async def test_history_limit_zero_returns_empty(self) -> None:
+        """Review round: ``messages[-0:]`` slices the whole history — a
+        zero limit must answer nothing, like the library's retrieve<1."""
+        _, client, _ = await self._seeded()
+        self.assertEqual(await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 0), [])
+
+    async def test_history_before_and_after_both_apply(self) -> None:
+        """Review round: both cursors bound the window (the library's
+        after-strategy applies its before-predicate too)."""
+        world = _world()
+        client = SimClient(world, SYNTHETIC_ALPHA_ID)
+        await client.connect()
+        sent = [
+            world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_BOT_ID, text)
+            for text in ("one", "two", "three", "four")
+        ]
+        rows = await client.channel_history(
+            SYNTHETIC_GUILD_CHANNEL, 10, after=sent[0].id, before=sent[3].id
+        )
+        self.assertEqual([r.content for r in rows], ["two", "three"])
+
+    async def test_reads_of_foreign_dm_raise_target_gone(self) -> None:
+        """Review round (isolation): a foreign DM pair is invisible live
+        (never in the account's cache), so the sim must refuse it too."""
+        world, client, _ = await self._seeded()
+        dm = world.dm_channel_for(SYNTHETIC_BOT_ID, SYNTHETIC_BETA_ID)  # pair without alpha
+        world.deliver(dm, SYNTHETIC_BOT_ID, "secret", dm=True)
+        with self.assertRaises(TargetGone):
+            await client.channel_history(dm, 10)
+        with self.assertRaises(TargetGone):
+            await client.channel_pins(dm)
+        with self.assertRaises(TargetGone):
+            await client.search_messages("secret", channel_id=dm)
+
+    async def test_reads_of_own_dm_are_allowed(self) -> None:
+        """Positive side of the isolation guard: the account's own pair
+        stays readable."""
+        world, client, _ = await self._seeded()
+        dm = world.dm_channel_for(SYNTHETIC_ALPHA_ID, SYNTHETIC_BOT_ID)
+        world.deliver(dm, SYNTHETIC_BOT_ID, "psst", dm=True)
+        rows = await client.channel_history(dm, 10)
+        self.assertEqual([r.content for r in rows], ["psst"])
+
 
 class TestLifecycle(unittest.IsolatedAsyncioTestCase):
     """Track A lifecycle: edit/delete/reply/forward, acks, unreact, social."""
@@ -546,6 +589,27 @@ class TestLifecycle(unittest.IsolatedAsyncioTestCase):
         friends = await client.mutual_friends(SYNTHETIC_BOT_ID)
         self.assertEqual([f.id for f in (friends or [])], [SYNTHETIC_ALPHA_ID])
         self.assertIsNone(await client.mutual_friends(424242))
+
+    async def test_reply_dto_carries_reference(self) -> None:
+        """Review round: lifecycle returns carry the rich projection — a
+        reply's DTO keeps the reference, like the live adapter's."""
+        _, client, sent = await self._seeded()
+        dto = await client.reply_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "answer")
+        assert dto.reference is not None
+        self.assertEqual(dto.reference.message_id, sent[0].id)
+
+    async def test_lifecycle_of_foreign_dm_raises_target_gone(self) -> None:
+        """Review round (isolation): lifecycle verbs refuse a foreign DM
+        pair, and forwards refuse a foreign DM destination."""
+        world, client, sent = await self._seeded()
+        dm = world.dm_channel_for(SYNTHETIC_BOT_ID, SYNTHETIC_BETA_ID)
+        foreign = world.deliver(dm, SYNTHETIC_BOT_ID, "secret", dm=True)
+        with self.assertRaises(TargetGone):
+            await client.edit_message(dm, foreign.id, "x")
+        with self.assertRaises(TargetGone):
+            await client.ack_message(dm, foreign.id)
+        with self.assertRaises(TargetGone):
+            await client.forward_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, dm)
 
 
 if __name__ == "__main__":  # pragma: no cover

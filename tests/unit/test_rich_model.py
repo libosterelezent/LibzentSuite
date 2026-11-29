@@ -775,7 +775,10 @@ class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
         client = RealDiscordClient("tok")
         client.connected = True
         _install_lib_client(client, lib_client)
-        client._discord = NS(DMChannel=dm_type if dm_type is not None else type("DMChannel", (), {}))
+        client._discord = NS(
+            DMChannel=dm_type if dm_type is not None else type("DMChannel", (), {}),
+            HTTPException=type("HTTPException", (Exception,), {}),
+        )
         return client
 
     async def test_history_converts_and_passes_cursor_objects(self) -> None:
@@ -838,7 +841,11 @@ class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
         assert channel.search_args is not None
         query, kwargs = channel.search_args
         self.assertEqual(query, "wa")
-        self.assertEqual(kwargs, {"limit": 5, "authors": [999999]})
+        self.assertEqual(kwargs["limit"], 5)
+        # the library reads .id off each author entry (abc.py:313) — the
+        # filter must carry library Objects, never bare ints
+        authors = kwargs["authors"]
+        self.assertEqual([a.id for a in authors], [999999])
         self.assertEqual([m.id for m in out], [1001])
 
     async def test_search_guild_scope_uses_guild_lookup(self) -> None:
@@ -861,6 +868,26 @@ class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
             await client.search_messages("wa", channel_id=500)
         with self.assertRaises(TargetGone):
             await client.search_messages("wa", guild_id=42)
+
+    async def test_history_maps_library_rate_limit(self) -> None:
+        """Review round: a RateLimited from the iterator must surface as
+        ServerRateLimit so the services seam can report the cooldown."""
+        from libzentsuite.core.errors import ServerRateLimit
+
+        rate_limited = type("RateLimited", (Exception,), {})
+        exc = rate_limited()
+        exc.retry_after = 3.0
+
+        class _LimitedChannel(self._ReadChannel):
+            async def history(self, **kwargs: Any) -> Any:
+                raise exc
+                yield  # pragma: no cover — makes this an async generator
+
+        channel = _LimitedChannel([])
+        client = self._ready_client(NS(get_channel=lambda cid: channel, user=None))
+        with self.assertRaises(ServerRateLimit) as ctx:
+            await client.channel_history(500, 10)
+        self.assertAlmostEqual(ctx.exception.retry_after, 3.0)
 
 
 class TestLifecycleBoundary(unittest.IsolatedAsyncioTestCase):
@@ -1037,6 +1064,20 @@ class TestLifecycleBoundary(unittest.IsolatedAsyncioTestCase):
             NS(get_channel=lambda cid: None, fetch_user=fake_fetch_user)
         )
         self.assertEqual(await client.mutual_friends(9), [])
+
+    async def test_profile_maps_library_rate_limit(self) -> None:
+        """Review round: profile reads map RateLimited to ServerRateLimit
+        too (the refusal-to-None path only covers NotFound/Forbidden)."""
+        from libzentsuite.core.errors import ServerRateLimit
+
+        rate_limited = type("RateLimited", (Exception,), {})
+        exc = rate_limited()
+        exc.retry_after = 2.0
+        client = self._client_for(
+            NS(get_channel=lambda cid: None, fetch_user_profile=self._raiser(exc))
+        )
+        with self.assertRaises(ServerRateLimit):
+            await client.fetch_user_profile(9)
 
 class _LibErrors:
     """discord.errors stand-ins shaped like discord.py-self 2.1.0."""

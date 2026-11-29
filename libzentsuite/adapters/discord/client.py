@@ -1577,35 +1577,49 @@ class RealDiscordClient:
         (the library's ``oldest_first`` convention). Cursors are exclusive
         message ids. Each entry is the frozen rich DTO (the same
         projection as the event surface). Raises TargetGone when the
-        channel is not in the account's cache.
+        channel is not in the account's cache; library rate limits map
+        to ServerRateLimit so the services seam can report them.
         """
-        client = self._require_client()
-        channel = client.get_channel(channel_id)
-        if channel is None:
-            raise TargetGone(self._account, f"channel {channel_id} not in cache")
-        dm = self._is_dm_channel(channel)
-        kwargs: dict[str, Any] = {"limit": int(limit)}
-        if before is not None:
-            kwargs["before"] = _library_message_cursor(int(before))
-        if after is not None:
-            kwargs["after"] = _library_message_cursor(int(after))
-        out: list[Any] = []
-        async for msg in channel.history(**kwargs):
-            out.append(convert_message(msg, dm=dm))
-        return out
+        try:
+            client = self._require_client()
+            channel = client.get_channel(channel_id)
+            if channel is None:
+                raise TargetGone(self._account, f"channel {channel_id} not in cache")
+            dm = self._is_dm_channel(channel)
+            kwargs: dict[str, Any] = {"limit": int(limit)}
+            if before is not None:
+                kwargs["before"] = _library_message_cursor(int(before))
+            if after is not None:
+                kwargs["after"] = _library_message_cursor(int(after))
+            out: list[Any] = []
+            async for msg in channel.history(**kwargs):
+                out.append(convert_message(msg, dm=dm))
+            return out
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
 
     async def channel_pins(self, channel_id: int) -> list[Any]:
         """The channel's pinned messages (newest-first, the library default).
 
         Iterates the fork's paginated ``pins()`` iterator — the deprecated
-        await-flatten path is avoided on purpose.
+        await-flatten path is avoided on purpose. Library rate limits map
+        to ServerRateLimit like every read.
         """
-        client = self._require_client()
-        channel = client.get_channel(channel_id)
-        if channel is None:
-            raise TargetGone(self._account, f"channel {channel_id} not in cache")
-        dm = self._is_dm_channel(channel)
-        return [convert_message(msg, dm=dm) async for msg in channel.pins()]
+        try:
+            client = self._require_client()
+            channel = client.get_channel(channel_id)
+            if channel is None:
+                raise TargetGone(self._account, f"channel {channel_id} not in cache")
+            dm = self._is_dm_channel(channel)
+            return [convert_message(msg, dm=dm) async for msg in channel.pins()]
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
 
     async def search_messages(
         self,
@@ -1621,28 +1635,39 @@ class RealDiscordClient:
         Exactly one of ``channel_id`` / ``guild_id`` scopes the search (the
         fork's ``Messageable.search`` / ``Guild.search``; bot accounts do
         not even have this endpoint). ``author_id`` optionally restricts
-        to one author. Raises ValueError on a malformed scope and
-        TargetGone when the scope is not in the account's cache.
+        to one author — the library reads ``.id`` off each author entry
+        (abc.py ``payload['author_id'] = [a.id for a in authors]``), so the
+        filter carries a library Object, not a bare int. Raises ValueError
+        on a malformed scope, TargetGone when the scope is not in the
+        account's cache; rate limits map to ServerRateLimit.
         """
-        client = self._require_client()
-        scope: Any = None
-        if channel_id is not None and guild_id is None:
-            scope = client.get_channel(int(channel_id))
-            if scope is None:
-                raise TargetGone(self._account, f"channel {channel_id} not in cache")
-        elif guild_id is not None and channel_id is None:
-            scope = client.get_guild(int(guild_id))
-            if scope is None:
-                raise TargetGone(self._account, f"guild {guild_id} not in cache")
-        else:
-            raise ValueError("search needs exactly one of channel_id / guild_id")
-        kwargs: dict[str, Any] = {"limit": int(limit)}
-        if author_id is not None:
-            kwargs["authors"] = [int(author_id)]
-        out: list[Any] = []
-        async for msg in scope.search(query, **kwargs):
-            out.append(convert_message(msg, dm=self._is_dm_channel(getattr(msg, "channel", None))))
-        return out
+        try:
+            client = self._require_client()
+            scope: Any = None
+            if channel_id is not None and guild_id is None:
+                scope = client.get_channel(int(channel_id))
+                if scope is None:
+                    raise TargetGone(self._account, f"channel {channel_id} not in cache")
+            elif guild_id is not None and channel_id is None:
+                scope = client.get_guild(int(guild_id))
+                if scope is None:
+                    raise TargetGone(self._account, f"guild {guild_id} not in cache")
+            else:
+                raise ValueError("search needs exactly one of channel_id / guild_id")
+            kwargs: dict[str, Any] = {"limit": int(limit)}
+            if author_id is not None:
+                kwargs["authors"] = [_library_message_cursor(int(author_id))]
+            out: list[Any] = []
+            async for msg in scope.search(query, **kwargs):
+                out.append(
+                    convert_message(msg, dm=self._is_dm_channel(getattr(msg, "channel", None)))
+                )
+            return out
+        except Exception as exc:
+            mapped = self._map_send_error(exc, int(channel_id or 0))
+            if mapped is not None:
+                raise mapped from exc
+            raise
 
     # ---------------------------------------------------- Track A lifecycle
     async def _lifecycle_target(self, channel_id: int, message_id: int) -> Any:
@@ -1773,21 +1798,28 @@ class RealDiscordClient:
         except Exception as exc:
             if type(exc).__name__ in ("NotFound", "Forbidden"):
                 return None
+            mapped = self._map_send_error(exc, 0)  # channel id is message text only
+            if mapped is not None:
+                raise mapped from exc
             raise
 
     async def mutual_friends(self, user_id: int) -> list[Any] | None:
         """The user's mutual friends (raw library ``User`` objects); None
         when the user cannot be resolved, [] when there are none (or
         Discord refuses the social view)."""
-        user = await self.fetch_user(int(user_id))
-        if user is None:
-            return None
         try:
-            return list(await user.fetch_mutual_friends())
+            user = await self.fetch_user(int(user_id))
+            if user is None:
+                return None
+            friends = await user.fetch_mutual_friends()
         except Exception as exc:
             if type(exc).__name__ in ("NotFound", "Forbidden"):
-                return []
+                return []  # no social view for this user
+            mapped = self._map_send_error(exc, 0)  # channel id is message text only
+            if mapped is not None:
+                raise mapped from exc
             raise
+        return list(friends)
 
     # ---------------------------------------------------------- observability
     @property

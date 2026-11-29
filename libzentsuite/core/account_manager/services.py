@@ -550,6 +550,19 @@ class AccountPluginServices:
             raise ConnectionError(f"account {self._account!r} is not running")
         return client
 
+    async def _read_ready_client(self) -> Any:
+        """Fail fast, wait for the read grant, then re-check the client.
+
+        An account that stops while the grant wait parks must not run
+        its read on the discarded client: the re-check raises
+        ConnectionError exactly like an account that was offline from
+        the start (the offline check before the wait keeps such reads
+        out of the pacing queue entirely).
+        """
+        self._live_client()
+        await self._acquire_read_grant()
+        return self._live_client()
+
     async def channel_history(
         self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
     ) -> list[Any]:
@@ -561,8 +574,7 @@ class AccountPluginServices:
         while the account is offline, TargetGone when the channel is
         unusable (call ``validate_channel`` first for flow safety).
         """
-        client = self._live_client()
-        await self._acquire_read_grant()
+        client = await self._read_ready_client()
         try:
             return await client.channel_history(
                 int(channel_id),
@@ -579,8 +591,7 @@ class AccountPluginServices:
 
         Same offline/TargetGone contract as ``channel_history``.
         """
-        client = self._live_client()
-        await self._acquire_read_grant()
+        client = await self._read_ready_client()
         try:
             return await client.channel_pins(int(channel_id))
         except ServerRateLimit as exc:
@@ -605,8 +616,7 @@ class AccountPluginServices:
         """
         if (channel_id is None) == (guild_id is None):
             raise ValueError("search needs exactly one of channel_id / guild_id")
-        client = self._live_client()
-        await self._acquire_read_grant()
+        client = await self._read_ready_client()
         try:
             return await client.search_messages(
                 str(query),
@@ -701,8 +711,7 @@ class AccountPluginServices:
     async def fetch_user_profile(self, user_id: int) -> Any:
         """The user's profile (paced Track A read); None when Discord
         refuses (unknown user, no shared guild)."""
-        client = self._live_client()
-        await self._acquire_read_grant()
+        client = await self._read_ready_client()
         try:
             return await client.fetch_user_profile(int(user_id))
         except ServerRateLimit as exc:
@@ -712,8 +721,7 @@ class AccountPluginServices:
     async def mutual_friends(self, user_id: int) -> list[Any] | None:
         """The user's mutual friends (paced Track A read); None when the
         user cannot be resolved, [] when there are none."""
-        client = self._live_client()
-        await self._acquire_read_grant()
+        client = await self._read_ready_client()
         try:
             return await client.mutual_friends(int(user_id))
         except ServerRateLimit as exc:

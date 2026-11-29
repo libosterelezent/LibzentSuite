@@ -158,6 +158,7 @@ class Task:
             "user_id": self.user_id,
             "content": self.content,
             "message_id": self.message_id,
+            "target_channel_id": self.target_channel_id,
             "priority": int(self.priority),
             "submitted_at": round(self.submitted_at, 3),
             "started_at": round(self.started_at, 3) if self.started_at is not None else None,

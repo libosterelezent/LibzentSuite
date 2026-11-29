@@ -54,6 +54,7 @@ def make_services(
     settings_dict: dict[str, Any] | None = None,
     ack_registry: TaskAckRegistry | None = None,
     rate_limiter: Any = None,
+    client_getter: Any = None,
 ) -> AccountPluginServices:
     """Direct AccountPluginServices construction with sensible defaults."""
     cache = DiscordCache("alpha")
@@ -68,7 +69,7 @@ def make_services(
         settings_dict=settings_dict if settings_dict is not None else {"k": 1},
         ack_registry=ack_registry,
         rate_limiter=rate_limiter,
-        client_getter=lambda: client,
+        client_getter=client_getter or (lambda: client),
     )
 
 
@@ -904,7 +905,7 @@ class TrackALifecycleTests(unittest.IsolatedAsyncioTestCase):
         bus, scheduler = EventBus(), FakeScheduler()
         services = make_services(bus=bus, scheduler=scheduler)
         pending = asyncio.create_task(call(services))
-        await asyncio.sleep(0.02)  # submit + future registration happened
+        await asyncio.sleep(0)  # one yield: submit + registration are synchronous
         task = scheduler.submitted[0]
         await bus.publish(
             TaskCompleted(account="alpha", task_id=task.id, duration_s=0.1, summary="done")
@@ -954,7 +955,7 @@ class TrackALifecycleTests(unittest.IsolatedAsyncioTestCase):
         bus, scheduler = EventBus(), FakeScheduler()
         services = make_services(bus=bus, scheduler=scheduler)
         pending = asyncio.create_task(services.delete_message(100, 11))
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0)  # one yield: submit + registration are synchronous
         task = scheduler.submitted[0]
         await bus.publish(
             TaskFailed(
@@ -985,3 +986,23 @@ class TrackALifecycleTests(unittest.IsolatedAsyncioTestCase):
             await services.fetch_user_profile(2)
         with self.assertRaises(ConnectionError):
             await services.mutual_friends(2)
+
+    async def test_read_rechecks_client_after_grant_wait(self) -> None:
+        """An account that stops while the grant wait parks must not run
+        its read on the discarded client (review round: re-check)."""
+        holder: dict[str, Any] = {"client": FakeClient()}
+
+        class _StoppingLimiter(_RecordingLimiter):
+            async def acquire(
+                self, action: str, account: str | None = None, plugin: str | None = None, priority: Any = 0
+            ) -> Any:
+                holder["client"] = None  # the account stops mid-wait
+                return await super().acquire(action, account, plugin, priority)
+
+        services = make_services(
+            client=holder["client"],
+            client_getter=lambda: holder["client"],
+            rate_limiter=_StoppingLimiter(),
+        )
+        with self.assertRaises(ConnectionError):
+            await services.channel_pins(100)

@@ -1111,12 +1111,15 @@ class TestValidation(SchedulerTestBase):
             with self.subTest(**kwargs), self.assertRaises(SchedulerError):
                 self.scheduler.submit(**kwargs)
     async def test_submit_carries_target_channel_id(self) -> None:
-        """Track A forward tasks carry their destination through to the Task."""
+        """Track A forward tasks carry their destination through to the
+        Task (review round: as_dict too — the in-memory history and
+        scheduler.tasks() snapshots must not lose it)."""
         task = self.scheduler.submit(
             "a", "p", "forward", channel_id=1, message_id=2, target_channel_id=3
         )
         self.assertEqual(task.target_channel_id, 3)
         self.assertEqual(task.action, "forward")
+        self.assertEqual(task.as_dict()["target_channel_id"], 3)
 
     async def test_submit_accepts_timeout_zero_and_named_tasks(self) -> None:
         task = self.scheduler.submit("a", "p", "poke", timeout=0, name="custom", retries=0)
