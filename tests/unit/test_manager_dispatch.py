@@ -25,11 +25,15 @@ import asyncio
 import logging
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 from libzentsuite.core.event_bus import EventBus, MessageReceived
 from libzentsuite.core.plugin_manager import PluginManager
 from libzentsuite.core.settings_manager import SettingsManager
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "plugins"
 
@@ -139,9 +143,8 @@ def make_manager(
 ) -> tuple[PluginManager, EventBus, SettingsManager]:
     """PluginManager over the spy fixture with injectable dispatch bounds.
 
-    Dispatch tests pass small values (grace 0.1s, limit 2) so the flood
-    bound and the quiesce grace engage within milliseconds; ``logger``
-    takes the warning-gate double.
+    The in-flight limit controls the flood bound; ``logger`` takes the
+    warning-gate double.
     """
     bus = EventBus()
     settings = SettingsManager(bus, logging.getLogger("t"))
@@ -168,9 +171,7 @@ def message(account: str, message_id: int, content: str) -> MessageReceived:
     )
 
 
-async def await_handler_start(
-    gate: asyncio.Event, which: str, timeout: float = 10.0
-) -> None:
+async def await_handler_start(gate: asyncio.Event, which: str, timeout: float = 10.0) -> None:
     """Bounded handler-start wait.
 
     A plain ``gate.wait()`` hangs the whole test when admission drops
@@ -196,9 +197,7 @@ async def quiesce_with_traced_joins(
 
     The empty-in-flight paths assert the trace is EMPTY -- the fast
     path returns without ever joining, which a clock-read gap cannot
-    prove. The straggler path asserts the join carried the in-flight
-    task and the CONFIGURED grace timeout, so a cancel-before-grace
-    regression fails on the trace before it fails on the outcome.
+    prove.
     """
     joins: list[tuple[frozenset[asyncio.Task[None]], float | None]] = []
     original_wait = asyncio.wait
@@ -419,134 +418,187 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager._pending_by_account["alpha"], {finished})
 
     async def test_fast_path_joins_handlers_within_grace(self) -> None:
-        """Handlers finishing inside the grace are joined, never
-        cancelled: their writes land and the tasks complete normally.
-        SEPARATE release gates make the all-handlers contract observable:
-        after one handler finishes the join stays pending -- a join that
-        waited for only ONE task would return early and miss the other."""
-        manager, bus, _ = make_manager(dispatch_grace_s=0.1, dispatch_inflight_limit=2)
+        """Quiesce joins both handlers without cancelling either one."""
+        grace = 0.1
+        manager, bus, _ = make_manager(dispatch_grace_s=grace, dispatch_inflight_limit=2)
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
         inst = manager._accounts["alpha"]["spy"].instance
-        gates = [asyncio.Event() for _ in range(2)]
-        releases = [asyncio.Event() for _ in range(2)]  # one per handler
+        gates = {1: asyncio.Event(), 2: asyncio.Event()}
+        releases = {1: asyncio.Event(), 2: asyncio.Event()}
         landed: list[int] = []
-        order = 0
 
-        async def handler(ctx: Any, event: Any) -> None:
-            nonlocal order
-            idx = order
-            order += 1
-            gates[idx].set()
-            await releases[idx].wait()  # parked: deterministic, no grace race
+        async def handler(ctx: Any, event: MessageReceived) -> None:
+            gates[event.message_id].set()
+            await releases[event.message_id].wait()
             landed.append(event.message_id)
 
         inst.handle_event = handler
         bus.publish_nowait(message("alpha", 1, "one"))
-        await await_handler_start(gates[0], "the first parked handler (message one)")
+        await await_handler_start(gates[1], "the first parked handler (message one)")
+        (first,) = manager._pending_by_account["alpha"]
         bus.publish_nowait(message("alpha", 2, "two"))
-        await await_handler_start(gates[1], "the second parked handler (message two)")
+        await await_handler_start(gates[2], "the second parked handler (message two)")
         tasks = set(manager._pending_by_account["alpha"])
-        self.assertEqual(len(tasks), 2)
-        quiescing = asyncio.create_task(manager._quiesce_dispatch("alpha"))
-        await asyncio.sleep(0)  # the join reaches its wait (both handlers parked)
-        releases[0].set()  # handler one finishes INSIDE the grace
-        await asyncio.sleep(0)  # the completion lands; the join may react
-        self.assertFalse(quiescing.done())  # still joining: handler two is parked
-        releases[1].set()  # handler two finishes too
-        await quiescing  # the join returns: both handlers joined within the grace
-        self.assertEqual(sorted(landed), [1, 2])  # both ran to completion
-        for task in tasks:
-            self.assertTrue(task.done())
-            self.assertFalse(task.cancelled())  # joined, not cancelled
-        await asyncio.gather(*tasks)  # the done-callback reap, deterministically
-        self.assertIsNone(manager._pending_by_account.get("alpha"))
-        self.assertNotIn("alpha", manager._dispatch_started)
+        (second,) = tasks - {first}
+
+        join_started = asyncio.Event()
+        original_wait = asyncio.wait
+
+        async def join(
+            waiting: Iterable[asyncio.Task[None]],
+            *,
+            timeout: float | None = None,
+            return_when: str = asyncio.ALL_COMPLETED,
+        ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+            waiting = set(waiting)
+            join_started.set()
+            self.assertEqual(waiting, tasks)
+            self.assertEqual(timeout, grace)
+            self.assertEqual(return_when, asyncio.ALL_COMPLETED)
+            # Keep the real all-completed join, with the test controlling completion.
+            return await original_wait(waiting, return_when=return_when)
+
+        with patch.object(asyncio, "wait", join):
+            quiescing = asyncio.create_task(manager._quiesce_dispatch("alpha"))
+            try:
+                async with asyncio.timeout(10):
+                    await join_started.wait()
+                    releases[1].set()
+                    await first
+                    self.assertFalse(second.done())
+                    self.assertFalse(quiescing.done())
+                    releases[2].set()
+                    await quiescing
+
+                self.assertEqual(landed, [1, 2])
+                for task in tasks:
+                    self.assertTrue(task.done())
+                    self.assertFalse(task.cancelled())
+                self.assertNotIn("alpha", manager._pending_by_account)
+                self.assertNotIn("alpha", manager._dispatch_started)
+            finally:
+                for task in (*tasks, quiescing):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, quiescing, return_exceptions=True)
 
     async def test_straggler_cancelled_and_reaped_after_grace(self) -> None:
-        """A handler that outlives the grace is cancelled and reaped: the
-        join returns bounded (never the handler's own runtime) and the
-        straggler's writes never land. The handler parks on an Event
-        (only the cancel can end it), and the traced join proves the
-        CONFIGURED grace was waited on the in-flight task BEFORE the
-        cancellation -- a cancel-immediately regression shows up in the
-        trace before it shows up in the outcome."""
-        manager, bus, _ = make_manager(dispatch_grace_s=0.1, dispatch_inflight_limit=2)
+        """Grace expires before cancellation, and quiesce reaps the straggler."""
+        grace = 0.1
+        manager, bus, _ = make_manager(dispatch_grace_s=grace, dispatch_inflight_limit=2)
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
         inst = manager._accounts["alpha"]["spy"].instance
         started = asyncio.Event()
-        parked = asyncio.Event()  # never set: only the cancel ends the handler
+        parked = asyncio.Event()
         ghost_writes: list[str] = []
 
         async def handler(ctx: Any, event: Any) -> None:
             started.set()
-            await parked.wait()  # parks past any grace
-            ghost_writes.append("ghost-row")  # must never land
+            await parked.wait()
+            ghost_writes.append("ghost-row")
 
         inst.handle_event = handler
         bus.publish_nowait(message("alpha", 1, "one"))
         await await_handler_start(started, "the straggler handler (message one)")
-        task = next(iter(manager._pending_by_account["alpha"]))
-        loop = asyncio.get_running_loop()
-        t0 = loop.time()
-        joins = await quiesce_with_traced_joins(manager, "alpha")
-        self.assertLess(loop.time() - t0, 1.0)  # 10x the grace: bounded
-        # the join received the in-flight task and the CONFIGURED grace
-        # (both joins: the grace join and the post-cancel re-reap)
-        self.assertEqual(len(joins), 2)
-        for join_tasks, join_timeout in joins:
-            self.assertEqual(join_tasks, {task})
-            self.assertEqual(join_timeout, manager._dispatch_grace_s)
-        self.assertTrue(task.cancelled())  # cancelled, not joined
-        self.assertEqual(ghost_writes, [])
-        await asyncio.sleep(0.05)  # the done-callback reap
-        self.assertIsNone(manager._pending_by_account.get("alpha"))
-        self.assertNotIn("alpha", manager._dispatch_started)
-        self.assertEqual(
-            manager.dispatch_stats("alpha"), {"in_flight": 0, "running": 0, "dropped": 0}
-        )
+        (task,) = manager._pending_by_account["alpha"]
+        waits = 0
+
+        async def wait_for_grace(
+            waiting: Iterable[asyncio.Task[None]], *, timeout: float
+        ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+            nonlocal waits
+            waits += 1
+            self.assertEqual(set(waiting), {task})
+            self.assertEqual(timeout, grace)
+            if waits == 1:
+                self.assertFalse(task.done())
+                self.assertEqual(task.cancelling(), 0)
+                return set(), {task}  # The initial grace expires.
+            self.assertEqual(waits, 2)
+            self.assertGreater(task.cancelling(), 0)
+            await asyncio.gather(task, return_exceptions=True)
+            return {task}, set()
+
+        try:
+            with patch.object(asyncio, "wait", wait_for_grace):
+                async with asyncio.timeout(10):
+                    await manager._quiesce_dispatch("alpha")
+
+            self.assertEqual(waits, 2)
+            self.assertTrue(task.cancelled())
+            self.assertEqual(ghost_writes, [])
+            self.assertNotIn("alpha", manager._pending_by_account)
+            self.assertNotIn("alpha", manager._dispatch_started)
+            self.assertEqual(
+                manager.dispatch_stats("alpha"), {"in_flight": 0, "running": 0, "dropped": 0}
+            )
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_surviving_cancel_is_abandoned_bounded(self) -> None:
-        """A handler that swallows the cancel must not hang the join: the
-        bounded re-reap times out, the survivor is abandoned (still in
-        the bookkeeping, not reaped), and quiesce returns anyway."""
-        manager, bus, _ = make_manager(dispatch_grace_s=0.1, dispatch_inflight_limit=2)
+        """Quiesce abandons a still-pending survivor after a second bounded wait."""
+        grace = 0.1
+        manager, bus, _ = make_manager(dispatch_grace_s=grace, dispatch_inflight_limit=2)
         await manager.attach_account("alpha")
         await manager.activate_account("alpha", FakeServices("alpha"))
         inst = manager._accounts["alpha"]["spy"].instance
         started = asyncio.Event()
-        after_cancel: list[str] = []
+        parked = asyncio.Event()
+        cancellation_seen = asyncio.Event()
+        release_survivor = asyncio.Event()
 
         async def handler(ctx: Any, event: Any) -> None:
             started.set()
             try:
-                await asyncio.sleep(10.0)
+                await parked.wait()
             except asyncio.CancelledError:
-                # DELIBERATE swallow (the "bare except" survivor from the
-                # production comment): the recovery sleep outlives the
-                # 0.1s re-reap grace by 10x
-                await asyncio.sleep(1.0)
-                after_cancel.append("survived")
+                cancellation_seen.set()
+                await release_survivor.wait()
 
         inst.handle_event = handler
         bus.publish_nowait(message("alpha", 1, "one"))
         await await_handler_start(started, "the surviving handler (message one)")
-        task = next(iter(manager._pending_by_account["alpha"]))
-        loop = asyncio.get_running_loop()
-        t0 = loop.time()
-        await manager._quiesce_dispatch("alpha")
-        self.assertLess(loop.time() - t0, 1.0)  # bounded despite the survivor
-        self.assertFalse(task.done())  # abandoned while still running
-        self.assertIn("alpha", manager._pending_by_account)  # not reaped
-        self.assertEqual(manager.dispatch_stats("alpha")["in_flight"], 1)
-        # unwind the survivor deterministically: a second cancel lands in
-        # the except block and the task ends cancelled + reaped
-        task.cancel()
-        await asyncio.sleep(0.05)
+        (task,) = manager._pending_by_account["alpha"]
+        waits = 0
+
+        async def wait_for_grace(
+            waiting: Iterable[asyncio.Task[None]], *, timeout: float
+        ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+            nonlocal waits
+            waits += 1
+            self.assertEqual(set(waiting), {task})
+            self.assertEqual(timeout, grace)
+            if waits == 1:
+                self.assertEqual(task.cancelling(), 0)
+            else:
+                self.assertEqual(waits, 2)
+                self.assertGreater(task.cancelling(), 0)
+                await cancellation_seen.wait()
+            self.assertFalse(task.done())
+            return set(), {task}  # The task outlives each simulated grace period.
+
+        try:
+            with patch.object(asyncio, "wait", wait_for_grace):
+                async with asyncio.timeout(10):
+                    await manager._quiesce_dispatch("alpha")
+
+            self.assertEqual(waits, 2)
+            self.assertFalse(task.done())
+            self.assertEqual(manager._pending_by_account["alpha"], {task})
+            self.assertEqual(manager.dispatch_stats("alpha")["in_flight"], 1)
+        finally:
+            if not task.done():
+                task.cancel()
+            # If quiesce failed before cancelling, cleanup's cancel is the one swallowed.
+            release_survivor.set()
+            await asyncio.gather(task, return_exceptions=True)
+
         self.assertTrue(task.cancelled())
-        self.assertEqual(after_cancel, [])
-        self.assertIsNone(manager._pending_by_account.get("alpha"))
+        self.assertNotIn("alpha", manager._pending_by_account)
 
 
 if __name__ == "__main__":
