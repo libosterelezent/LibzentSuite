@@ -619,6 +619,107 @@ class AccountPluginServices:
             self._report_read_limit(exc)
             raise
 
+    # ------------------------------------------------ Track A lifecycle writes
+    async def _submit_lifecycle(
+        self,
+        action: str,
+        channel_id: int,
+        message_id: int | None,
+        content: str | None = None,
+        target_channel_id: int | None = None,
+        *,
+        priority: Priority = Priority.LOW,
+    ) -> None:
+        """Submit one lifecycle task and await its ack (fire-and-await-ack,
+        exactly like ``send_message``: None on success, raises on failure)."""
+        task = self._scheduler.submit(
+            self._account,
+            self._plugin,
+            action,
+            channel_id=int(channel_id),
+            message_id=None if message_id is None else int(message_id),
+            content=content,
+            target_channel_id=None if target_channel_id is None else int(target_channel_id),
+            priority=priority,
+        )
+        await self._acks.wait_for_task(task.id, self.task_ack_timeout)
+
+    async def edit_message(
+        self, channel_id: int, message_id: int, content: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Edit a message's content (paced lifecycle write).
+
+        Raises SchedulerError when the task fails (a gone message surfaces
+        as TargetGone through the ack seam)."""
+        await self._submit_lifecycle("edit", channel_id, message_id, content, priority=priority)
+
+    async def delete_message(
+        self, channel_id: int, message_id: int, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Delete a message (paced lifecycle write)."""
+        await self._submit_lifecycle("delete", channel_id, message_id, priority=priority)
+
+    async def reply_message(
+        self, channel_id: int, message_id: int, content: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Reply to a message (paced lifecycle write — a send with a
+        reference, typing included)."""
+        await self._submit_lifecycle("reply", channel_id, message_id, content, priority=priority)
+
+    async def forward_message(
+        self,
+        channel_id: int,
+        message_id: int,
+        target_channel_id: int,
+        *,
+        priority: Priority = Priority.LOW,
+    ) -> None:
+        """Forward a message to another channel (paced lifecycle write)."""
+        await self._submit_lifecycle(
+            "forward", channel_id, message_id, None, target_channel_id, priority=priority
+        )
+
+    async def ack_message(
+        self, channel_id: int, message_id: int, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Ack one message — read-state realism (paced lifecycle write)."""
+        await self._submit_lifecycle("ack", channel_id, message_id, priority=priority)
+
+    async def ack_channel(self, channel_id: int, *, priority: Priority = Priority.LOW) -> None:
+        """Ack the channel's last message (paced lifecycle write)."""
+        await self._submit_lifecycle("ack", channel_id, None, priority=priority)
+
+    async def remove_reaction(
+        self, channel_id: int, message_id: int, emoji: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Remove this account's own reaction (paced lifecycle write)."""
+        await self._submit_lifecycle(
+            "remove_reaction", channel_id, message_id, emoji, priority=priority
+        )
+
+    # ---------------------------------------------- Track A social reads
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        """The user's profile (paced Track A read); None when Discord
+        refuses (unknown user, no shared guild)."""
+        client = self._live_client()
+        await self._acquire_read_grant()
+        try:
+            return await client.fetch_user_profile(int(user_id))
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        """The user's mutual friends (paced Track A read); None when the
+        user cannot be resolved, [] when there are none."""
+        client = self._live_client()
+        await self._acquire_read_grant()
+        try:
+            return await client.mutual_friends(int(user_id))
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
     # ------------------------------------------------------------- cooldowns
     def _require_cooldowns(self) -> CooldownService:
         """The shared CooldownService, or a clear error when unwired."""

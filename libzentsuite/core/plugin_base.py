@@ -242,6 +242,73 @@ class PluginServices(Protocol):
 
         raise NotImplementedError
 
+    async def edit_message(
+        self, channel_id: int, message_id: int, content: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Edit a message's content (paced lifecycle write). Raises
+        SchedulerError on failure — a gone message surfaces as TargetGone."""
+
+        raise NotImplementedError
+
+    async def delete_message(
+        self, channel_id: int, message_id: int, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Delete a message (paced lifecycle write)."""
+
+        raise NotImplementedError
+
+    async def reply_message(
+        self, channel_id: int, message_id: int, content: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Reply to a message (paced lifecycle write — a send with a
+        reference)."""
+
+        raise NotImplementedError
+
+    async def forward_message(
+        self,
+        channel_id: int,
+        message_id: int,
+        target_channel_id: int,
+        *,
+        priority: Priority = Priority.LOW,
+    ) -> None:
+        """Forward a message to another channel (paced lifecycle write)."""
+
+        raise NotImplementedError
+
+    async def ack_message(
+        self, channel_id: int, message_id: int, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Ack one message — read-state realism (paced lifecycle write)."""
+
+        raise NotImplementedError
+
+    async def ack_channel(self, channel_id: int, *, priority: Priority = Priority.LOW) -> None:
+        """Ack the channel's last message (paced lifecycle write)."""
+
+        raise NotImplementedError
+
+    async def remove_reaction(
+        self, channel_id: int, message_id: int, emoji: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Remove this account's own reaction from a message (paced
+        lifecycle write)."""
+
+        raise NotImplementedError
+
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        """The user's profile (paced Track A read); None when Discord
+        refuses (unknown user, no shared guild)."""
+
+        raise NotImplementedError
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        """The user's mutual friends (paced Track A read); None when the
+        user cannot be resolved, [] when there are none."""
+
+        raise NotImplementedError
+
     async def cooldown_set(
         self,
         key: str,

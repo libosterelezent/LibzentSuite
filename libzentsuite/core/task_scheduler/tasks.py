@@ -103,6 +103,9 @@ class Task:
     #: target message for reaction/button actions (emoji / custom_id rides
     #: in ``content``; the scheduler treats both opaquely)
     message_id: int | None = None
+    #: destination channel for forward actions (Track A lifecycle);
+    #: None for every action that is not a forward
+    target_channel_id: int | None = None
     priority: int = Priority.NORMAL
     submitted_at: float = field(default_factory=time.time)
     #: monotonic twin of submitted_at — the ONLY clock age math may use

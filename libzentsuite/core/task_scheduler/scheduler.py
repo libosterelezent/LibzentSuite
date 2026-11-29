@@ -653,6 +653,7 @@ class TaskScheduler:
         user_id: int | None = None,
         content: str | None = None,
         message_id: int | None = None,
+        target_channel_id: int | None = None,
         priority: Priority = Priority.NORMAL,
         name: str | None = None,
         timeout: float | None = None,
@@ -680,6 +681,7 @@ class TaskScheduler:
             ("channel_id", channel_id),
             ("user_id", user_id),
             ("message_id", message_id),
+            ("target_channel_id", target_channel_id),
         ):
             if raw is None:
                 continue
@@ -722,6 +724,7 @@ class TaskScheduler:
             user_id=user_id,
             content=content,
             message_id=message_id,
+            target_channel_id=target_channel_id,
             priority=int(prio),
             timeout_s=timeout_s,
             max_retries=retries,
