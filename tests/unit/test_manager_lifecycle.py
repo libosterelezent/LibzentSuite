@@ -577,10 +577,18 @@ class TestReloadChoreography(_TempPluginDirTestCase):
 
         inst.handle_event = handler
         inst.on_disable = traced_disable
+        quiesce_entered = asyncio.Event()
+        orig_quiesce = manager._quiesce_dispatch
+
+        async def traced_quiesce(account: str) -> None:
+            quiesce_entered.set()
+            await orig_quiesce(account)
+
+        manager._quiesce_dispatch = traced_quiesce
         bus.publish_nowait(message("alpha", 1, "x"))
         await started.wait()
         reloading = asyncio.create_task(manager.reload_plugin("spy"))
-        await asyncio.sleep(0.02)  # the reload reaches its quiesce join
+        await quiesce_entered.wait()  # the reload reached its quiesce join
         self.assertFalse(reloading.done())  # parked on the in-flight handler
         release.set()
         out = await reloading

@@ -372,6 +372,7 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
         await manager.activate_account("alpha", FakeServices("alpha"))
         inst = manager._accounts["alpha"]["spy"].instance
         gates = [asyncio.Event() for _ in range(2)]
+        release = asyncio.Event()
         landed: list[int] = []
         order = 0
 
@@ -379,7 +380,7 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
             nonlocal order
             gates[order].set()
             order += 1
-            await asyncio.sleep(0.05)  # inside the 0.1s grace (2x margin)
+            await release.wait()  # parked: deterministic, no grace race
             landed.append(event.message_id)
 
         inst.handle_event = handler
@@ -389,12 +390,13 @@ class TestQuiesceDispatch(unittest.IsolatedAsyncioTestCase):
         await gates[1].wait()
         tasks = set(manager._pending_by_account["alpha"])
         self.assertEqual(len(tasks), 2)
+        release.set()  # both handlers finish inside the grace join
         await manager._quiesce_dispatch("alpha")
         self.assertEqual(sorted(landed), [1, 2])  # both ran to completion
         for task in tasks:
             self.assertTrue(task.done())
             self.assertFalse(task.cancelled())  # joined, not cancelled
-        await asyncio.sleep(0.05)  # the done-callback reap
+        await asyncio.gather(*tasks)  # the done-callback reap, deterministically
         self.assertIsNone(manager._pending_by_account.get("alpha"))
         self.assertNotIn("alpha", manager._dispatch_started)
 
