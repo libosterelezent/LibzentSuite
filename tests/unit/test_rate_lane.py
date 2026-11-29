@@ -165,20 +165,21 @@ class GlobalSendLaneTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(h.lane.grants, 1)  # the drained waiter was not granted
         self.assertEqual(h.lane.status()["waiting"], 0)
 
-    async def test_cancelled_waiter_never_blocks_successors(self) -> None:
         h = GatedHarness()
         h.lane.set_enabled(True)
         await h.lane.enter(Priority.NORMAL)  # grant #1
         h.settle()  # the grant's finally-wake set the gate: drop it
         doomed = asyncio.create_task(h.lane.enter(Priority.NORMAL))
-        await asyncio.sleep(0)  # parks on the spacing wait
+        await asyncio.sleep(0)  # the head parks on the spacing wait
+        successor = asyncio.create_task(h.lane.enter(Priority.NORMAL))
+        await asyncio.sleep(0)  # the successor parks behind the head
         doomed.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await doomed
-        # the dead entry is pruned - a successor grants normally
-        successor = asyncio.create_task(h.lane.enter(Priority.NORMAL))
-        await asyncio.sleep(0)  # parks (or consumes the cancel wake)
-        h.lane.set_prefixrate(1.5)  # same value: the notify still wakes
+        # PHASE-4 (S7-P2): the cancellation's finally-wake ALONE releases
+        # the successor - no config change. The successor's poll advance
+        # carries the clock past the spacing and the grant fires on
+        # the recheck
         await asyncio.wait_for(successor, 5.0)
         self.assertEqual(h.lane.grants, 2)
         self.assertEqual(h.lane.status()["waiting"], 0)
