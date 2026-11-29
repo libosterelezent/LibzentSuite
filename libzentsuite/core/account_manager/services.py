@@ -51,6 +51,7 @@ from ..errors import (
     FlowBlocked,
     PluginError,
     SchedulerError,
+    ServerRateLimit,
     TargetGone,
 )
 from ..event_bus import (
@@ -322,6 +323,7 @@ class AccountPluginServices:
         plugin_data: PluginDataStore | None = None,
         signals: SignalOutbox | None = None,  # core.workspace.signals (W4)
         profile_store: AccountPluginProfilesRepository | None = None,  # P3 profiles
+        rate_limiter: Any = None,  # Track A read pacing (duck-typed limiter)
     ) -> None:
         self._account = account
         self._plugin = plugin
@@ -347,6 +349,8 @@ class AccountPluginServices:
         self._plugin_data = plugin_data
         self._signals = signals
         self._profile_store = profile_store
+        #: shared rate limiter; None = reads run unpaced (the manager wires it)
+        self._rate_limiter = rate_limiter
         #: bounded wait for a task completion ack (seconds; configurable)
         self.task_ack_timeout: float = 30.0
 
@@ -512,6 +516,108 @@ class AccountPluginServices:
                     },
                 )
         return user
+
+    # ---------------------------------------------------------- Track A reads
+    async def _acquire_read_grant(self) -> None:
+        """Wait for this account's next read slot (the ``read`` class).
+
+        Reads pace per account like sends but on their OWN class: a read
+        grant never queues behind the send lane and vice versa.
+        """
+        if self._rate_limiter is None:
+            return
+        await self._rate_limiter.acquire("read", self._account, self._plugin)
+
+    def _report_read_limit(self, exc: ServerRateLimit) -> None:
+        """Teach the limiter a read 429 so the NEXT read waits it out.
+
+        The read contract returns data, not a task id, so the caller owns
+        the retry; the reported cooldown makes that retry honest.
+        """
+        report = getattr(self._rate_limiter, "report_server_limit", None)
+        if callable(report):
+            report(self._account, "read", exc.retry_after, exc.global_)
+
+    def _live_client(self) -> Any:
+        """The account's client; ConnectionError while offline.
+
+        Reads return data — unlike fire-and-ack sends, which the scheduler
+        retries through reconnects — so an offline read must fail loudly
+        instead of answering a silent empty list.
+        """
+        client = self._client()
+        if client is None:
+            raise ConnectionError(f"account {self._account!r} is not running")
+        return client
+
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]:
+        """Read a channel's message history (paced, library page order).
+
+        Newest-first by default and with ``before``; an ``after`` cursor
+        pages forward oldest-first. Each entry is the frozen rich DTO —
+        the same surface the message events carry. Raises ConnectionError
+        while the account is offline, TargetGone when the channel is
+        unusable (call ``validate_channel`` first for flow safety).
+        """
+        client = self._live_client()
+        await self._acquire_read_grant()
+        try:
+            return await client.channel_history(
+                int(channel_id),
+                int(limit),
+                before=None if before is None else int(before),
+                after=None if after is None else int(after),
+            )
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
+    async def channel_pins(self, channel_id: int) -> list[Any]:
+        """The channel's pinned messages, newest first (paced Track A read).
+
+        Same offline/TargetGone contract as ``channel_history``.
+        """
+        client = self._live_client()
+        await self._acquire_read_grant()
+        try:
+            return await client.channel_pins(int(channel_id))
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]:
+        """Server-side message search, newest first (paced Track A read).
+
+        Exactly one of ``channel_id`` / ``guild_id`` must scope the search
+        (ValueError otherwise, raised before a pacing grant is consumed);
+        ``author_id`` optionally filters to one author. Same
+        offline/TargetGone contract as the other reads.
+        """
+        if (channel_id is None) == (guild_id is None):
+            raise ValueError("search needs exactly one of channel_id / guild_id")
+        client = self._live_client()
+        await self._acquire_read_grant()
+        try:
+            return await client.search_messages(
+                str(query),
+                channel_id=None if channel_id is None else int(channel_id),
+                guild_id=None if guild_id is None else int(guild_id),
+                limit=int(limit),
+                author_id=None if author_id is None else int(author_id),
+            )
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
 
     # ------------------------------------------------------------- cooldowns
     def _require_cooldowns(self) -> CooldownService:

@@ -208,6 +208,40 @@ class PluginServices(Protocol):
         """Resolve a user (cached per account in the database); None when
         the account's client cannot resolve them."""
 
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]:
+        """Read a channel's message history (paced Track A read).
+
+        Newest-first by default and with ``before``; an ``after`` cursor
+        pages forward oldest-first (the library's convention). Each entry
+        carries the frozen rich DTO. Raises ConnectionError while the
+        account is offline, TargetGone when the channel is unusable."""
+
+        raise NotImplementedError
+
+    async def channel_pins(self, channel_id: int) -> list[Any]:
+        """The channel's pinned messages, newest first (paced Track A read)."""
+
+        raise NotImplementedError
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]:
+        """Server-side message search, newest first (paced Track A read).
+
+        Exactly one of ``channel_id`` / ``guild_id`` must scope the search
+        (ValueError otherwise). Reads pace on the account's ``read`` class,
+        separate from the send lane."""
+
+        raise NotImplementedError
+
     async def cooldown_set(
         self,
         key: str,

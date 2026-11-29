@@ -2461,6 +2461,7 @@ class AccountManager:
             waiter_registry=self._waiter_registry,
             client_getter=lambda: self._client_of(account_name),
             api_cache_repo=self._api_cache,
+            rate_limiter=self._limiter,
             cooldowns=self._cooldowns,
             plugin_state=self._plugin_state,
             plugin_data=self._plugin_data,
