@@ -1348,6 +1348,7 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
         profiles: Any | None = None,
         bindings: FakeBindingRepo | None = None,
         global_layer: Mapping[str, Any] | None = None,
+        account: str = "alpha",
     ) -> tuple[PluginManager, _ManagerSettingsApi]:
         if profiles is None:
             profiles = FakeProfileRepo()
@@ -1355,7 +1356,7 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
             bindings = FakeBindingRepo({})
         repo = FakeRepo(db=FakeDb(profiles, bindings))
         manager, _, _ = make_manager(repo=repo, global_layer=global_layer)
-        return manager, _ManagerSettingsApi(manager, "alpha", "spy")
+        return manager, _ManagerSettingsApi(manager, account, "spy")
 
     async def test_schema_matches_the_loader_record(self) -> None:
         _manager, api = self._api()
@@ -1399,7 +1400,16 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
                 "channels": {"channels": ["7"]},
             }
         )
-        bindings = FakeBindingRepo({"spy": "pro"})
+        # beta has a DIFFERENT binding with its own profile: the effective
+        # path does its OWN binding lookup (separate from binding()) and
+        # must read the ACCOUNT-SCOPED one
+        profiles.records[("spy", "beta-profile")] = SimpleNamespace(
+            settings={"greeting": "beta-hi", "count": 1}
+        )
+        bindings = FakeBindingRepo(
+            {"spy": "pro"},
+            per_account={"alpha": {"spy": "pro"}, "beta": {"spy": "beta-profile"}},
+        )
         manager, api = self._api(
             profiles=profiles,
             bindings=bindings,
@@ -1409,7 +1419,10 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
         await manager._settings.set_plugin_setting(
             "alpha", "spy", "count", 9, manager._schema_for("spy")
         )
-
+        _beta_manager, beta_api = self._api(
+            profiles=profiles, bindings=bindings, global_layer={"spy": {"enabled_flag": False}},
+            account="beta",
+        )
         out = await api.effective()
 
         # enabled_flag carries a GLOBAL-ONLY value: neither the profile
@@ -1425,6 +1438,11 @@ class TestManagerSettingsApi(unittest.IsolatedAsyncioTestCase):
                 "channels": {"channels": ["7"]},  # the scope rides along
             },
         )
+        # the effective path did its OWN binding lookup and got the
+        # account-scoped one: beta reads beta-profile, not alpha's pro
+        beta_out = await beta_api.effective()
+        self.assertEqual(beta_out["greeting"], "beta-hi")
+        self.assertEqual(beta_out["count"], 1)
 
     async def test_effective_applies_raw_when_validation_fails(self) -> None:
         profiles = FakeProfileRepo()
