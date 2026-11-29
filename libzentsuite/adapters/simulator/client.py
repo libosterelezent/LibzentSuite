@@ -198,6 +198,68 @@ class SimClient:
             return None
         return SimpleNamespace(id=user_id, name=self._world.users[user_id])
 
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]:
+        """World-backed channel history, matching the live pagination contract.
+
+        The world stores messages oldest-first. Default and ``before``
+        reads come back newest-first; an ``after`` cursor pages forward
+        oldest-first — both mirror the library's ``oldest_first``
+        convention. Cursors are exclusive message ids. Each entry is the
+        rich frozen DTO (the same ``_to_dto`` projection edit events carry).
+        """
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        messages = list(self._world.history.get(channel_id, []))
+        if after is not None:
+            return [self._world._to_dto(m) for m in messages if m.id > after][:limit]
+        if before is not None:
+            messages = [m for m in messages if m.id < before]
+        return [self._world._to_dto(m) for m in reversed(messages[-limit:])]
+
+    async def channel_pins(self, channel_id: int) -> list[Any]:
+        """The channel's pinned messages (newest-pinned-first, like the fork)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        pins = self._world.pins.get(channel_id, [])
+        return [self._world._to_dto(m) for m in reversed(pins)]
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]:
+        """World-backed server search: substring match, newest first.
+
+        The world has no search index — the sim scans stored history in
+        channel scope, or every non-DM channel in guild scope (the world
+        is one implicit guild). Raises ValueError when neither or both
+        scope ids are given, mirroring the live adapter's validation.
+        """
+        self._guard_connection()
+        if (channel_id is None) == (guild_id is None):
+            raise ValueError("search needs exactly one of channel_id / guild_id")
+        if channel_id is not None:
+            self._guard_channel(channel_id)
+            channel_ids = [int(channel_id)]
+        else:
+            channel_ids = [cid for cid, is_dm in self._world.dm_channels.items() if not is_dm]
+        needle = query.lower()
+        matches = [
+            m
+            for cid in channel_ids
+            for m in self._world.history.get(cid, [])
+            if (not needle or needle in m.content.lower())
+            and (author_id is None or m.author_id == int(author_id))
+        ]
+        matches.sort(key=lambda m: m.id, reverse=True)
+        return [self._world._to_dto(m) for m in matches[: int(limit)]]
+
     # ---------------------------------------------------------- observability
     @property
     def latency_ms(self) -> float:

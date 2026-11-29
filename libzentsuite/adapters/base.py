@@ -98,6 +98,27 @@ class DiscordClient(Protocol):
 
     async def fetch_user(self, user_id: int) -> Any: ...
 
+    # Track A reads: server-side reads; every entry is the frozen rich DTO
+    # the message events carry. History/pins/search come back newest first,
+    # EXCEPT history with an `after` cursor, which pages forward
+    # oldest-first (the library's `oldest_first` convention). Cursors are
+    # exclusive message ids.
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]: ...
+
+    async def channel_pins(self, channel_id: int) -> list[Any]: ...
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]: ...
+
     # ----- OPTIONAL capability actions (plugin-demanded, pipeline-paced) ------
     async def add_reaction(self, channel_id: int, message_id: int, emoji: str) -> Any:
         """React to a message (kakerareact capability). Raises the shared

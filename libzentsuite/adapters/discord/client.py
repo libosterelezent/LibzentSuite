@@ -73,6 +73,19 @@ CONNECT_TIMEOUT_S = 90.0
 #: minimum clamp: http.py:637 ``max(30.0, max_ratelimit_timeout)``.
 MAX_RATELIMIT_TIMEOUT_S = 30.0
 
+
+def _library_message_cursor(message_id: int) -> Any:
+    """A library Object carrying just the id (the history cursor form).
+
+    The fork's Channel.history accepts before/after as Object(id=N); a
+    bare int does not carry the attribute the library reads. Constructed
+    INSIDE the function so the lazy discord import boundary is respected.
+    """
+    import discord
+
+    return discord.Object(id=message_id)
+
+
 #: round-3 F4-6: the fork's interaction path retries 202s with code
 #: 110000-119999 by sleeping ``retry_after`` with NO cap and exempt from
 #: max_ratelimit_timeout (http.py:936-948); _wrapped_interaction also waits
@@ -1553,6 +1566,83 @@ class RealDiscordClient:
             if type(exc).__name__ == "Forbidden" and "unknown user" in str(exc).lower():
                 return None
             raise
+
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]:
+        """Read a channel's message history (library pagination order).
+
+        Wraps the fork's ``Channel.history``: newest-first by default and
+        with ``before``; an ``after`` cursor pages forward oldest-first
+        (the library's ``oldest_first`` convention). Cursors are exclusive
+        message ids. Each entry is the frozen rich DTO (the same
+        projection as the event surface). Raises TargetGone when the
+        channel is not in the account's cache.
+        """
+        client = self._require_client()
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            raise TargetGone(self._account, f"channel {channel_id} not in cache")
+        dm = self._is_dm_channel(channel)
+        kwargs: dict[str, Any] = {"limit": int(limit)}
+        if before is not None:
+            kwargs["before"] = _library_message_cursor(int(before))
+        if after is not None:
+            kwargs["after"] = _library_message_cursor(int(after))
+        out: list[Any] = []
+        async for msg in channel.history(**kwargs):
+            out.append(convert_message(msg, dm=dm))
+        return out
+
+    async def channel_pins(self, channel_id: int) -> list[Any]:
+        """The channel's pinned messages (newest-first, the library default).
+
+        Iterates the fork's paginated ``pins()`` iterator — the deprecated
+        await-flatten path is avoided on purpose.
+        """
+        client = self._require_client()
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            raise TargetGone(self._account, f"channel {channel_id} not in cache")
+        dm = self._is_dm_channel(channel)
+        return [convert_message(msg, dm=dm) async for msg in channel.pins()]
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]:
+        """Server-side message search (the user-account surface), newest first.
+
+        Exactly one of ``channel_id`` / ``guild_id`` scopes the search (the
+        fork's ``Messageable.search`` / ``Guild.search``; bot accounts do
+        not even have this endpoint). ``author_id`` optionally restricts
+        to one author. Raises ValueError on a malformed scope and
+        TargetGone when the scope is not in the account's cache.
+        """
+        client = self._require_client()
+        scope: Any = None
+        if channel_id is not None and guild_id is None:
+            scope = client.get_channel(int(channel_id))
+            if scope is None:
+                raise TargetGone(self._account, f"channel {channel_id} not in cache")
+        elif guild_id is not None and channel_id is None:
+            scope = client.get_guild(int(guild_id))
+            if scope is None:
+                raise TargetGone(self._account, f"guild {guild_id} not in cache")
+        else:
+            raise ValueError("search needs exactly one of channel_id / guild_id")
+        kwargs: dict[str, Any] = {"limit": int(limit)}
+        if author_id is not None:
+            kwargs["authors"] = [int(author_id)]
+        out: list[Any] = []
+        async for msg in scope.search(query, **kwargs):
+            out.append(convert_message(msg, dm=self._is_dm_channel(getattr(msg, "channel", None))))
+        return out
 
     # ---------------------------------------------------------- observability
     @property
