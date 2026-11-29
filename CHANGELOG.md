@@ -32,6 +32,15 @@ nothing can ship until that hold is lifted; see
   deterministic suite (13.2% -> 89.3%: pass-through, spacing, jitter
   stamps, priority ordering, pause/resume, drain, cancellation).
   Total branch coverage: 80.9%.
+- The `PluginManager` reaches 99.9% coverage (0 missed statements,
+  208 recovered): every lifecycle contract now has deterministic tests
+  — `active_instance_for`'s four validation errors, the profile-binding
+  fallbacks, the dispatch flood bound (both tiers + the rate-limited
+  gate) and quiesce stragglers, the activation epoch fence (straggler and
+  waiter sides) and identity-recheck races, the reload/unload
+  choreographies (validation failure preserves the old copy, teardown
+  error branches), the UI-survival logic, and the settings-API merge.
+  Total branch coverage: 82.3%.
 - The `expect` primitive (client-capability Track B): a send-coupled
   reactive window on the plugin services surface —
   `async with ctx.services.expect(check, timeout) as window:` enters
