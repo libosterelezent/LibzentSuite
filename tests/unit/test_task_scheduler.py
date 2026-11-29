@@ -1099,6 +1099,7 @@ class TestValidation(SchedulerTestBase):
             {"account": "a", "plugin": "p", "action": "message", "content": 42},
             {"account": "a", "plugin": "p", "action": "message", "channel_id": "x"},
             {"account": "a", "plugin": "p", "action": "message", "user_id": True},
+            {"account": "a", "plugin": "p", "action": "forward", "target_channel_id": "x"},
             {"account": "a", "plugin": "p", "action": "message", "timeout": -1},
             {"account": "a", "plugin": "p", "action": "message", "timeout": "soon"},
             {"account": "a", "plugin": "p", "action": "message", "retries": -2},
@@ -1109,6 +1110,13 @@ class TestValidation(SchedulerTestBase):
         for kwargs in cases:
             with self.subTest(**kwargs), self.assertRaises(SchedulerError):
                 self.scheduler.submit(**kwargs)
+    async def test_submit_carries_target_channel_id(self) -> None:
+        """Track A forward tasks carry their destination through to the Task."""
+        task = self.scheduler.submit(
+            "a", "p", "forward", channel_id=1, message_id=2, target_channel_id=3
+        )
+        self.assertEqual(task.target_channel_id, 3)
+        self.assertEqual(task.action, "forward")
 
     async def test_submit_accepts_timeout_zero_and_named_tasks(self) -> None:
         task = self.scheduler.submit("a", "p", "poke", timeout=0, name="custom", retries=0)

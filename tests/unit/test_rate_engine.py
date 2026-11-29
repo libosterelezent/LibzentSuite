@@ -191,6 +191,17 @@ class PacingBasics(unittest.IsolatedAsyncioTestCase):
         second = await manager.acquire("read")
         self.assertAlmostEqual(second.wait_s, float(interval), places=6)
 
+    async def test_track_a_kinds_have_studied_default_intervals(self) -> None:
+        """Every Track A pacing class keeps a studied default above the floor
+        (regression: dropping an entry silently reverts that verb to the
+        unstudied 1.5 s fallback)."""
+        for action in ("read", "reply", "forward", "edit", "delete", "ack", "remove_reaction"):
+            with self.subTest(action=action):
+                interval = DEFAULT_ACTION_INTERVALS.get(action)
+                self.assertIsNotNone(interval)
+                assert interval is not None
+                self.assertGreaterEqual(interval, MIN_ACTION_INTERVAL)
+
     async def test_pacing_event_published(self) -> None:
         bus = EventBus()
         clock = ManualClock(0.0)

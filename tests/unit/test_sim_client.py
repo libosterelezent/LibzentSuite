@@ -439,5 +439,114 @@ class TestReads(unittest.IsolatedAsyncioTestCase):
             await client.search_messages("karma", channel_id=1, guild_id=2)
 
 
+class TestLifecycle(unittest.IsolatedAsyncioTestCase):
+    """Track A lifecycle: edit/delete/reply/forward, acks, unreact, social."""
+
+    async def _seeded(self) -> tuple[SimWorld, SimClient, list[Any]]:
+        world = _world()
+        client = SimClient(world, SYNTHETIC_ALPHA_ID)
+        await client.connect()
+        sent = [
+            world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_BOT_ID, text)
+            for text in ("one", "two")
+        ]
+        return world, client, sent
+
+    async def test_edit_rewrites_and_returns_shape(self) -> None:
+        world, client, sent = await self._seeded()
+        dto = await client.edit_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "edited")
+        self.assertIsInstance(dto, DiscordMessage)
+        self.assertEqual(dto.content, "edited")
+        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].content, "edited")
+
+    async def test_delete_removes_message(self) -> None:
+        world, client, sent = await self._seeded()
+        await client.delete_message(SYNTHETIC_GUILD_CHANNEL, sent[1].id)
+        self.assertEqual([m.id for m in world.history[SYNTHETIC_GUILD_CHANNEL]], [sent[0].id])
+
+    async def test_reply_references_target_in_same_channel(self) -> None:
+        world, client, sent = await self._seeded()
+        dto = await client.reply_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "answer")
+        reply = world.history[SYNTHETIC_GUILD_CHANNEL][-1]
+        self.assertEqual(reply.reference_message_id, sent[0].id)
+        self.assertEqual(reply.author_id, SYNTHETIC_ALPHA_ID)
+        self.assertEqual(dto.id, reply.id)
+
+    async def test_forward_copies_content_to_target_channel(self) -> None:
+        world, client, sent = await self._seeded()
+        world.add_channel(777002, "relay")
+        dto = await client.forward_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, 777002)
+        forwarded = world.history[777002][-1]
+        self.assertEqual(forwarded.content, "one")
+        self.assertEqual(dto.channel_id, 777002)
+
+    async def test_forward_vanished_target_channel_raises_target_gone(self) -> None:
+        _, client, sent = await self._seeded()
+        with self.assertRaises(TargetGone):
+            await client.forward_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, 990009)
+
+    async def test_ack_message_records_read_state(self) -> None:
+        _, client, sent = await self._seeded()
+        await client.ack_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id)
+        self.assertEqual(client.acked, {SYNTHETIC_GUILD_CHANNEL: sent[0].id})
+
+    async def test_ack_channel_takes_last_message(self) -> None:
+        _, client, sent = await self._seeded()
+        await client.ack_channel(SYNTHETIC_GUILD_CHANNEL)
+        self.assertEqual(client.acked, {SYNTHETIC_GUILD_CHANNEL: sent[1].id})
+
+    async def test_ack_channel_noop_on_empty_channel(self) -> None:
+        world = _world()
+        client = SimClient(world, SYNTHETIC_ALPHA_ID)
+        await client.connect()
+        await client.ack_channel(SYNTHETIC_GUILD_CHANNEL)
+        self.assertEqual(client.acked, {})
+
+    async def test_remove_reaction_clears_own_reaction(self) -> None:
+        world, client, sent = await self._seeded()
+        world.react(SYNTHETIC_ALPHA_ID, sent[0].id, "heart")
+        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].reactions[0].count, 1)
+        await client.remove_reaction(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "heart")
+        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].reactions, ())
+
+    async def test_gone_message_raises_target_gone(self) -> None:
+        _, client, _ = await self._seeded()
+        with self.assertRaises(TargetGone):
+            await client.delete_message(SYNTHETIC_GUILD_CHANNEL, 424242)
+        with self.assertRaises(TargetGone):
+            await client.edit_message(SYNTHETIC_GUILD_CHANNEL, 424242, "x")
+
+    async def test_lifecycle_offline_raise_connection_error(self) -> None:
+        world = _world()
+        client = SimClient(world, SYNTHETIC_ALPHA_ID)  # never connected
+        with self.assertRaises(ConnectionError):
+            await client.delete_message(SYNTHETIC_GUILD_CHANNEL, 1)
+        with self.assertRaises(ConnectionError):
+            await client.ack_channel(SYNTHETIC_GUILD_CHANNEL)
+        with self.assertRaises(ConnectionError):
+            await client.fetch_user_profile(SYNTHETIC_BOT_ID)
+
+    async def test_lifecycle_vanished_channel_raises_target_gone(self) -> None:
+        world, client, _ = await self._seeded()
+        world.channel_gone(SYNTHETIC_GUILD_CHANNEL)
+        with self.assertRaises(TargetGone):
+            await client.reply_message(SYNTHETIC_GUILD_CHANNEL, 1, "x")
+
+    async def test_profile_known_and_unknown_user(self) -> None:
+        _, client, _ = await self._seeded()
+        profile = await client.fetch_user_profile(SYNTHETIC_BOT_ID)
+        assert profile is not None
+        self.assertEqual(profile.user.id, SYNTHETIC_BOT_ID)
+        self.assertEqual(profile.user.name, "bot")
+        self.assertIsNone(await client.fetch_user_profile(424242))
+
+    async def test_mutual_friends_from_seeded_graph(self) -> None:
+        world, client, _ = await self._seeded()
+        world.friendships[SYNTHETIC_BOT_ID] = [SYNTHETIC_ALPHA_ID]
+        friends = await client.mutual_friends(SYNTHETIC_BOT_ID)
+        self.assertEqual([f.id for f in (friends or [])], [SYNTHETIC_ALPHA_ID])
+        self.assertIsNone(await client.mutual_friends(424242))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

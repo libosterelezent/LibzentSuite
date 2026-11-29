@@ -862,6 +862,182 @@ class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TargetGone):
             await client.search_messages("wa", guild_id=42)
 
+
+class TestLifecycleBoundary(unittest.IsolatedAsyncioTestCase):
+    """Track A lifecycle verbs on the live boundary (id-only partials).
+
+    SimpleNamespace doubles stand in for the fork's PartialMessage and
+    channel surfaces; the adapter must never need a fetched Message.
+    """
+
+    NotFound = type("NotFound", (Exception,), {})
+    Forbidden = type("Forbidden", (Exception,), {})
+
+    class _Partial:
+        """PartialMessage stand-in recording every lifecycle call."""
+
+        def __init__(self, channel_id: int, message_id: int) -> None:
+            self.channel_id = channel_id
+            self.message_id = message_id
+            self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+        async def edit(self, content: Any = None) -> Any:
+            self.calls.append(("edit", (content,)))
+            return library_message(id=self.message_id, channel=NS(id=self.channel_id))
+
+        async def delete(self, **kwargs: Any) -> None:
+            self.calls.append(("delete", ()))
+
+        async def reply(self, content: Any) -> Any:
+            self.calls.append(("reply", (content,)))
+            return library_message(id=2222, channel=NS(id=self.channel_id))
+
+        async def forward(self, destination: Any) -> Any:
+            self.calls.append(("forward", (destination.id,)))
+            return library_message(id=3333, channel=NS(id=destination.id))
+
+        async def ack(self, **kwargs: Any) -> None:
+            self.calls.append(("ack", ()))
+
+        async def remove_reaction(self, emoji: Any, member: Any) -> None:
+            self.calls.append(("remove_reaction", (emoji, member)))
+
+    class _Channel:
+        """Channel stand-in handing out id-only partials."""
+
+        def __init__(self, channel_id: int) -> None:
+            self.id = channel_id
+            self._partials: dict[int, Any] = {}
+            self.last_message_id: int | None = None
+
+        def get_partial_message(self, message_id: int) -> Any:
+            if message_id not in self._partials:
+                self._partials[message_id] = TestLifecycleBoundary._Partial(self.id, message_id)
+            return self._partials[message_id]
+
+    @staticmethod
+    def _raiser(exc: Exception) -> Any:
+        async def _raise(*args: Any) -> Any:
+            raise exc
+
+        return _raise
+
+    def _client_for(self, lib_client: Any) -> Any:
+        from libzentsuite.adapters.discord.client import RealDiscordClient
+
+        client = RealDiscordClient("tok")
+        client.connected = True
+        _install_lib_client(client, lib_client)
+        client._discord = NS(
+            DMChannel=type("DMChannel", (), {}),
+            HTTPException=type("HTTPException", (Exception,), {}),
+        )
+        return client
+
+    async def test_edit_uses_partial_and_returns_dto(self) -> None:
+        channel = self._Channel(500)
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        dto = await client.edit_message(500, 11, "new text")
+        partial = channel.get_partial_message(11)
+        self.assertEqual(partial.calls, [("edit", ("new text",))])
+        self.assertEqual(dto.id, 11)
+
+    async def test_delete_and_ack_use_partial(self) -> None:
+        channel = self._Channel(500)
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        await client.delete_message(500, 11)
+        await client.ack_message(500, 11)
+        self.assertEqual(channel.get_partial_message(11).calls, [("delete", ()), ("ack", ())])
+
+    async def test_reply_and_forward_return_the_new_dto(self) -> None:
+        channel = self._Channel(500)
+        destination = self._Channel(700)
+
+        def route(cid: int) -> Any:
+            return channel if cid == 500 else destination if cid == 700 else None
+
+        client = self._client_for(NS(get_channel=route, user=None))
+        replied = await client.reply_message(500, 11, "answer")
+        forwarded = await client.forward_message(500, 11, 700)
+        self.assertEqual(replied.id, 2222)
+        self.assertEqual(forwarded.id, 3333)
+        self.assertEqual(
+            channel.get_partial_message(11).calls,
+            [("reply", ("answer",)), ("forward", (700,))],
+        )
+        self.assertEqual(destination._partials, {})  # forward acts via the source partial
+
+    async def test_forward_missing_destination_raises_target_gone(self) -> None:
+        channel = self._Channel(500)
+
+        def route(cid: int) -> Any:
+            return channel if cid == 500 else None
+
+        client = self._client_for(NS(get_channel=route, user=None))
+        with self.assertRaises(TargetGone):
+            await client.forward_message(500, 11, 999)
+
+    async def test_lifecycle_unknown_channel_raises_target_gone(self) -> None:
+        client = self._client_for(NS(get_channel=lambda cid: None, user=None))
+        for call in (
+            lambda: client.edit_message(500, 11, "x"),
+            lambda: client.delete_message(500, 11),
+            lambda: client.reply_message(500, 11, "x"),
+            lambda: client.ack_message(500, 11),
+            lambda: client.ack_channel(500),
+            lambda: client.remove_reaction(500, 11, "heart"),
+        ):
+            with self.assertRaises(TargetGone):
+                await call()
+
+    async def test_ack_channel_acks_last_message_only(self) -> None:
+        channel = self._Channel(500)
+        channel.last_message_id = 99
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        await client.ack_channel(500)
+        self.assertEqual(channel.get_partial_message(99).calls, [("ack", ())])
+
+    async def test_ack_channel_noop_without_last_message(self) -> None:
+        channel = self._Channel(500)
+        channel.last_message_id = None
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        await client.ack_channel(500)  # nothing ever landed: quiet return
+        self.assertEqual(channel._partials, {})
+
+    async def test_ack_channel_without_partial_factory_raises(self) -> None:
+        client = self._client_for(NS(get_channel=lambda cid: NS(last_message_id=99), user=None))
+        with self.assertRaises(TargetGone):
+            await client.ack_channel(500)
+
+    async def test_remove_reaction_passes_own_user_as_member(self) -> None:
+        channel = self._Channel(500)
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=NS(id=777)))
+        await client.remove_reaction(500, 11, "heart")
+        emoji, member = channel.get_partial_message(11).calls[0][1]
+        self.assertEqual((emoji, member.id), ("heart", 777))
+
+    async def test_profile_none_on_refusal(self) -> None:
+        for exc in (self.NotFound("404"), self.Forbidden("403")):
+            client = self._client_for(
+                NS(get_channel=lambda cid: None, fetch_user_profile=self._raiser(exc))
+            )
+            self.assertIsNone(await client.fetch_user_profile(9))
+
+    async def test_mutual_friends_none_when_user_gone(self) -> None:
+        client = self._client_for(
+            NS(get_channel=lambda cid: None, fetch_user=self._raiser(self.NotFound("404")))
+        )
+        self.assertIsNone(await client.mutual_friends(9))
+
+    async def test_mutual_friends_empty_when_refused(self) -> None:
+        async def fake_fetch_user(uid: int) -> Any:
+            return NS(fetch_mutual_friends=self._raiser(self.Forbidden("403")))
+
+        client = self._client_for(
+            NS(get_channel=lambda cid: None, fetch_user=fake_fetch_user)
+        )
+        self.assertEqual(await client.mutual_friends(9), [])
+
 class _LibErrors:
     """discord.errors stand-ins shaped like discord.py-self 2.1.0."""
 
