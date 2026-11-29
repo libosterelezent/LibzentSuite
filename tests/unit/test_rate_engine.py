@@ -22,7 +22,9 @@ from libzentsuite.core.event_bus import EventBus, RateLimitTriggered
 from libzentsuite.core.priority import Priority
 from libzentsuite.core.rate_limit_manager import Grant, RateLimitManager
 from libzentsuite.core.rate_limit_manager.engine import (
+    DEFAULT_ACTION_INTERVALS,
     GLOBAL_KEY,
+    MIN_ACTION_INTERVAL,
     POLL_INTERVAL,
     ManualClock,
     _Entry,
@@ -174,6 +176,20 @@ class PacingBasics(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.wait_s, 0.0)
         second = await manager.acquire(ACTION)
         self.assertAlmostEqual(second.wait_s, 1.5, places=6)
+
+    async def test_read_action_has_studied_default_interval(self) -> None:
+        """Track A reads pace on their own class, above the floor by default
+        (regression: removing the entry silently drops reads to the unstudied
+        1.5 s fallback)."""
+        interval = DEFAULT_ACTION_INTERVALS.get("read")
+        self.assertIsNotNone(interval)
+        assert interval is not None
+        self.assertGreaterEqual(interval, MIN_ACTION_INTERVAL)
+        manager = make_manager()
+        first = await manager.acquire("read")
+        self.assertEqual(first.wait_s, 0.0)
+        second = await manager.acquire("read")
+        self.assertAlmostEqual(second.wait_s, float(interval), places=6)
 
     async def test_pacing_event_published(self) -> None:
         bus = EventBus()

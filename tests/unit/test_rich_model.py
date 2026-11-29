@@ -35,6 +35,7 @@ from libzentsuite.core.event_bus import (
     MessageReceived,
     ReactionAdded,
 )
+from libzentsuite.core.errors import TargetGone
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -734,6 +735,132 @@ class TestLiveClientBoundary(unittest.IsolatedAsyncioTestCase):
         assert client.latency_ms is not None
         self.assertAlmostEqual(client.latency_ms, 21.0)
 
+
+
+class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
+    """Track A read verbs on the live boundary: cursors, iterators, scope.
+
+    SimpleNamespace channels double the fork's Messageable surface; the
+    history cursor objects are the REAL library ones (the fork ships in
+    the venv — offline import, no network).
+    """
+
+    class _ReadChannel:
+        """Messageable/Guild-search stand-in recording every call."""
+
+        def __init__(self, messages: list[Any]) -> None:
+            self.messages = messages
+            self.history_kwargs: dict[str, Any] | None = None
+            self.search_args: tuple[Any, ...] | None = None
+
+        async def history(self, **kwargs: Any) -> Any:
+            self.history_kwargs = kwargs
+            for m in self.messages:
+                yield m
+
+        def pins(self) -> Any:
+            return self._rows()
+
+        def search(self, query: str, **kwargs: Any) -> Any:
+            self.search_args = (query, kwargs)
+            return self._rows()
+
+        async def _rows(self) -> Any:
+            for m in self.messages:
+                yield m
+
+    def _ready_client(self, lib_client: Any, dm_type: Any = None) -> Any:
+        from libzentsuite.adapters.discord.client import RealDiscordClient
+
+        client = RealDiscordClient("tok")
+        client.connected = True
+        _install_lib_client(client, lib_client)
+        client._discord = NS(DMChannel=dm_type if dm_type is not None else type("DMChannel", (), {}))
+        return client
+
+    async def test_history_converts_and_passes_cursor_objects(self) -> None:
+        rows = [library_message(id=1001), library_message(id=1002)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(NS(get_channel=lambda cid: channel))
+        out = await client.channel_history(500, 25, before=990)
+        assert channel.history_kwargs is not None
+        self.assertEqual(channel.history_kwargs["limit"], 25)
+        self.assertEqual(channel.history_kwargs["before"].id, 990)
+        self.assertNotIn("after", channel.history_kwargs)
+        self.assertEqual([m.id for m in out], [1001, 1002])
+        self.assertEqual(out[0].author_id, 999999)  # converted DTO, not lib object
+        self.assertFalse(out[0].dm)
+
+    async def test_history_after_cursor_passed_through(self) -> None:
+        rows = [library_message(id=1001)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(NS(get_channel=lambda cid: channel))
+        await client.channel_history(500, 25, after=980)
+        assert channel.history_kwargs is not None
+        self.assertEqual(channel.history_kwargs["after"].id, 980)
+
+    async def test_history_unknown_channel_raises_target_gone(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None))
+        with self.assertRaises(TargetGone):
+            await client.channel_history(500, 10)
+
+    async def test_history_dm_channel_sets_dm_flag(self) -> None:
+        dm_type = type("DMChannel", (), {})
+
+        class _DMChannel(self._ReadChannel, dm_type):
+            pass
+
+        channel = _DMChannel([library_message(id=1001)])
+        client = self._ready_client(NS(get_channel=lambda cid: channel), dm_type=dm_type)
+        out = await client.channel_history(500, 10)
+        self.assertTrue(out[0].dm)
+
+    async def test_pins_iterates_and_converts(self) -> None:
+        rows = [library_message(id=1001), library_message(id=1002)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(NS(get_channel=lambda cid: channel))
+        out = await client.channel_pins(500)
+        self.assertEqual([m.id for m in out], [1001, 1002])
+        self.assertEqual(out[0].content, "$mu")
+
+    async def test_pins_unknown_channel_raises_target_gone(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None))
+        with self.assertRaises(TargetGone):
+            await client.channel_pins(500)
+
+    async def test_search_channel_scope_passes_query_and_authors(self) -> None:
+        rows = [library_message(id=1001)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(
+            NS(get_channel=lambda cid: channel, get_guild=lambda gid: None)
+        )
+        out = await client.search_messages("wa", channel_id=500, limit=5, author_id=999999)
+        assert channel.search_args is not None
+        query, kwargs = channel.search_args
+        self.assertEqual(query, "wa")
+        self.assertEqual(kwargs, {"limit": 5, "authors": [999999]})
+        self.assertEqual([m.id for m in out], [1001])
+
+    async def test_search_guild_scope_uses_guild_lookup(self) -> None:
+        rows = [library_message(id=1002)]
+        guild = self._ReadChannel(rows)  # only the search member is used
+        client = self._ready_client(NS(get_channel=lambda cid: None, get_guild=lambda gid: guild))
+        out = await client.search_messages("wa", guild_id=42)
+        self.assertEqual([m.id for m in out], [1002])
+
+    async def test_search_scope_validation(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None, get_guild=lambda gid: None))
+        with self.assertRaises(ValueError):
+            await client.search_messages("wa")
+        with self.assertRaises(ValueError):
+            await client.search_messages("wa", channel_id=1, guild_id=2)
+
+    async def test_search_unknown_scope_raises_target_gone(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None, get_guild=lambda gid: None))
+        with self.assertRaises(TargetGone):
+            await client.search_messages("wa", channel_id=500)
+        with self.assertRaises(TargetGone):
+            await client.search_messages("wa", guild_id=42)
 
 class _LibErrors:
     """discord.errors stand-ins shaped like discord.py-self 2.1.0."""

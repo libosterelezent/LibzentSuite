@@ -53,6 +53,7 @@ def make_services(
     client: FakeClient | None = None,
     settings_dict: dict[str, Any] | None = None,
     ack_registry: TaskAckRegistry | None = None,
+    rate_limiter: Any = None,
 ) -> AccountPluginServices:
     """Direct AccountPluginServices construction with sensible defaults."""
     cache = DiscordCache("alpha")
@@ -66,6 +67,7 @@ def make_services(
         cache=cache,
         settings_dict=settings_dict if settings_dict is not None else {"k": 1},
         ack_registry=ack_registry,
+        rate_limiter=rate_limiter,
         client_getter=lambda: client,
     )
 
@@ -801,3 +803,94 @@ class _PausingRepo:
 
     async def accounts(self) -> list[str]:
         return sorted(self._rows)
+
+
+class _RecordingLimiter:
+    """Duck-typed limiter recording acquire/report calls (instant grants)."""
+
+    def __init__(self) -> None:
+        self.acquired: list[tuple[str, str | None, str | None]] = []
+        self.reported: list[tuple[str, str, float, bool]] = []
+
+    async def acquire(
+        self, action: str, account: str | None = None, plugin: str | None = None, priority: Any = 0
+    ) -> Any:
+        self.acquired.append((action, account, plugin))
+        return None
+
+    def report_server_limit(
+        self, account: str, action: str, retry_after: float, global_: bool = False
+    ) -> None:
+        self.reported.append((account, action, retry_after, global_))
+
+
+class TrackAReadsTests(unittest.IsolatedAsyncioTestCase):
+    """Track A reads: read pacing class, 429 reporting, offline, passthrough."""
+
+    async def test_history_paces_on_read_class_and_passes_cursors(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.history_rows = ["h1", "h2"]
+        services = make_services(client=client, rate_limiter=limiter)
+        rows = await services.channel_history(100, 5, before=991)
+        self.assertEqual(limiter.acquired, [("read", "alpha", "exporter")])
+        self.assertEqual(rows, ["h1", "h2"])
+        self.assertEqual(client.reads, [("history", 100, 5, 991, None)])
+
+    async def test_pins_paced_and_returned(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.pin_rows = ["p1"]
+        services = make_services(client=client, rate_limiter=limiter)
+        rows = await services.channel_pins(100)
+        self.assertEqual(rows, ["p1"])
+        self.assertEqual(limiter.acquired, [("read", "alpha", "exporter")])
+        self.assertEqual(client.reads, [("pins", 100)])
+
+    async def test_search_paces_and_passes_scope(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.search_rows = ["s1"]
+        services = make_services(client=client, rate_limiter=limiter)
+        rows = await services.search_messages("q", channel_id=100, limit=3, author_id=7)
+        self.assertEqual(rows, ["s1"])
+        self.assertEqual(limiter.acquired, [("read", "alpha", "exporter")])
+        self.assertEqual(client.reads, [("search", "q", 100, None, 3, 7)])
+
+    async def test_search_scope_validated_before_any_grant(self) -> None:
+        """Malformed scopes burn no pacing slot and never reach the client."""
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        services = make_services(client=client, rate_limiter=limiter)
+        with self.assertRaises(ValueError):
+            await services.search_messages("q")
+        with self.assertRaises(ValueError):
+            await services.search_messages("q", channel_id=1, guild_id=2)
+        self.assertEqual(limiter.acquired, [])
+        self.assertEqual(client.reads, [])
+
+    async def test_read_server_limit_reported_and_reraised(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.read_error = ServerRateLimit(7.5, True)
+        services = make_services(client=client, rate_limiter=limiter)
+        with self.assertRaises(ServerRateLimit):
+            await services.channel_history(100, 5)
+        self.assertEqual(limiter.reported, [("alpha", "read", 7.5, True)])
+        self.assertEqual(client.reads, [])  # failed before recording
+
+    async def test_offline_read_raises_connection_error(self) -> None:
+        """No live client: reads fail loudly, never a silent empty list."""
+        services = make_services(client=None, rate_limiter=_RecordingLimiter())
+        with self.assertRaises(ConnectionError):
+            await services.channel_history(100, 5)
+        with self.assertRaises(ConnectionError):
+            await services.channel_pins(100)
+        with self.assertRaises(ConnectionError):
+            await services.search_messages("q", channel_id=100)
+
+    async def test_reads_run_unpaced_without_limiter(self) -> None:
+        client = FakeClient()
+        services = make_services(client=client)
+        await services.channel_pins(100)
+        self.assertEqual(client.reads, [("pins", 100)])

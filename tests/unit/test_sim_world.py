@@ -542,5 +542,61 @@ class TestChannelGone(unittest.IsolatedAsyncioTestCase):
             guild.channel_gone(SYNTHETIC_GUILD_CHANNEL)
 
 
+class TestPins(unittest.TestCase):
+    """World pin state: append order, idempotence, unpin, gone cascade."""
+
+    def _pinned_world(self) -> SimWorld:
+        world = _basic_world()
+        first = world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_ALPHA_ID, "p1")
+        second = world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_BETA_ID, "p2")
+        world.pin(SYNTHETIC_GUILD_CHANNEL, first.id)
+        world.pin(SYNTHETIC_GUILD_CHANNEL, second.id)
+        return world
+
+    def test_pin_appends_in_pin_order_and_is_idempotent(self) -> None:
+        world = self._pinned_world()
+        first = world.history[SYNTHETIC_GUILD_CHANNEL][0]
+        world.pin(SYNTHETIC_GUILD_CHANNEL, first.id)  # already pinned: no dup
+        self.assertEqual(
+            [m.id for m in world.pins[SYNTHETIC_GUILD_CHANNEL]],
+            [m.id for m in world.history[SYNTHETIC_GUILD_CHANNEL]],
+        )
+
+    def test_pin_unknown_message_raises(self) -> None:
+        world = self._pinned_world()
+        with self.assertRaises(KeyError):
+            world.pin(SYNTHETIC_GUILD_CHANNEL, 424242)
+
+    def test_pin_in_wrong_channel_raises(self) -> None:
+        """A message id from one channel cannot pin into another."""
+        world = self._pinned_world()
+        world.add_channel(990001, "other")
+        message = world.history[SYNTHETIC_GUILD_CHANNEL][0]
+        with self.assertRaises(KeyError):
+            world.pin(990001, message.id)
+
+    def test_unpin_is_silent_when_never_pinned(self) -> None:
+        world = self._pinned_world()
+        world.unpin(SYNTHETIC_GUILD_CHANNEL, 424242)  # never pinned: no error
+        self.assertEqual(len(world.pins[SYNTHETIC_GUILD_CHANNEL]), 2)
+
+    def test_unpin_removes_only_that_pin(self) -> None:
+        world = self._pinned_world()
+        first, second = world.history[SYNTHETIC_GUILD_CHANNEL]
+        world.unpin(SYNTHETIC_GUILD_CHANNEL, first.id)
+        self.assertEqual([m.id for m in world.pins[SYNTHETIC_GUILD_CHANNEL]], [second.id])
+
+    def test_channel_gone_clears_pins(self) -> None:
+        world = self._pinned_world()
+        world.channel_gone(SYNTHETIC_GUILD_CHANNEL)
+        self.assertNotIn(SYNTHETIC_GUILD_CHANNEL, world.pins)
+
+    def test_delete_message_cascades_pin_removal(self) -> None:
+        world = self._pinned_world()
+        first, second = world.history[SYNTHETIC_GUILD_CHANNEL]
+        world.delete_message(first.id)
+        self.assertEqual([m.id for m in world.pins[SYNTHETIC_GUILD_CHANNEL]], [second.id])
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

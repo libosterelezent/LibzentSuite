@@ -321,5 +321,123 @@ class TestSnapshotAndLatency(unittest.IsolatedAsyncioTestCase):
         self.assertLess(client_module.LATENCY_MIN_MS, client_module.LATENCY_MAX_MS)
 
 
+class TestReads(unittest.IsolatedAsyncioTestCase):
+    """Track A read surface: pagination parity, pins, search, guards."""
+
+    async def _seeded(self) -> tuple[SimWorld, SimClient, list[Any]]:
+        world = _world()
+        client = SimClient(world, SYNTHETIC_ALPHA_ID)
+        await client.connect()
+        sent = [
+            world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_BOT_ID, text)
+            for text in ("one", "two", "three")
+        ]
+        return world, client, sent
+
+    async def test_history_default_is_newest_first(self) -> None:
+        _, client, _ = await self._seeded()
+        rows = await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 10)
+        self.assertEqual([r.content for r in rows], ["three", "two", "one"])
+
+    async def test_history_limit_takes_newest_window(self) -> None:
+        _, client, _ = await self._seeded()
+        rows = await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 2)
+        self.assertEqual([r.content for r in rows], ["three", "two"])
+
+    async def test_history_before_is_exclusive(self) -> None:
+        _, client, sent = await self._seeded()
+        rows = await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 10, before=sent[1].id)
+        self.assertEqual([r.content for r in rows], ["one"])
+
+    async def test_history_after_pages_forward_oldest_first(self) -> None:
+        """Live parity: the library flips to oldest-first when an ``after``
+        cursor is given (its ``oldest_first`` default)."""
+        _, client, sent = await self._seeded()
+        rows = await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 10, after=sent[0].id)
+        self.assertEqual([r.content for r in rows], ["two", "three"])
+
+    async def test_history_returns_rich_dto(self) -> None:
+        _, client, _ = await self._seeded()
+        rows = await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 10)
+        dto = rows[0]
+        self.assertIsInstance(dto, DiscordMessage)
+        self.assertEqual(dto.author_id, SYNTHETIC_BOT_ID)
+        self.assertEqual(dto.channel_id, SYNTHETIC_GUILD_CHANNEL)
+        self.assertEqual(dto.content, "three")
+
+    async def test_reads_offline_raise_connection_error(self) -> None:
+        """Live parity: the real adapter resolves the session before any
+        read, so an offline client raises instead of answering world state."""
+        world = _world()
+        client = SimClient(world, SYNTHETIC_ALPHA_ID)  # never connected
+        with self.assertRaises(ConnectionError):
+            await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 10)
+        with self.assertRaises(ConnectionError):
+            await client.channel_pins(SYNTHETIC_GUILD_CHANNEL)
+        with self.assertRaises(ConnectionError):
+            await client.search_messages("x", channel_id=SYNTHETIC_GUILD_CHANNEL)
+
+    async def test_reads_vanished_channel_raise_target_gone(self) -> None:
+        world, client, _ = await self._seeded()
+        world.channel_gone(SYNTHETIC_GUILD_CHANNEL)
+        with self.assertRaises(TargetGone):
+            await client.channel_history(SYNTHETIC_GUILD_CHANNEL, 10)
+        with self.assertRaises(TargetGone):
+            await client.channel_pins(SYNTHETIC_GUILD_CHANNEL)
+        with self.assertRaises(TargetGone):
+            await client.search_messages("x", channel_id=SYNTHETIC_GUILD_CHANNEL)
+
+    async def test_pins_newest_pinned_first(self) -> None:
+        world, client, sent = await self._seeded()
+        world.pin(SYNTHETIC_GUILD_CHANNEL, sent[0].id)
+        world.pin(SYNTHETIC_GUILD_CHANNEL, sent[1].id)
+        rows = await client.channel_pins(SYNTHETIC_GUILD_CHANNEL)
+        self.assertEqual([r.id for r in rows], [sent[1].id, sent[0].id])
+
+    async def test_pins_empty_when_none_pinned(self) -> None:
+        _, client, _ = await self._seeded()
+        self.assertEqual(await client.channel_pins(SYNTHETIC_GUILD_CHANNEL), [])
+
+    async def test_unpin_removes_pin(self) -> None:
+        world, client, sent = await self._seeded()
+        world.pin(SYNTHETIC_GUILD_CHANNEL, sent[0].id)
+        world.unpin(SYNTHETIC_GUILD_CHANNEL, sent[0].id)
+        self.assertEqual(await client.channel_pins(SYNTHETIC_GUILD_CHANNEL), [])
+
+    async def test_search_channel_scope_content_match_newest_first(self) -> None:
+        world, client, _ = await self._seeded()
+        world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_ALPHA_ID, "snake karma")
+        world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_ALPHA_ID, "plain text")
+        rows = await client.search_messages("karma", channel_id=SYNTHETIC_GUILD_CHANNEL)
+        self.assertEqual([r.content for r in rows], ["snake karma"])
+
+    async def test_search_author_filter_and_limit(self) -> None:
+        world, client, _ = await self._seeded()
+        for i in range(4):
+            world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_BOT_ID, f"karma {i}")
+            world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_ALPHA_ID, f"karma {i}")
+        rows = await client.search_messages(
+            "karma", channel_id=SYNTHETIC_GUILD_CHANNEL, limit=2, author_id=SYNTHETIC_BOT_ID
+        )
+        self.assertEqual([r.author_id for r in rows], [SYNTHETIC_BOT_ID, SYNTHETIC_BOT_ID])
+        self.assertEqual([r.content for r in rows], ["karma 3", "karma 2"])
+
+    async def test_search_guild_scope_scans_non_dm_channels(self) -> None:
+        world, client, _ = await self._seeded()
+        world.add_channel(777001, "second")
+        world.deliver(777001, SYNTHETIC_BOT_ID, "karma elsewhere")
+        dm = world.dm_channel_for(SYNTHETIC_ALPHA_ID, SYNTHETIC_BOT_ID)
+        world.deliver(dm, SYNTHETIC_BOT_ID, "karma secret", dm=True)
+        rows = await client.search_messages("karma", guild_id=1)
+        self.assertEqual([r.content for r in rows], ["karma elsewhere"])
+
+    async def test_search_scope_validation(self) -> None:
+        _, client, _ = await self._seeded()
+        with self.assertRaises(ValueError):
+            await client.search_messages("karma")
+        with self.assertRaises(ValueError):
+            await client.search_messages("karma", channel_id=1, guild_id=2)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

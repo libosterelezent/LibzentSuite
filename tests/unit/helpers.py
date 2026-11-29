@@ -456,6 +456,12 @@ class FakeClient:
         self.dm_channels: dict[int, int] = {}
         self._snapshot = snapshot if snapshot is not None else default_snapshot()
         self._next_msg_id = 1000
+        #: Track A read recording + failure knob (None = reads succeed)
+        self.reads: list[tuple[Any, ...]] = []
+        self.read_error: Exception | None = None
+        self.history_rows: list[DiscordMessage] = []
+        self.pin_rows: list[DiscordMessage] = []
+        self.search_rows: list[DiscordMessage] = []
 
     async def connect(self) -> None:
         if self.fail_connect:
@@ -496,6 +502,34 @@ class FakeClient:
 
     async def fetch_user(self, user_id: int) -> Any:
         return {"id": int(user_id)}
+
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[DiscordMessage]:
+        if self.read_error is not None:
+            raise self.read_error
+        self.reads.append(("history", int(channel_id), int(limit), before, after))
+        return self.history_rows[: int(limit)]
+
+    async def channel_pins(self, channel_id: int) -> list[DiscordMessage]:
+        if self.read_error is not None:
+            raise self.read_error
+        self.reads.append(("pins", int(channel_id)))
+        return list(self.pin_rows)
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[DiscordMessage]:
+        if self.read_error is not None:
+            raise self.read_error
+        self.reads.append(("search", query, channel_id, guild_id, int(limit), author_id))
+        return self.search_rows[: int(limit)]
 
     def cached_snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(self._snapshot)
