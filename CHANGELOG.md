@@ -97,6 +97,17 @@ nothing can ship until that hold is lifted; see
   Discord refuses) and `mutual_friends` (None when the user is
   unresolvable) ride the `read` pacing class. The simulator gained a
   seeded friend graph and per-account ack state.
+- The plugin-owned parsing rule system (the parser-manager design
+  contract): `libzentsuite.parsers.rules` ships the shared vocabulary
+  — `Rule` (stable identity + one fused match-and-extract
+  `evaluate`), `RuleMatch` (event + extracted data), `ParseResult`
+  (all matches, empty on no-match, `.first` for the single case),
+  `ParserContext` (parser + account), `evaluate_rules` (all-matches
+  walk with rule-level `exclusive` stop — first-match and priority
+  are its degenerate cases), and `RuleBasedParser` (the recommended
+  backend: declare `parser_id`/`rules`, `parse` comes free). The
+  `ParserManager` registry stays rule-unaware; rules recognize and
+  never act.
 
 ### Removed
 - The self-command hub (`core.plugin_manager.commands`): `COMMAND_HUB`,
