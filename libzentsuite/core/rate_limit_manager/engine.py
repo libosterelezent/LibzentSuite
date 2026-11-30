@@ -104,6 +104,14 @@ DEFAULT_ACTION_INTERVALS: dict[str, float] = {
     "dm": 2.6,
     "reaction": 2.5,  # shared account bucket — serial only
     "button": 3.0,  # interaction route — independent bucket
+    "read": 2.0,  # Track A reads: history/pins/search share one class —
+    # search is Discord's most-throttled user-account REST route
+    "reply": 2.6,  # Track A lifecycle: replies ARE sends (send family)
+    "forward": 2.6,  # send family — forwards land like messages
+    "edit": 2.5,  # per-message mutation, low volume
+    "delete": 2.5,  # per-message mutation, low volume
+    "ack": 1.5,  # read-state signal — cheapest, most human-looking
+    "remove_reaction": 2.5,  # reaction family (add/remove own clocks)
 }
 
 #: jitter window paired with the learned defaults (no-policy traffic):

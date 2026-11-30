@@ -305,6 +305,7 @@ class FakeScheduler:
         user_id: int | None = None,
         content: str | None = None,
         message_id: int | None = None,
+        target_channel_id: int | None = None,
         priority: Any = None,
         name: str | None = None,
         timeout: float | None = None,
@@ -326,6 +327,7 @@ class FakeScheduler:
             user_id=user_id,
             content=content,
             message_id=message_id,
+            target_channel_id=target_channel_id,
             priority=priority,
             status="queued",
             grant_wait_ms=12.0,
@@ -456,6 +458,18 @@ class FakeClient:
         self.dm_channels: dict[int, int] = {}
         self._snapshot = snapshot if snapshot is not None else default_snapshot()
         self._next_msg_id = 1000
+        #: Track A read recording + failure knob (None = reads succeed)
+        self.reads: list[tuple[Any, ...]] = []
+        self.read_error: Exception | None = None
+        self.history_rows: list[DiscordMessage] = []
+        self.pin_rows: list[DiscordMessage] = []
+        self.search_rows: list[DiscordMessage] = []
+        #: lifecycle action recording (action -> args tuple, in order)
+        self.lifecycle: list[tuple[str, tuple[Any, ...]]] = []
+        self.profile_calls: list[int] = []
+        self.mutual_calls: list[int] = []
+        self.profile_rows: list[Any] = []
+        self.mutual_rows: list[Any] | None = []
 
     async def connect(self) -> None:
         if self.fail_connect:
@@ -496,6 +510,74 @@ class FakeClient:
 
     async def fetch_user(self, user_id: int) -> Any:
         return {"id": int(user_id)}
+
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[DiscordMessage]:
+        if self.read_error is not None:
+            raise self.read_error
+        self.reads.append(("history", int(channel_id), int(limit), before, after))
+        return self.history_rows[: int(limit)]
+
+    async def channel_pins(self, channel_id: int) -> list[DiscordMessage]:
+        if self.read_error is not None:
+            raise self.read_error
+        self.reads.append(("pins", int(channel_id)))
+        return list(self.pin_rows)
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[DiscordMessage]:
+        if self.read_error is not None:
+            raise self.read_error
+        self.reads.append(("search", query, channel_id, guild_id, int(limit), author_id))
+        return self.search_rows[: int(limit)]
+
+    async def edit_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        self.lifecycle.append(("edit", (int(channel_id), int(message_id), content)))
+        return self._message(int(channel_id), content, dm=False)
+
+    async def delete_message(self, channel_id: int, message_id: int) -> None:
+        self.lifecycle.append(("delete", (int(channel_id), int(message_id))))
+
+    async def reply_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        self.lifecycle.append(("reply", (int(channel_id), int(message_id), content)))
+        return self._message(int(channel_id), content, dm=False)
+
+    async def forward_message(
+        self, channel_id: int, message_id: int, target_channel_id: int
+    ) -> Any:
+        self.lifecycle.append(
+            ("forward", (int(channel_id), int(message_id), int(target_channel_id)))
+        )
+        return self._message(int(target_channel_id), "forwarded", dm=False)
+
+    async def ack_message(self, channel_id: int, message_id: int) -> None:
+        self.lifecycle.append(("ack", (int(channel_id), int(message_id))))
+
+    async def ack_channel(self, channel_id: int) -> None:
+        self.lifecycle.append(("ack_channel", (int(channel_id),)))
+
+    async def remove_reaction(self, channel_id: int, message_id: int, emoji: str) -> None:
+        self.lifecycle.append(("remove_reaction", (int(channel_id), int(message_id), emoji)))
+
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        self.profile_calls.append(int(user_id))
+        if self.read_error is not None:
+            raise self.read_error
+        return self.profile_rows[int(user_id)] if int(user_id) < len(self.profile_rows) else None
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        self.mutual_calls.append(int(user_id))
+        if self.read_error is not None:
+            raise self.read_error
+        return self.mutual_rows
 
     def cached_snapshot(self) -> dict[str, Any]:
         return copy.deepcopy(self._snapshot)

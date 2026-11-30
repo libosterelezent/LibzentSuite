@@ -146,6 +146,10 @@ class WorldMessage:
     attachments: tuple[DiscordAttachment, ...] = ()
     reactions: tuple[DiscordReaction, ...] = ()
     reference_message_id: int | None = None
+    #: emoji -> reacting user ids (aggregate reactions carry no ownership;
+    # a removal may only consume its own owner's add — live parity with
+    # removing a reaction you never added: a silent 204)
+    reaction_owners: dict[str, set[int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -181,6 +185,12 @@ class SimWorld:
         self.history: dict[int, list[WorldMessage]] = {}
         #: append-only record of every DELIVERED message (survives deletion)
         self.journal: list[WorldMessage] = []
+        #: channel_id -> pinned messages in PIN order (world.pin appends;
+        # the sim adapter returns them newest-pinned-first, like the fork)
+        self.pins: dict[int, list[WorldMessage]] = {}
+        #: user_id -> friend ids (scenario-seeded friend graph; empty by
+        # default — mutual_friends stands in for the social read)
+        self.friendships: dict[int, list[int]] = {}
         #: observability for consumed one-shot server limits (ts + details)
         self.blocked_sends: list[dict[str, float | int | bool | None]] = []
         #: channel_id -> deletion timestamp (evidence for abort checks)
@@ -228,6 +238,7 @@ class SimWorld:
         self.channels.pop(channel_id, None)
         self.dm_channels.pop(channel_id, None)
         self.history.pop(channel_id, None)
+        self.pins.pop(channel_id, None)
         self.gone_channels[channel_id] = time.time()
         if was_dm:
             # deliberate divergence from live Discord: the pair->channel
@@ -419,7 +430,14 @@ class SimWorld:
                                 *message.reactions,
                                 DiscordReaction(emoji=emoji, name=name, id=emoji_id, count=1),
                             )
+                        message.reaction_owners.setdefault(emoji, set()).add(user_id)
                     elif kind == "remove":
+                        has_entry = any(r.emoji == emoji for r in message.reactions)
+                        if has_entry and user_id not in message.reaction_owners.get(emoji, set()):
+                            # another account's reaction: live answers a silent
+                            # 204 — the aggregate and the event stay untouched
+                            return
+                        message.reaction_owners.setdefault(emoji, set()).discard(user_id)
                         for index, existing in enumerate(message.reactions):
                             if existing.emoji != emoji:
                                 continue
@@ -480,6 +498,26 @@ class SimWorld:
                     return
         raise KeyError(f"unknown message {message_id}")
 
+    def pin(self, channel_id: int, message_id: int) -> WorldMessage:
+        """Pin a known message (idempotent; pin order is append order).
+
+        State only — the world does not dispatch a pins-update event
+        (the framework's event surface has no CHANNEL_PINS_UPDATE).
+        """
+        for message in self.history.get(channel_id, []):
+            if message.id == message_id:
+                pinned = self.pins.setdefault(channel_id, [])
+                if all(m.id != message_id for m in pinned):
+                    pinned.append(message)
+                return message
+        raise KeyError(f"unknown message {message_id} in channel {channel_id}")
+
+    def unpin(self, channel_id: int, message_id: int) -> None:
+        """Remove a pin (no error when it was never pinned)."""
+        pinned = self.pins.get(channel_id)
+        if pinned:
+            self.pins[channel_id] = [m for m in pinned if m.id != message_id]
+
     def edit_message(self, message_id: int, content: str) -> WorldMessage:
         """Rewrite a message's content and push an edit event to subscribers."""
         for messages in self.history.values():
@@ -524,6 +562,9 @@ class SimWorld:
             for index, message in enumerate(messages):
                 if message.id == message_id:
                     messages.pop(index)
+                    pinned = self.pins.get(channel_id)
+                    if pinned:
+                        self.pins[channel_id] = [m for m in pinned if m.id != message_id]
                     for client in list(self.subscribers):
                         _sees = getattr(client, "can_see", None)
                         if (

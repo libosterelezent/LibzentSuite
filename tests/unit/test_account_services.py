@@ -53,6 +53,8 @@ def make_services(
     client: FakeClient | None = None,
     settings_dict: dict[str, Any] | None = None,
     ack_registry: TaskAckRegistry | None = None,
+    rate_limiter: Any = None,
+    client_getter: Any = None,
 ) -> AccountPluginServices:
     """Direct AccountPluginServices construction with sensible defaults."""
     cache = DiscordCache("alpha")
@@ -66,7 +68,8 @@ def make_services(
         cache=cache,
         settings_dict=settings_dict if settings_dict is not None else {"k": 1},
         ack_registry=ack_registry,
-        client_getter=lambda: client,
+        rate_limiter=rate_limiter,
+        client_getter=client_getter or (lambda: client),
     )
 
 
@@ -801,3 +804,226 @@ class _PausingRepo:
 
     async def accounts(self) -> list[str]:
         return sorted(self._rows)
+
+
+class _RecordingLimiter:
+    """Duck-typed limiter recording acquire/report calls (instant grants)."""
+
+    def __init__(self) -> None:
+        self.acquired: list[tuple[str, str | None, str | None]] = []
+        self.reported: list[tuple[str, str, float, bool]] = []
+
+    async def acquire(
+        self, action: str, account: str | None = None, plugin: str | None = None, priority: Any = 0
+    ) -> Any:
+        self.acquired.append((action, account, plugin))
+        return None
+
+    def report_server_limit(
+        self, account: str, action: str, retry_after: float, global_: bool = False
+    ) -> None:
+        self.reported.append((account, action, retry_after, global_))
+
+
+class TrackAReadsTests(unittest.IsolatedAsyncioTestCase):
+    """Track A reads: read pacing class, 429 reporting, offline, passthrough."""
+
+    async def test_history_paces_on_read_class_and_passes_cursors(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.history_rows = ["h1", "h2"]
+        services = make_services(client=client, rate_limiter=limiter)
+        rows = await services.channel_history(100, 5, before=991)
+        self.assertEqual(limiter.acquired, [("read", "alpha", "exporter")])
+        self.assertEqual(rows, ["h1", "h2"])
+        self.assertEqual(client.reads, [("history", 100, 5, 991, None)])
+
+    async def test_pins_paced_and_returned(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.pin_rows = ["p1"]
+        services = make_services(client=client, rate_limiter=limiter)
+        rows = await services.channel_pins(100)
+        self.assertEqual(rows, ["p1"])
+        self.assertEqual(limiter.acquired, [("read", "alpha", "exporter")])
+        self.assertEqual(client.reads, [("pins", 100)])
+
+    async def test_search_paces_and_passes_scope(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.search_rows = ["s1"]
+        services = make_services(client=client, rate_limiter=limiter)
+        rows = await services.search_messages("q", channel_id=100, limit=3, author_id=7)
+        self.assertEqual(rows, ["s1"])
+        self.assertEqual(limiter.acquired, [("read", "alpha", "exporter")])
+        self.assertEqual(client.reads, [("search", "q", 100, None, 3, 7)])
+
+    async def test_search_scope_validated_before_any_grant(self) -> None:
+        """Malformed scopes burn no pacing slot and never reach the client."""
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        services = make_services(client=client, rate_limiter=limiter)
+        with self.assertRaises(ValueError):
+            await services.search_messages("q")
+        with self.assertRaises(ValueError):
+            await services.search_messages("q", channel_id=1, guild_id=2)
+        self.assertEqual(limiter.acquired, [])
+        self.assertEqual(client.reads, [])
+
+    async def test_read_server_limit_reported_and_reraised(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.read_error = ServerRateLimit(7.5, True)
+        services = make_services(client=client, rate_limiter=limiter)
+        with self.assertRaises(ServerRateLimit):
+            await services.channel_history(100, 5)
+        self.assertEqual(limiter.reported, [("alpha", "read", 7.5, True)])
+        self.assertEqual(client.reads, [])  # failed before recording
+
+    async def test_offline_read_raises_connection_error(self) -> None:
+        """No live client: reads fail loudly, never a silent empty list."""
+        services = make_services(client=None, rate_limiter=_RecordingLimiter())
+        with self.assertRaises(ConnectionError):
+            await services.channel_history(100, 5)
+        with self.assertRaises(ConnectionError):
+            await services.channel_pins(100)
+        with self.assertRaises(ConnectionError):
+            await services.search_messages("q", channel_id=100)
+
+    async def test_reads_run_unpaced_without_limiter(self) -> None:
+        client = FakeClient()
+        services = make_services(client=client)
+        await services.channel_pins(100)
+        self.assertEqual(client.reads, [("pins", 100)])
+
+
+class TrackALifecycleTests(unittest.IsolatedAsyncioTestCase):
+    """Lifecycle verbs submit paced tasks and await their acks."""
+
+    async def _acked(self, call: Any) -> tuple[Any, Any]:
+        """Run one lifecycle verb to its ack; return (task, pending)."""
+        bus, scheduler = EventBus(), FakeScheduler()
+        services = make_services(bus=bus, scheduler=scheduler)
+        pending = asyncio.create_task(call(services))
+        await asyncio.sleep(0)  # one yield: submit + registration are synchronous
+        task = scheduler.submitted[0]
+        await bus.publish(
+            TaskCompleted(account="alpha", task_id=task.id, duration_s=0.1, summary="done")
+        )
+        return task, pending
+
+    async def test_edit_submits_edit_task(self) -> None:
+        task, pending = await self._acked(lambda s: s.edit_message(100, 11, "new"))
+        self.assertEqual(
+            (task.action, task.channel_id, task.message_id, task.content),
+            ("edit", 100, 11, "new"),
+        )
+        self.assertEqual(task.target_channel_id, None)
+        self.assertIsNone(await asyncio.wait_for(pending, 1.0))  # fire-and-ack
+
+    async def test_delete_submits_delete_task(self) -> None:
+        task, pending = await self._acked(lambda s: s.delete_message(100, 11))
+        self.assertEqual((task.action, task.message_id, task.content), ("delete", 11, None))
+        self.assertIsNone(await asyncio.wait_for(pending, 1.0))
+
+    async def test_reply_submits_reply_task(self) -> None:
+        task, pending = await self._acked(lambda s: s.reply_message(100, 11, "answer"))
+        self.assertEqual((task.action, task.content), ("reply", "answer"))
+        self.assertIsNone(await asyncio.wait_for(pending, 1.0))
+
+    async def test_forward_carries_target_channel(self) -> None:
+        task, pending = await self._acked(lambda s: s.forward_message(100, 11, 777))
+        self.assertEqual((task.action, task.target_channel_id), ("forward", 777))
+        self.assertIsNone(await asyncio.wait_for(pending, 1.0))
+
+    async def test_ack_message_and_ack_channel_submit_ack_tasks(self) -> None:
+        task, pending = await self._acked(lambda s: s.ack_message(100, 11))
+        self.assertEqual((task.action, task.message_id), ("ack", 11))
+        self.assertIsNone(await asyncio.wait_for(pending, 1.0))
+        task2, pending2 = await self._acked(lambda s: s.ack_channel(100))
+        self.assertEqual((task2.action, task2.message_id), ("ack", None))
+        self.assertIsNone(await asyncio.wait_for(pending2, 1.0))
+
+    async def test_remove_reaction_carries_emoji_as_content(self) -> None:
+        task, pending = await self._acked(lambda s: s.remove_reaction(100, 11, "heart"))
+        self.assertEqual((task.action, task.content), ("remove_reaction", "heart"))
+        self.assertIsNone(await asyncio.wait_for(pending, 1.0))
+
+    async def test_lifecycle_failure_raises_target_gone_through_ack(self) -> None:
+        """A gone message must reach the plugin as TargetGone (the flow-abort
+        contract survives the task-ack seam)."""
+        bus, scheduler = EventBus(), FakeScheduler()
+        services = make_services(bus=bus, scheduler=scheduler)
+        pending = asyncio.create_task(services.delete_message(100, 11))
+        await asyncio.sleep(0)  # one yield: submit + registration are synchronous
+        task = scheduler.submitted[0]
+        await bus.publish(
+            TaskFailed(
+                account="alpha",
+                task_id=task.id,
+                error="message gone",
+                error_kind="TargetGone",
+            )
+        )
+        with self.assertRaises(TargetGone):
+            await asyncio.wait_for(pending, 1.0)
+
+    async def test_profile_and_mutual_friends_are_paced_reads(self) -> None:
+        limiter = _RecordingLimiter()
+        client = FakeClient()
+        client.profile_rows = ["p0", "p1", "p2"]
+        client.mutual_rows = ["f0"]
+        services = make_services(client=client, rate_limiter=limiter)
+        self.assertEqual(await services.fetch_user_profile(2), "p2")
+        self.assertEqual(await services.mutual_friends(2), ["f0"])
+        self.assertEqual(limiter.acquired, [("read", "alpha", "exporter")] * 2)
+        self.assertEqual(client.profile_calls, [2])
+        self.assertEqual(client.mutual_calls, [2])
+
+    async def test_social_reads_offline_raise_connection_error(self) -> None:
+        services = make_services(client=None)
+        with self.assertRaises(ConnectionError):
+            await services.fetch_user_profile(2)
+        with self.assertRaises(ConnectionError):
+            await services.mutual_friends(2)
+
+    async def test_read_rechecks_client_after_grant_wait(self) -> None:
+        """An account that stops while the grant wait parks must not run
+        its read on the discarded client (review round: re-check)."""
+        holder: dict[str, Any] = {"client": FakeClient()}
+
+        class _StoppingLimiter(_RecordingLimiter):
+            async def acquire(
+                self, action: str, account: str | None = None, plugin: str | None = None, priority: Any = 0
+            ) -> Any:
+                holder["client"] = None  # the account stops mid-wait
+                return await super().acquire(action, account, plugin, priority)
+
+        services = make_services(
+            client=holder["client"],
+            client_getter=lambda: holder["client"],
+            rate_limiter=_StoppingLimiter(),
+        )
+        with self.assertRaises(ConnectionError):
+            await services.channel_pins(100)
+
+    async def test_read_rejects_replaced_client_mid_wait(self) -> None:
+        """Review round (heavy): a client REPLACED under the same account name
+        during the grant wait must not answer the old caller's read."""
+        holder: dict[str, Any] = {"client": FakeClient()}
+
+        class _ReplacingLimiter(_RecordingLimiter):
+            async def acquire(
+                self, action: str, account: str | None = None, plugin: str | None = None, priority: Any = 0
+            ) -> Any:
+                holder["client"] = FakeClient()  # stop + recreate, same name
+                return await super().acquire(action, account, plugin, priority)
+
+        services = make_services(
+            client=holder["client"],
+            client_getter=lambda: holder["client"],
+            rate_limiter=_ReplacingLimiter(),
+        )
+        with self.assertRaises(ConnectionError) as ctx:
+            await services.channel_pins(100)
+        self.assertIn("changed sessions", str(ctx.exception))

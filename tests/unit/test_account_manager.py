@@ -742,6 +742,57 @@ class SendHookTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("poke", str(ctx.exception))
         await h.manager.stop("alpha")
 
+    async def test_lifecycle_actions_dispatch_to_client(self) -> None:
+        h = make_manager()
+        await h.manager.add_account("alpha")
+        await h.manager.start("alpha")
+        client = h.manager.get("alpha").runtime.client
+        message = await h.manager.send_hook(
+            make_task(action="edit", message_id=11, content="new")
+        )
+        self.assertIsInstance(message, DiscordMessage)
+        await h.manager.send_hook(make_task(action="delete", message_id=11))
+        await h.manager.send_hook(make_task(action="reply", message_id=11, content="answer"))
+        await h.manager.send_hook(
+            make_task(action="forward", message_id=11, target_channel_id=777)
+        )
+        await h.manager.send_hook(make_task(action="ack", message_id=11))
+        await h.manager.send_hook(make_task(action="ack", message_id=None, channel_id=100))
+        await h.manager.send_hook(make_task(action="remove_reaction", message_id=11, content="hi"))
+        self.assertEqual(
+            client.lifecycle,
+            [
+                ("edit", (100, 11, "new")),
+                ("delete", (100, 11)),
+                ("reply", (100, 11, "answer")),
+                ("forward", (100, 11, 777)),
+                ("ack", (100, 11)),
+                ("ack_channel", (100,)),
+                ("remove_reaction", (100, 11, "hi")),
+            ],
+        )
+        await h.manager.stop("alpha")
+
+    async def test_edit_target_gone_does_not_poison_channel_cache(self) -> None:
+        """A gone MESSAGE (TargetGone) must not invalidate a healthy
+        channel: the lifecycle branches deliberately skip the heal."""
+        h = make_manager()
+        await h.manager.add_account("alpha")
+        await h.manager.start("alpha")
+        runtime = h.manager.get("alpha").runtime
+        client = runtime.client
+
+        async def gone_edit(channel_id: int, message_id: int, content: str) -> Any:
+            raise TargetGone("", "404 Not Found: message gone")
+
+        client.edit_message = gone_edit  # type: ignore[method-assign]
+        with self.assertRaises(TargetGone):
+            await h.manager.send_hook(make_task(action="edit", message_id=11))
+        # the channel stays valid: the next send dispatches to the client
+        await h.manager.send_hook(make_task(content="still alive"))
+        self.assertEqual(client.sent, [("message", 100, "still alive")])
+        await h.manager.stop("alpha")
+
     async def test_button_target_gone_heals_stale_channel_cache(self) -> None:
         h = make_manager()
         await h.manager.add_account("alpha")

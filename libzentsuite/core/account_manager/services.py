@@ -51,6 +51,7 @@ from ..errors import (
     FlowBlocked,
     PluginError,
     SchedulerError,
+    ServerRateLimit,
     TargetGone,
 )
 from ..event_bus import (
@@ -322,6 +323,7 @@ class AccountPluginServices:
         plugin_data: PluginDataStore | None = None,
         signals: SignalOutbox | None = None,  # core.workspace.signals (W4)
         profile_store: AccountPluginProfilesRepository | None = None,  # P3 profiles
+        rate_limiter: Any = None,  # Track A read pacing (duck-typed limiter)
     ) -> None:
         self._account = account
         self._plugin = plugin
@@ -347,6 +349,8 @@ class AccountPluginServices:
         self._plugin_data = plugin_data
         self._signals = signals
         self._profile_store = profile_store
+        #: shared rate limiter; None = reads run unpaced (the manager wires it)
+        self._rate_limiter = rate_limiter
         #: bounded wait for a task completion ack (seconds; configurable)
         self.task_ack_timeout: float = 30.0
 
@@ -512,6 +516,225 @@ class AccountPluginServices:
                     },
                 )
         return user
+
+    # ---------------------------------------------------------- Track A reads
+    async def _acquire_read_grant(self) -> None:
+        """Wait for this account's next read slot (the ``read`` class).
+
+        Reads pace per account like sends but on their OWN class: a read
+        grant never queues behind the send lane and vice versa.
+        """
+        if self._rate_limiter is None:
+            return
+        await self._rate_limiter.acquire("read", self._account, self._plugin)
+
+    def _report_read_limit(self, exc: ServerRateLimit) -> None:
+        """Teach the limiter a read 429 so the NEXT read waits it out.
+
+        The read contract returns data, not a task id, so the caller owns
+        the retry; the reported cooldown makes that retry honest.
+        """
+        report = getattr(self._rate_limiter, "report_server_limit", None)
+        if callable(report):
+            report(self._account, "read", exc.retry_after, exc.global_)
+
+    def _live_client(self) -> Any:
+        """The account's client; ConnectionError while offline.
+
+        Reads return data — unlike fire-and-ack sends, which the scheduler
+        retries through reconnects — so an offline read must fail loudly
+        instead of answering a silent empty list.
+        """
+        client = self._client()
+        if client is None:
+            raise ConnectionError(f"account {self._account!r} is not running")
+        return client
+
+    async def _read_ready_client(self) -> Any:
+        """Fail fast, wait for the read grant, then re-check the client.
+
+        An account that stops while the grant wait parks must not run
+        its read on the discarded client, and a client REPLACED under the
+        same account name (stop + recreate) must not answer the old
+        caller's read: the re-check compares the client OBJECT, so either
+        change raises ConnectionError. A reconnect that swaps the session
+        mid-read rejects the read too — the conservative, honest outcome
+        (the caller's retry lands on the fresh client); the exposure
+        window is the grant's jitter pause.
+        """
+        before = self._live_client()
+        await self._acquire_read_grant()
+        after = self._live_client()
+        if after is not before:
+            raise ConnectionError(
+                f"account {self._account!r} changed sessions during the read; retry"
+            )
+        return after
+
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]:
+        """Read a channel's message history (paced, library page order).
+
+        Newest-first by default and with ``before``; an ``after`` cursor
+        pages forward oldest-first. Each entry is the frozen rich DTO —
+        the same surface the message events carry. Raises ConnectionError
+        while the account is offline, TargetGone when the channel is
+        unusable (call ``validate_channel`` first for flow safety).
+        """
+        client = await self._read_ready_client()
+        try:
+            return await client.channel_history(
+                int(channel_id),
+                int(limit),
+                before=None if before is None else int(before),
+                after=None if after is None else int(after),
+            )
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
+    async def channel_pins(self, channel_id: int) -> list[Any]:
+        """The channel's pinned messages, newest first (paced Track A read).
+
+        Same offline/TargetGone contract as ``channel_history``.
+        """
+        client = await self._read_ready_client()
+        try:
+            return await client.channel_pins(int(channel_id))
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]:
+        """Server-side message search, newest first (paced Track A read).
+
+        Exactly one of ``channel_id`` / ``guild_id`` must scope the search
+        (ValueError otherwise, raised before a pacing grant is consumed);
+        ``author_id`` optionally filters to one author. Same
+        offline/TargetGone contract as the other reads.
+        """
+        if (channel_id is None) == (guild_id is None):
+            raise ValueError("search needs exactly one of channel_id / guild_id")
+        client = await self._read_ready_client()
+        try:
+            return await client.search_messages(
+                str(query),
+                channel_id=None if channel_id is None else int(channel_id),
+                guild_id=None if guild_id is None else int(guild_id),
+                limit=int(limit),
+                author_id=None if author_id is None else int(author_id),
+            )
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
+    # ------------------------------------------------ Track A lifecycle writes
+    async def _submit_lifecycle(
+        self,
+        action: str,
+        channel_id: int,
+        message_id: int | None,
+        content: str | None = None,
+        target_channel_id: int | None = None,
+        *,
+        priority: Priority = Priority.LOW,
+    ) -> None:
+        """Submit one lifecycle task and await its ack (fire-and-await-ack,
+        exactly like ``send_message``: None on success, raises on failure)."""
+        task = self._scheduler.submit(
+            self._account,
+            self._plugin,
+            action,
+            channel_id=int(channel_id),
+            message_id=None if message_id is None else int(message_id),
+            content=content,
+            target_channel_id=None if target_channel_id is None else int(target_channel_id),
+            priority=priority,
+        )
+        await self._acks.wait_for_task(task.id, self.task_ack_timeout)
+
+    async def edit_message(
+        self, channel_id: int, message_id: int, content: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Edit a message's content (paced lifecycle write).
+
+        Raises SchedulerError when the task fails (a gone message surfaces
+        as TargetGone through the ack seam)."""
+        await self._submit_lifecycle("edit", channel_id, message_id, content, priority=priority)
+
+    async def delete_message(
+        self, channel_id: int, message_id: int, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Delete a message (paced lifecycle write)."""
+        await self._submit_lifecycle("delete", channel_id, message_id, priority=priority)
+
+    async def reply_message(
+        self, channel_id: int, message_id: int, content: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Reply to a message (paced lifecycle write — a send with a
+        reference, typing included)."""
+        await self._submit_lifecycle("reply", channel_id, message_id, content, priority=priority)
+
+    async def forward_message(
+        self,
+        channel_id: int,
+        message_id: int,
+        target_channel_id: int,
+        *,
+        priority: Priority = Priority.LOW,
+    ) -> None:
+        """Forward a message to another channel (paced lifecycle write)."""
+        await self._submit_lifecycle(
+            "forward", channel_id, message_id, None, target_channel_id, priority=priority
+        )
+
+    async def ack_message(
+        self, channel_id: int, message_id: int, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Ack one message — read-state realism (paced lifecycle write)."""
+        await self._submit_lifecycle("ack", channel_id, message_id, priority=priority)
+
+    async def ack_channel(self, channel_id: int, *, priority: Priority = Priority.LOW) -> None:
+        """Ack the channel's last message (paced lifecycle write)."""
+        await self._submit_lifecycle("ack", channel_id, None, priority=priority)
+
+    async def remove_reaction(
+        self, channel_id: int, message_id: int, emoji: str, *, priority: Priority = Priority.LOW
+    ) -> None:
+        """Remove this account's own reaction (paced lifecycle write)."""
+        await self._submit_lifecycle(
+            "remove_reaction", channel_id, message_id, emoji, priority=priority
+        )
+
+    # ---------------------------------------------- Track A social reads
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        """The user's profile (paced Track A read); None when Discord
+        refuses (unknown user, no shared guild)."""
+        client = await self._read_ready_client()
+        try:
+            return await client.fetch_user_profile(int(user_id))
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        """The user's mutual friends (paced Track A read); None when the
+        user cannot be resolved, [] when there are none."""
+        client = await self._read_ready_client()
+        try:
+            return await client.mutual_friends(int(user_id))
+        except ServerRateLimit as exc:
+            self._report_read_limit(exc)
+            raise
 
     # ------------------------------------------------------------- cooldowns
     def _require_cooldowns(self) -> CooldownService:

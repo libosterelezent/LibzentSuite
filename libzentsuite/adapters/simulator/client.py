@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from libzentsuite.adapters.base import DiscordMessage
 from libzentsuite.adapters.simulator.world import SimWorld, WorldMessage, to_discord_message
-from libzentsuite.core.errors import ServerRateLimit, TargetGone
+from libzentsuite.core.errors import AccessDenied, ServerRateLimit, TargetGone
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -74,6 +74,9 @@ class SimClient:
         self.open_dm_calls: list[int] = []
         #: button clicks performed (observable for capability tests)
         self.button_clicks: list[tuple[int, str]] = []
+        #: per-account read state (channel_id -> last acked message id;
+        # observable for read-state realism tests)
+        self.acked: dict[int, int] = {}
 
     # -------------------------------------------------------------- lifecycle
     async def connect(self) -> None:
@@ -140,6 +143,17 @@ class SimClient:
         if channel_id not in self._world.channels:
             raise TargetGone("", f"channel {channel_id} vanished")
 
+    def _guard_visibility(self, channel_id: int) -> None:
+        """Raise TargetGone for a DM channel of a foreign pair.
+
+        Live parity: a foreign DM never enters the account's cache
+        (get_channel -> None -> TargetGone), so the world's global state
+        must not leak it through the reads and lifecycle verbs either —
+        can_see is the same filter the event fan-out applies.
+        """
+        if not self.can_see(channel_id):
+            raise TargetGone("", f"channel {channel_id} is a foreign DM pair")
+
     async def send_message(self, channel_id: int, content: str) -> DiscordMessage:
         """Deliver a guild-channel message through the world.
 
@@ -197,6 +211,205 @@ class SimClient:
         if user_id not in self._world.users:
             return None
         return SimpleNamespace(id=user_id, name=self._world.users[user_id])
+
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]:
+        """World-backed channel history, matching the live pagination contract.
+
+        The world stores messages oldest-first. Default and ``before``
+        reads come back newest-first; an ``after`` cursor pages forward
+        oldest-first — both mirror the library's ``oldest_first``
+        convention. Cursors are exclusive message ids. Each entry is the
+        rich frozen DTO (the same ``_to_dto`` projection edit events carry).
+        """
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        if limit <= 0:
+            return []  # [-0:] would slice the WHOLE history otherwise
+        messages = list(self._world.history.get(channel_id, []))
+        if after is not None:
+            bounded = [m for m in messages if m.id > after and (before is None or m.id < before)]
+            return [self._world._to_dto(m) for m in bounded][:limit]
+        if before is not None:
+            messages = [m for m in messages if m.id < before]
+        return [self._world._to_dto(m) for m in reversed(messages[-limit:])]
+
+    async def channel_pins(self, channel_id: int) -> list[Any]:
+        """The channel's pinned messages (newest-pinned-first, like the fork)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        pins = self._world.pins.get(channel_id, [])
+        return [self._world._to_dto(m) for m in reversed(pins)]
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]:
+        """World-backed server search: substring match, newest first.
+
+        The world has no search index — the sim scans stored history in
+        channel scope, or every non-DM channel in guild scope (the world
+        is one implicit guild). Raises ValueError when neither or both
+        scope ids are given, mirroring the live adapter's validation.
+        """
+        self._guard_connection()
+        if (channel_id is None) == (guild_id is None):
+            raise ValueError("search needs exactly one of channel_id / guild_id")
+        if channel_id is not None:
+            self._guard_channel(channel_id)
+            self._guard_visibility(channel_id)
+            channel_ids = [int(channel_id)]
+        else:
+            channel_ids = [cid for cid, is_dm in self._world.dm_channels.items() if not is_dm]
+        needle = query.lower()
+        matches = [
+            m
+            for cid in channel_ids
+            for m in self._world.history.get(cid, [])
+            if (not needle or needle in m.content.lower())
+            and (author_id is None or m.author_id == int(author_id))
+        ]
+        matches.sort(key=lambda m: m.id, reverse=True)
+        if int(limit) <= 0:
+            return []  # a negative slice would drop matches from the END
+        return [self._world._to_dto(m) for m in matches[: int(limit)]]
+
+    # -------------------------------------------------- Track A lifecycle
+    def _world_message(self, channel_id: int, message_id: int) -> Any:
+        """A known message in the channel, TargetGone when it is gone."""
+        for message in self._world.history.get(channel_id, []):
+            if message.id == message_id:
+                return message
+        raise TargetGone("", f"message {message_id} not in channel {channel_id}")
+
+    async def edit_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Edit a message (the world pushes the edit event to subscribers)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        original = self._world_message(channel_id, message_id)
+        if original.author_id != self.user_id:
+            raise AccessDenied("", f"message {message_id} is not this account's to edit")
+        edited = self._world.edit_message(message_id, str(content))
+        return self._world._to_dto(edited)
+
+    async def delete_message(self, channel_id: int, message_id: int) -> None:
+        """Delete a message (the world pushes the delete event)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        original = self._world_message(channel_id, message_id)
+        if original.author_id != self.user_id:
+            raise AccessDenied("", f"message {message_id} is not this account's to delete")
+        self._world.delete_message(message_id)
+
+    async def reply_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Reply: a new message in the same channel referencing the target."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        self._world_message(channel_id, message_id)
+        limit = self._guard_send(channel_id)  # lifecycle sends consume queued 429s
+        if limit is not None:
+            raise limit
+        replied = self._world.deliver(
+            channel_id,
+            self.user_id,
+            str(content),
+            dm=self._world.dm_channels.get(channel_id, False),
+            reference_message_id=int(message_id),
+        )
+        return self._world._to_dto(replied)
+
+    async def forward_message(
+        self, channel_id: int, message_id: int, target_channel_id: int
+    ) -> Any:
+        """Forward: a plain content copy into the target channel.
+
+        Stand-in fidelity: live forwarding posts an embed-wrapped snapshot;
+        the world has no forward embed, so the sim delivers the raw content.
+        """
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        self._guard_channel(int(target_channel_id))
+        self._guard_visibility(int(target_channel_id))
+        original = self._world_message(channel_id, message_id)
+        limit = self._guard_send(int(target_channel_id))  # the delivery channel's 429
+        if limit is not None:
+            raise limit
+        forwarded = self._world.deliver(
+            int(target_channel_id),
+            self.user_id,
+            original.content,
+            dm=self._world.dm_channels.get(int(target_channel_id), False),
+        )
+        return self._world._to_dto(forwarded)
+
+    async def ack_message(self, channel_id: int, message_id: int) -> None:
+        """Ack one message (per-account read state, observable in ``acked``)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        self._world_message(channel_id, message_id)
+        self.acked[int(channel_id)] = int(message_id)
+
+    async def ack_channel(self, channel_id: int) -> None:
+        """Ack the channel's last message (no-op when it has none, like live)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        messages = self._world.history.get(channel_id, [])
+        if messages:
+            self.acked[int(channel_id)] = messages[-1].id
+
+    async def remove_reaction(self, channel_id: int, message_id: int, emoji: str) -> None:
+        """Remove this account's reaction from a message (world.react remove)."""
+        self._guard_connection()
+        self._guard_channel(channel_id)
+        self._guard_visibility(channel_id)
+        message = self._world_message(channel_id, message_id)
+        self._world.react(self.user_id, message.id, str(emoji), kind="remove")
+
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        """A profile namespace for a known user; None when unknown.
+
+        The namespace mirrors the fork's ``UserProfile`` attribute names
+        (user/bio/premium_type/mutual_guilds/mutual_friends) so sim and
+        live duck-type the same surface.
+        """
+        self._guard_connection()
+        if int(user_id) not in self._world.users:
+            return None
+        name = self._world.users[int(user_id)]
+        return SimpleNamespace(
+            user=SimpleNamespace(id=int(user_id), name=name),
+            bio="",
+            premium_type=None,
+            mutual_guilds=(),
+            mutual_friends=[
+                SimpleNamespace(id=fid, name=self._world.users.get(fid, ""))
+                for fid in self._world.friendships.get(int(user_id), [])
+            ],
+        )
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        """The user's friends as namespaces (None when the user is unknown)."""
+        self._guard_connection()
+        if int(user_id) not in self._world.users:
+            return None
+        return [
+            SimpleNamespace(id=fid, name=self._world.users.get(fid, ""))
+            for fid in self._world.friendships.get(int(user_id), [])
+        ]
 
     # ---------------------------------------------------------- observability
     @property

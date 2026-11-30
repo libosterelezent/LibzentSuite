@@ -46,14 +46,15 @@ first release.*
 
 ### 1 — Client capability adoption (the plugin surface)
 
-`docs/plans/client-capability-adoption.md`. Track B (the `expect`
-primitive — a send-coupled reactive window that subscribes before
-the send, race-free by construction) is shipped: game logic
-expressiveness is unblocked today. Next: Track A reads (search,
-history, pins), then Track A lifecycle (edit, delete, reply,
-forward, ack). Track C (the direct client connection) is already
-shipped.
-
+`docs/plans/client-capability-adoption.md`. Track A is SHIPPED in
+full (2026-11-29): the `expect` primitive (send-coupled reactive
+window, race-free by construction), the reads (`search_messages` /
+`channel_history` / `channel_pins` on their own `read` class), the
+lifecycle writes (edit/delete/reply/forward/ack/remove_reaction
+through the paced pipeline) and the social reads (profile / mutual
+friends). Parser packs can read and complete conversations on
+Discord today. Track C (the direct client connection) shipped
+earlier. Next: game-agnostic plugin packs on the new surface.
 ### 2 — Overseer + Task Runner (core infrastructure)
 
 `docs/plans/overseer-future-planned-lifecycle-upgrade.md`. Overseer

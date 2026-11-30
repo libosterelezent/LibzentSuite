@@ -73,6 +73,19 @@ CONNECT_TIMEOUT_S = 90.0
 #: minimum clamp: http.py:637 ``max(30.0, max_ratelimit_timeout)``.
 MAX_RATELIMIT_TIMEOUT_S = 30.0
 
+
+def _library_message_cursor(message_id: int) -> Any:
+    """A library Object carrying just the id (the history cursor form).
+
+    The fork's Channel.history accepts before/after as Object(id=N); a
+    bare int does not carry the attribute the library reads. Constructed
+    INSIDE the function so the lazy discord import boundary is respected.
+    """
+    import discord
+
+    return discord.Object(id=message_id)
+
+
 #: round-3 F4-6: the fork's interaction path retries 202s with code
 #: 110000-119999 by sleeping ``retry_after`` with NO cap and exempt from
 #: max_ratelimit_timeout (http.py:936-948); _wrapped_interaction also waits
@@ -1553,6 +1566,261 @@ class RealDiscordClient:
             if type(exc).__name__ == "Forbidden" and "unknown user" in str(exc).lower():
                 return None
             raise
+
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]:
+        """Read a channel's message history (library pagination order).
+
+        Wraps the fork's ``Channel.history``: newest-first by default and
+        with ``before``; an ``after`` cursor pages forward oldest-first
+        (the library's ``oldest_first`` convention). Cursors are exclusive
+        message ids. Each entry is the frozen rich DTO (the same
+        projection as the event surface). Raises TargetGone when the
+        channel is not in the account's cache; library rate limits map
+        to ServerRateLimit so the services seam can report them.
+        """
+        try:
+            client = self._require_client()
+            channel = client.get_channel(channel_id)
+            if channel is None:
+                raise TargetGone(self._account, f"channel {channel_id} not in cache")
+            dm = self._is_dm_channel(channel)
+            kwargs: dict[str, Any] = {"limit": int(limit)}
+            if before is not None:
+                kwargs["before"] = _library_message_cursor(int(before))
+            if after is not None:
+                kwargs["after"] = _library_message_cursor(int(after))
+            out: list[Any] = []
+            async for msg in channel.history(**kwargs):
+                out.append(convert_message(msg, dm=dm))
+            return out
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def channel_pins(self, channel_id: int) -> list[Any]:
+        """The channel's pinned messages (newest-first, the library default).
+
+        Iterates the fork's paginated ``pins()`` iterator with
+        ``limit=None`` — every page, no implicit 50-pin cap (the deprecated
+        await-flatten path is avoided on purpose). Library rate limits map
+        to ServerRateLimit like every read.
+        """
+        try:
+            client = self._require_client()
+            channel = client.get_channel(channel_id)
+            if channel is None:
+                raise TargetGone(self._account, f"channel {channel_id} not in cache")
+            dm = self._is_dm_channel(channel)
+            return [convert_message(msg, dm=dm) async for msg in channel.pins(limit=None)]
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]:
+        """Server-side message search (the user-account surface), newest first.
+
+        Exactly one of ``channel_id`` / ``guild_id`` scopes the search (the
+        fork's ``Messageable.search`` / ``Guild.search``; bot accounts do
+        not even have this endpoint). ``author_id`` optionally restricts
+        to one author — the library reads ``.id`` off each author entry
+        (abc.py ``payload['author_id'] = [a.id for a in authors]``), so the
+        filter carries a library Object, not a bare int. Raises ValueError
+        on a malformed scope, TargetGone when the scope is not in the
+        account's cache; rate limits map to ServerRateLimit.
+        """
+        try:
+            client = self._require_client()
+            scope: Any = None
+            if channel_id is not None and guild_id is None:
+                scope = client.get_channel(int(channel_id))
+                if scope is None:
+                    raise TargetGone(self._account, f"channel {channel_id} not in cache")
+            elif guild_id is not None and channel_id is None:
+                scope = client.get_guild(int(guild_id))
+                if scope is None:
+                    raise TargetGone(self._account, f"guild {guild_id} not in cache")
+            else:
+                raise ValueError("search needs exactly one of channel_id / guild_id")
+            kwargs: dict[str, Any] = {"limit": int(limit)}
+            if author_id is not None:
+                kwargs["authors"] = [_library_message_cursor(int(author_id))]
+            out: list[Any] = []
+            async for msg in scope.search(query, **kwargs):
+                out.append(
+                    convert_message(msg, dm=self._is_dm_channel(getattr(msg, "channel", None)))
+                )
+            return out
+        except Exception as exc:
+            mapped = self._map_send_error(exc, int(channel_id or 0))
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    # ---------------------------------------------------- Track A lifecycle
+    async def _lifecycle_target(self, channel_id: int, message_id: int) -> Any:
+        """The id-only PartialMessage a lifecycle action acts on.
+
+        No fetch: the partial carries just the ids (exactly like the
+        reaction path — ``channel.get_partial_message``). Falls back to a
+        resolved message for channel types without a partial factory.
+        Raises TargetGone when the channel is not in the account's cache.
+        """
+        client = self._require_client()
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            raise TargetGone(self._account, f"channel {channel_id} not in cache")
+        partial = getattr(channel, "get_partial_message", None)
+        if callable(partial):
+            return partial(int(message_id))
+        return await self._resolve_message(channel_id, int(message_id))
+
+    async def edit_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Edit a message's content; returns the edited message's rich DTO."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            edited = await target.edit(content=str(content))
+            return convert_message(edited, dm=self._is_dm_channel(edited.channel))
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def delete_message(self, channel_id: int, message_id: int) -> None:
+        """Delete a message."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            await target.delete()
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def reply_message(self, channel_id: int, message_id: int, content: str) -> Any:
+        """Reply to a message; returns the new message's rich DTO."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            sent = await target.reply(str(content))
+            return convert_message(sent, dm=self._is_dm_channel(getattr(sent, "channel", None)))
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def forward_message(
+        self, channel_id: int, message_id: int, target_channel_id: int
+    ) -> Any:
+        """Forward a message to another channel; returns the forward's DTO."""
+        try:
+            client = self._require_client()
+            destination = client.get_channel(int(target_channel_id))
+            if destination is None:
+                raise TargetGone(self._account, f"channel {target_channel_id} not in cache")
+            target = await self._lifecycle_target(channel_id, message_id)
+            sent = await target.forward(destination)
+            return convert_message(sent, dm=self._is_dm_channel(getattr(sent, "channel", None)))
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def ack_message(self, channel_id: int, message_id: int) -> None:
+        """Ack one message (read-state realism)."""
+        try:
+            target = await self._lifecycle_target(channel_id, message_id)
+            await target.ack()
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def ack_channel(self, channel_id: int) -> None:
+        """Ack the channel's newest message (no-op when it has none).
+
+        Implemented as a single-message ack rather than ``Client.bulk_ack``:
+        the bulk route keys on the connection's private read-state map, while
+        the partial-message ack produces the same read-state effect through
+        public surface only.
+        """
+        client = self._require_client()
+        channel = client.get_channel(channel_id)
+        if channel is None:
+            raise TargetGone(self._account, f"channel {channel_id} not in cache")
+        last_id = getattr(channel, "last_message_id", None)
+        if last_id is None:
+            return  # nothing ever landed: nothing to ack
+        partial: Any = getattr(channel, "get_partial_message", None)
+        if not callable(partial):
+            raise TargetGone(self._account, f"channel {channel_id} has no message surface")
+        try:
+            ack_target: Any = partial(int(last_id))
+            await ack_target.ack()
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def remove_reaction(self, channel_id: int, message_id: int, emoji: str) -> None:
+        """Remove this account's own reaction from a message."""
+        try:
+            client = self._require_client()
+            target = await self._lifecycle_target(channel_id, message_id)
+            await target.remove_reaction(emoji, client.user)
+        except Exception as exc:
+            mapped = self._map_send_error(exc, channel_id)
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def fetch_user_profile(self, user_id: int) -> Any:
+        """The user's profile (raw library ``UserProfile``); None when
+        Discord refuses (unknown user, no shared guild)."""
+        try:
+            return await self._require_client().fetch_user_profile(int(user_id))
+        except Exception as exc:
+            if type(exc).__name__ in ("NotFound", "Forbidden"):
+                return None
+            mapped = self._map_send_error(exc, 0)  # channel id is message text only
+            if mapped is not None:
+                raise mapped from exc
+            raise
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None:
+        """The user's mutual friends (raw library ``User`` objects); None
+        when the user cannot be resolved, [] when there are none (or
+        Discord refuses the social view)."""
+        try:
+            user = await self.fetch_user(int(user_id))
+            if user is None:
+                return None
+            friends = await user.fetch_mutual_friends()
+        except Exception as exc:
+            if type(exc).__name__ in ("NotFound", "Forbidden"):
+                return []  # no social view for this user
+            mapped = self._map_send_error(exc, 0)  # channel id is message text only
+            if mapped is not None:
+                raise mapped from exc
+            raise
+        return list(friends)
 
     # ---------------------------------------------------------- observability
     @property

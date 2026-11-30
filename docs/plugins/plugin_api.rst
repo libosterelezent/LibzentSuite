@@ -20,10 +20,26 @@ Contract
 ``send_message`` / ``send_dm`` / ``open_dm`` / ``fetch_user`` /
 ``add_reaction`` / ``click_button`` (all pipeline-paced, fire-and-await-ack;
 ``fetch_user`` returns ``None`` when the account's client cannot resolve
-the user), ``wait_for_message`` / ``collect_messages`` (bus reads;
-``wait_for_message`` returns ``None`` on timeout), ``expect`` (a
-send-coupled reactive window — see the Expect windows section below),
-``publish``, ``validate_channel`` / ``describe_channel`` (cache), the
+the user), the read verbs ``channel_history`` / ``channel_pins`` /
+``search_messages`` (paced on the account's ``read`` class, NOT the send
+lane; entries are the frozen rich DTO, newest-first — history with an
+``after`` cursor pages forward oldest-first; reads raise
+``ConnectionError`` while the account is offline, ``ValueError`` when a
+search gives neither or both scope ids), the lifecycle verbs
+``edit_message`` / ``delete_message`` / ``reply_message`` /
+``forward_message`` / ``ack_message`` / ``ack_channel`` /
+``remove_reaction`` (pipeline-paced writes, fire-and-await-ack like the
+sends — one pacing class per verb family (the two ``ack`` verbs share
+the ``ack`` clock); a gone message surfaces as ``TargetGone`` through
+the ack seam and never poisons the channel cache, and editing or
+deleting another author's message refuses with ``AccessDenied``), the
+social reads ``fetch_user_profile`` (``None`` when Discord
+refuses) and ``mutual_friends`` (``None`` when the user is
+unresolvable), ``wait_for_message`` /
+``collect_messages`` (bus reads; ``wait_for_message`` returns ``None``
+on timeout), ``expect`` (a send-coupled reactive window — see the
+Expect windows section below), ``publish``, ``validate_channel`` /
+``describe_channel`` (cache), the
 persistent
 account+plugin-scoped families ``cooldown_set`` / ``cooldown_remaining`` /
 ``cooldown_active`` / ``cooldown_clear`` / ``cooldown_list`` and

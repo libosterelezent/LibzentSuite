@@ -35,6 +35,7 @@ from libzentsuite.core.event_bus import (
     MessageReceived,
     ReactionAdded,
 )
+from libzentsuite.core.errors import TargetGone
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -734,6 +735,352 @@ class TestLiveClientBoundary(unittest.IsolatedAsyncioTestCase):
         assert client.latency_ms is not None
         self.assertAlmostEqual(client.latency_ms, 21.0)
 
+
+
+class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
+    """Track A read verbs on the live boundary: cursors, iterators, scope.
+
+    SimpleNamespace channels double the fork's Messageable surface; the
+    history cursor objects are the REAL library ones (the fork ships in
+    the venv — offline import, no network).
+    """
+
+    class _ReadChannel:
+        """Messageable/Guild-search stand-in recording every call."""
+
+        def __init__(self, messages: list[Any]) -> None:
+            self.messages = messages
+            self.history_kwargs: dict[str, Any] | None = None
+            self.search_args: tuple[Any, ...] | None = None
+
+        async def history(self, **kwargs: Any) -> Any:
+            self.history_kwargs = kwargs
+            for m in self.messages:
+                yield m
+
+        def pins(self, *, limit: Any = None) -> Any:
+            self.pins_limit = limit
+            return self._rows()
+
+        def search(self, query: str, **kwargs: Any) -> Any:
+            self.search_args = (query, kwargs)
+            return self._rows()
+
+        async def _rows(self) -> Any:
+            for m in self.messages:
+                yield m
+
+    def _ready_client(self, lib_client: Any, dm_type: Any = None) -> Any:
+        from libzentsuite.adapters.discord.client import RealDiscordClient
+
+        client = RealDiscordClient("tok")
+        client.connected = True
+        _install_lib_client(client, lib_client)
+        client._discord = NS(
+            DMChannel=dm_type if dm_type is not None else type("DMChannel", (), {}),
+            HTTPException=type("HTTPException", (Exception,), {}),
+        )
+        return client
+
+    async def test_history_converts_and_passes_cursor_objects(self) -> None:
+        rows = [library_message(id=1001), library_message(id=1002)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(NS(get_channel=lambda cid: channel))
+        out = await client.channel_history(500, 25, before=990)
+        assert channel.history_kwargs is not None
+        self.assertEqual(channel.history_kwargs["limit"], 25)
+        self.assertEqual(channel.history_kwargs["before"].id, 990)
+        self.assertNotIn("after", channel.history_kwargs)
+        self.assertEqual([m.id for m in out], [1001, 1002])
+        self.assertEqual(out[0].author_id, 999999)  # converted DTO, not lib object
+        self.assertFalse(out[0].dm)
+
+    async def test_history_after_cursor_passed_through(self) -> None:
+        rows = [library_message(id=1001)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(NS(get_channel=lambda cid: channel))
+        await client.channel_history(500, 25, after=980)
+        assert channel.history_kwargs is not None
+        self.assertEqual(channel.history_kwargs["after"].id, 980)
+
+    async def test_history_unknown_channel_raises_target_gone(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None))
+        with self.assertRaises(TargetGone):
+            await client.channel_history(500, 10)
+
+    async def test_history_dm_channel_sets_dm_flag(self) -> None:
+        dm_type = type("DMChannel", (), {})
+
+        class _DMChannel(self._ReadChannel, dm_type):
+            pass
+
+        channel = _DMChannel([library_message(id=1001)])
+        client = self._ready_client(NS(get_channel=lambda cid: channel), dm_type=dm_type)
+        out = await client.channel_history(500, 10)
+        self.assertTrue(out[0].dm)
+
+    async def test_pins_iterates_and_converts(self) -> None:
+        rows = [library_message(id=1001), library_message(id=1002)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(NS(get_channel=lambda cid: channel))
+        out = await client.channel_pins(500)
+        self.assertEqual([m.id for m in out], [1001, 1002])
+        self.assertEqual(out[0].content, "$mu")
+        # every page, no implicit cap (review round: pins() defaults to 50)
+        self.assertIsNone(channel.pins_limit)
+
+    async def test_pins_unknown_channel_raises_target_gone(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None))
+        with self.assertRaises(TargetGone):
+            await client.channel_pins(500)
+
+    async def test_search_channel_scope_passes_query_and_authors(self) -> None:
+        rows = [library_message(id=1001)]
+        channel = self._ReadChannel(rows)
+        client = self._ready_client(
+            NS(get_channel=lambda cid: channel, get_guild=lambda gid: None)
+        )
+        out = await client.search_messages("wa", channel_id=500, limit=5, author_id=999999)
+        assert channel.search_args is not None
+        query, kwargs = channel.search_args
+        self.assertEqual(query, "wa")
+        self.assertEqual(kwargs["limit"], 5)
+        # the library reads .id off each author entry (abc.py:313) — the
+        # filter must carry library Objects, never bare ints
+        authors = kwargs["authors"]
+        self.assertEqual([a.id for a in authors], [999999])
+        self.assertEqual([m.id for m in out], [1001])
+
+    async def test_search_guild_scope_uses_guild_lookup(self) -> None:
+        rows = [library_message(id=1002)]
+        guild = self._ReadChannel(rows)  # only the search member is used
+        client = self._ready_client(NS(get_channel=lambda cid: None, get_guild=lambda gid: guild))
+        out = await client.search_messages("wa", guild_id=42)
+        self.assertEqual([m.id for m in out], [1002])
+
+    async def test_search_scope_validation(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None, get_guild=lambda gid: None))
+        with self.assertRaises(ValueError):
+            await client.search_messages("wa")
+        with self.assertRaises(ValueError):
+            await client.search_messages("wa", channel_id=1, guild_id=2)
+
+    async def test_search_unknown_scope_raises_target_gone(self) -> None:
+        client = self._ready_client(NS(get_channel=lambda cid: None, get_guild=lambda gid: None))
+        with self.assertRaises(TargetGone):
+            await client.search_messages("wa", channel_id=500)
+        with self.assertRaises(TargetGone):
+            await client.search_messages("wa", guild_id=42)
+
+    async def test_history_maps_library_rate_limit(self) -> None:
+        """Review round: a RateLimited from the iterator must surface as
+        ServerRateLimit so the services seam can report the cooldown."""
+        from libzentsuite.core.errors import ServerRateLimit
+
+        rate_limited = type("RateLimited", (Exception,), {})
+        exc = rate_limited()
+        exc.retry_after = 3.0
+
+        class _LimitedChannel(self._ReadChannel):
+            async def history(self, **kwargs: Any) -> Any:
+                raise exc
+                yield  # pragma: no cover — makes this an async generator
+
+        channel = _LimitedChannel([])
+        client = self._ready_client(NS(get_channel=lambda cid: channel, user=None))
+        with self.assertRaises(ServerRateLimit) as ctx:
+            await client.channel_history(500, 10)
+        self.assertAlmostEqual(ctx.exception.retry_after, 3.0)
+
+
+class TestLifecycleBoundary(unittest.IsolatedAsyncioTestCase):
+    """Track A lifecycle verbs on the live boundary (id-only partials).
+
+    SimpleNamespace doubles stand in for the fork's PartialMessage and
+    channel surfaces; the adapter must never need a fetched Message.
+    """
+
+    NotFound = type("NotFound", (Exception,), {})
+    Forbidden = type("Forbidden", (Exception,), {})
+
+    class _Partial:
+        """PartialMessage stand-in recording every lifecycle call."""
+
+        def __init__(self, channel_id: int, message_id: int) -> None:
+            self.channel_id = channel_id
+            self.message_id = message_id
+            self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+        async def edit(self, content: Any = None) -> Any:
+            self.calls.append(("edit", (content,)))
+            return library_message(id=self.message_id, channel=NS(id=self.channel_id))
+
+        async def delete(self, **kwargs: Any) -> None:
+            self.calls.append(("delete", ()))
+
+        async def reply(self, content: Any) -> Any:
+            self.calls.append(("reply", (content,)))
+            return library_message(id=2222, channel=NS(id=self.channel_id))
+
+        async def forward(self, destination: Any) -> Any:
+            self.calls.append(("forward", (destination.id,)))
+            return library_message(id=3333, channel=NS(id=destination.id))
+
+        async def ack(self, **kwargs: Any) -> None:
+            self.calls.append(("ack", ()))
+
+        async def remove_reaction(self, emoji: Any, member: Any) -> None:
+            self.calls.append(("remove_reaction", (emoji, member)))
+
+    class _Channel:
+        """Channel stand-in handing out id-only partials."""
+
+        def __init__(self, channel_id: int) -> None:
+            self.id = channel_id
+            self._partials: dict[int, Any] = {}
+            self.last_message_id: int | None = None
+
+        def get_partial_message(self, message_id: int) -> Any:
+            if message_id not in self._partials:
+                self._partials[message_id] = TestLifecycleBoundary._Partial(self.id, message_id)
+            return self._partials[message_id]
+
+    @staticmethod
+    def _raiser(exc: Exception) -> Any:
+        async def _raise(*args: Any) -> Any:
+            raise exc
+
+        return _raise
+
+    def _client_for(self, lib_client: Any) -> Any:
+        from libzentsuite.adapters.discord.client import RealDiscordClient
+
+        client = RealDiscordClient("tok")
+        client.connected = True
+        _install_lib_client(client, lib_client)
+        client._discord = NS(
+            DMChannel=type("DMChannel", (), {}),
+            HTTPException=type("HTTPException", (Exception,), {}),
+        )
+        return client
+
+    async def test_edit_uses_partial_and_returns_dto(self) -> None:
+        channel = self._Channel(500)
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        dto = await client.edit_message(500, 11, "new text")
+        partial = channel.get_partial_message(11)
+        self.assertEqual(partial.calls, [("edit", ("new text",))])
+        self.assertEqual(dto.id, 11)
+
+    async def test_delete_and_ack_use_partial(self) -> None:
+        channel = self._Channel(500)
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        await client.delete_message(500, 11)
+        await client.ack_message(500, 11)
+        self.assertEqual(channel.get_partial_message(11).calls, [("delete", ()), ("ack", ())])
+
+    async def test_reply_and_forward_return_the_new_dto(self) -> None:
+        channel = self._Channel(500)
+        destination = self._Channel(700)
+
+        def route(cid: int) -> Any:
+            return channel if cid == 500 else destination if cid == 700 else None
+
+        client = self._client_for(NS(get_channel=route, user=None))
+        replied = await client.reply_message(500, 11, "answer")
+        forwarded = await client.forward_message(500, 11, 700)
+        self.assertEqual(replied.id, 2222)
+        self.assertEqual(forwarded.id, 3333)
+        self.assertEqual(
+            channel.get_partial_message(11).calls,
+            [("reply", ("answer",)), ("forward", (700,))],
+        )
+        self.assertEqual(destination._partials, {})  # forward acts via the source partial
+
+    async def test_forward_missing_destination_raises_target_gone(self) -> None:
+        channel = self._Channel(500)
+
+        def route(cid: int) -> Any:
+            return channel if cid == 500 else None
+
+        client = self._client_for(NS(get_channel=route, user=None))
+        with self.assertRaises(TargetGone):
+            await client.forward_message(500, 11, 999)
+
+    async def test_lifecycle_unknown_channel_raises_target_gone(self) -> None:
+        client = self._client_for(NS(get_channel=lambda cid: None, user=None))
+        for call in (
+            lambda: client.edit_message(500, 11, "x"),
+            lambda: client.delete_message(500, 11),
+            lambda: client.reply_message(500, 11, "x"),
+            lambda: client.ack_message(500, 11),
+            lambda: client.ack_channel(500),
+            lambda: client.remove_reaction(500, 11, "heart"),
+        ):
+            with self.assertRaises(TargetGone):
+                await call()
+
+    async def test_ack_channel_acks_last_message_only(self) -> None:
+        channel = self._Channel(500)
+        channel.last_message_id = 99
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        await client.ack_channel(500)
+        self.assertEqual(channel.get_partial_message(99).calls, [("ack", ())])
+
+    async def test_ack_channel_noop_without_last_message(self) -> None:
+        channel = self._Channel(500)
+        channel.last_message_id = None
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=None))
+        await client.ack_channel(500)  # nothing ever landed: quiet return
+        self.assertEqual(channel._partials, {})
+
+    async def test_ack_channel_without_partial_factory_raises(self) -> None:
+        client = self._client_for(NS(get_channel=lambda cid: NS(last_message_id=99), user=None))
+        with self.assertRaises(TargetGone):
+            await client.ack_channel(500)
+
+    async def test_remove_reaction_passes_own_user_as_member(self) -> None:
+        channel = self._Channel(500)
+        client = self._client_for(NS(get_channel=lambda cid: channel, user=NS(id=777)))
+        await client.remove_reaction(500, 11, "heart")
+        emoji, member = channel.get_partial_message(11).calls[0][1]
+        self.assertEqual((emoji, member.id), ("heart", 777))
+
+    async def test_profile_none_on_refusal(self) -> None:
+        for exc in (self.NotFound("404"), self.Forbidden("403")):
+            client = self._client_for(
+                NS(get_channel=lambda cid: None, fetch_user_profile=self._raiser(exc))
+            )
+            self.assertIsNone(await client.fetch_user_profile(9))
+
+    async def test_mutual_friends_none_when_user_gone(self) -> None:
+        client = self._client_for(
+            NS(get_channel=lambda cid: None, fetch_user=self._raiser(self.NotFound("404")))
+        )
+        self.assertIsNone(await client.mutual_friends(9))
+
+    async def test_mutual_friends_empty_when_refused(self) -> None:
+        async def fake_fetch_user(uid: int) -> Any:
+            return NS(fetch_mutual_friends=self._raiser(self.Forbidden("403")))
+
+        client = self._client_for(
+            NS(get_channel=lambda cid: None, fetch_user=fake_fetch_user)
+        )
+        self.assertEqual(await client.mutual_friends(9), [])
+
+    async def test_profile_maps_library_rate_limit(self) -> None:
+        """Review round: profile reads map RateLimited to ServerRateLimit
+        too (the refusal-to-None path only covers NotFound/Forbidden)."""
+        from libzentsuite.core.errors import ServerRateLimit
+
+        rate_limited = type("RateLimited", (Exception,), {})
+        exc = rate_limited()
+        exc.retry_after = 2.0
+        client = self._client_for(
+            NS(get_channel=lambda cid: None, fetch_user_profile=self._raiser(exc))
+        )
+        with self.assertRaises(ServerRateLimit):
+            await client.fetch_user_profile(9)
 
 class _LibErrors:
     """discord.errors stand-ins shaped like discord.py-self 2.1.0."""

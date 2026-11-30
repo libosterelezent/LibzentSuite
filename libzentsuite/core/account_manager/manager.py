@@ -2292,9 +2292,48 @@ class AccountManager:
                     cache.invalidate_channel(channel_id, str(exc) or "button failed")
                 raise
             return None
+        elif action == "edit":
+            # Track A lifecycle: per-message mutation. NO channel heal on
+            # TargetGone here — a deleted MESSAGE maps to the same error
+            # (NotFound -> TargetGone) and must not poison a healthy
+            # channel cache; a truly-gone channel still heals on the next
+            # send's own path.
+            cache.validate_channel(int(task.channel_id))
+            channel_id = int(task.channel_id)
+            message = await client.edit_message(channel_id, int(task.message_id), task.content)
+        elif action == "delete":
+            cache.validate_channel(int(task.channel_id))
+            channel_id = int(task.channel_id)
+            await client.delete_message(channel_id, int(task.message_id))
+            return None
+        elif action == "reply":
+            cache.validate_channel(int(task.channel_id))
+            channel_id = int(task.channel_id)
+            await self._maybe_typing(name, rt, channel_id)
+            message = await client.reply_message(channel_id, int(task.message_id), task.content)
+        elif action == "forward":
+            cache.validate_channel(int(task.channel_id))
+            channel_id = int(task.channel_id)
+            message = await client.forward_message(
+                channel_id, int(task.message_id), int(task.target_channel_id)
+            )
+        elif action == "ack":
+            cache.validate_channel(int(task.channel_id))
+            channel_id = int(task.channel_id)
+            if task.message_id is None:
+                await client.ack_channel(channel_id)
+            else:
+                await client.ack_message(channel_id, int(task.message_id))
+            return None
+        elif action == "remove_reaction":
+            cache.validate_channel(int(task.channel_id))
+            channel_id = int(task.channel_id)
+            await client.remove_reaction(channel_id, int(task.message_id), task.content)
+            return None
         else:
             raise SchedulerError(
-                f"unsupported action {action!r} (supported: 'message', 'dm', 'reaction', 'button')"
+                f"unsupported action {action!r} (supported: 'message', 'dm', 'reaction', "
+                "'button', 'edit', 'delete', 'reply', 'forward', 'ack', 'remove_reaction')"
             )
         # NOTE: outbound AUDIT is written by the scheduler at task-terminal
         # (exactly-once, with attempts context) — recording here too would
@@ -2461,6 +2500,7 @@ class AccountManager:
             waiter_registry=self._waiter_registry,
             client_getter=lambda: self._client_of(account_name),
             api_cache_repo=self._api_cache,
+            rate_limiter=self._limiter,
             cooldowns=self._cooldowns,
             plugin_state=self._plugin_state,
             plugin_data=self._plugin_data,

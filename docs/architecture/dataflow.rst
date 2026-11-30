@@ -13,8 +13,8 @@ Inbound message
       → plugin dispatch (per-account, error-isolated)
       → audit 'in' row (content preview + embed/component counts)
 
-Outbound action (message / dm / reaction / button)
---------------------------------------------------
+Outbound action (message / dm / reaction / button / edit / delete / reply / forward / ack / remove_reaction)
+-------------------------------------------------------------------------------------------------------------
 
 .. code-block:: text
 
@@ -25,6 +25,16 @@ Outbound action (message / dm / reaction / button)
       → AccountManager.send_hook() (cache validation; DM resolved
         memory → api_cache → ONE client call)
       → adapter → audit + history + TaskCompleted (exactly-once)
+
+Read (search / history / pins / profile / mutual friends)
+---------------------------------------------------------
+
+.. code-block:: text
+
+   PluginServices.search_messages() → RateLimitManager.acquire('read')
+      → adapter call — NO scheduler lane (reads return data, not a
+      task id, so the caller owns the retry); a read 429 is reported
+      to the limiter and the next read waits it out
 
 Management
 ----------

@@ -98,6 +98,50 @@ class DiscordClient(Protocol):
 
     async def fetch_user(self, user_id: int) -> Any: ...
 
+    # Track A reads: server-side reads; every entry is the frozen rich DTO
+    # the message events carry. History/pins/search come back newest first,
+    # EXCEPT history with an `after` cursor, which pages forward
+    # oldest-first (the library's `oldest_first` convention). Cursors are
+    # exclusive message ids.
+    async def channel_history(
+        self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None
+    ) -> list[Any]: ...
+
+    async def channel_pins(self, channel_id: int) -> list[Any]: ...
+
+    async def search_messages(
+        self,
+        query: str,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        limit: int = 25,
+        author_id: int | None = None,
+    ) -> list[Any]: ...
+
+    # Track A lifecycle: message mutations and read-state signals (writes:
+    # pipeline-paced like the sends; each returns the rich DTO of the message
+    # it produced, where it produces one) plus the social reads.
+    async def edit_message(self, channel_id: int, message_id: int, content: str) -> Any: ...
+
+    async def delete_message(self, channel_id: int, message_id: int) -> None: ...
+
+    async def reply_message(self, channel_id: int, message_id: int, content: str) -> Any: ...
+
+    async def forward_message(
+        self, channel_id: int, message_id: int, target_channel_id: int
+    ) -> Any: ...
+
+    async def ack_message(self, channel_id: int, message_id: int) -> None: ...
+
+    async def ack_channel(self, channel_id: int) -> None: ...
+
+    async def remove_reaction(self, channel_id: int, message_id: int, emoji: str) -> None: ...
+
+    async def fetch_user_profile(self, user_id: int) -> Any: ...
+
+    async def mutual_friends(self, user_id: int) -> list[Any] | None: ...
+
     # ----- OPTIONAL capability actions (plugin-demanded, pipeline-paced) ------
     async def add_reaction(self, channel_id: int, message_id: int, emoji: str) -> Any:
         """React to a message (kakerareact capability). Raises the shared

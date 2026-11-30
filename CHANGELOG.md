@@ -73,6 +73,30 @@ nothing can ship until that hold is lifted; see
   matching stamp. AGENTS.md 10 tightened to match - no
   equivalent-evidence substitutes for the gate, no
   authorizations carried over from plans or summaries.
+- Track A reads: `search_messages`, `channel_history` and
+  `channel_pins` join the PluginServices surface — server-side reads
+  for parser packs, paced on a new `read` action class (default 2.0 s,
+  own clock per account: a read grant never queues behind the send
+  lane), with read 429s reported to the limiter so the next read
+  waits the cooldown out. Entries are the frozen rich DTO in the
+  library's pagination order (newest-first; history with an `after`
+  cursor pages forward oldest-first). Offline reads raise
+  `ConnectionError` instead of answering a silent empty list. The
+  simulator gains world pin state (pin/unpin with delete cascade)
+  and a guild-scope search stand-in.
+- Track A lifecycle: `edit_message`, `delete_message`,
+  `reply_message`, `forward_message`, `ack_message`, `ack_channel`
+  and `remove_reaction` join the PluginServices surface as paced
+  pipeline writes (fire-and-await-ack like the sends), each on its own
+  pacing class — replies/forwards at the send-family rate, acks at the
+  floor, message mutations between. Every message action rides the
+  library's id-only partial message (zero fetch), a gone message
+  surfaces as `TargetGone` through the ack seam without poisoning the
+  channel cache, and forwards carry a dedicated `target_channel_id`
+  task field. The social reads `fetch_user_profile` (None when
+  Discord refuses) and `mutual_friends` (None when the user is
+  unresolvable) ride the `read` pacing class. The simulator gained a
+  seeded friend graph and per-account ack state.
 
 ### Removed
 - The self-command hub (`core.plugin_manager.commands`): `COMMAND_HUB`,

@@ -28,7 +28,7 @@ predicate-rich reactivity Mudabot's game logic actually runs on.
 This plan closes that depth gap WITHOUT abandoning the middleware
 (security lives in mediation, not in poverty of surface).
 
-## Track A — Tier-1 endpoints through the facade (paced, audited)
+## Track A — Tier-1 endpoints through the facade (paced, audited) — ✅ SHIPPED 2026-11-29
 
 | New facade verb | Fork surface it wraps |
 |---|---|
@@ -43,6 +43,23 @@ This plan closes that depth gap WITHOUT abandoning the middleware
 
 Reads ride the account-scoped cache (a read pacing class, not the
 send lane); writes ride the EXISTING paced pipeline unchanged.
+
+Shipped 2026-11-29, in two waves:
+
+* **Reads**: `search_messages` / `channel_history` / `channel_pins`
+  through the facade, the protocol, both adapters and the manager
+  wiring; a `read` pacing class (default 2.0 s, own clock per account —
+  a read grant never queues behind the send lane); read 429s are
+  reported to the limiter so the NEXT read waits the cooldown out.
+  The simulator gained world pin state (pin/unpin with delete cascade)
+  and a guild-scope search stand-in.
+* **Lifecycle**: `edit_message` / `delete_message` / `reply_message` /
+  `forward_message` / `ack_message` / `ack_channel` /
+  `remove_reaction` as pipeline writes (six new pacing classes, the
+  send-family intervals), plus the social reads `fetch_user_profile` /
+  `mutual_friends` on the read class. Every message action rides the
+  id-only partial — no fetch; a gone message surfaces as TargetGone
+  and never poisons the channel cache.
 
 ## Track B — Mudabot-grade reactive waits ✅ SHIPPED 2026-11-28
 
