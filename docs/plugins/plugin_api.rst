@@ -70,8 +70,9 @@ each parser declares lightweight :class:`parsers.rules.Rule` objects
 — a stable ``rule_id`` and ONE fused
 ``evaluate(payload, context) -> RuleMatch | None`` (match and
 extraction in a single pass). ``evaluate_rules`` walks them in
-declaration order collecting EVERY match; a rule with
-``exclusive = True`` stops the walk. A
+declaration order collecting matches. A rule with ``exclusive = True``
+stops the walk only when it matches; a ``None`` result allows evaluation
+to continue to later rules. A
 :class:`parsers.rules.RuleBasedParser` subclasses ``parser_id`` /
 ``rules`` and implements the ``parse`` backend contract for free,
 returning a ``ParseResult`` (``.matches`` — empty when nothing
