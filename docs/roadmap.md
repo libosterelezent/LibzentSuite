@@ -55,6 +55,7 @@ through the paced pipeline) and the social reads (profile / mutual
 friends). Parser packs can read and complete conversations on
 Discord today. Track C (the direct client connection) shipped
 earlier. Next: game-agnostic plugin packs on the new surface.
+
 ### 2 — Overseer + Task Runner (core infrastructure)
 
 `docs/plans/overseer-future-planned-lifecycle-upgrade.md`. Overseer
