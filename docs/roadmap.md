@@ -54,7 +54,8 @@ lifecycle writes (edit/delete/reply/forward/ack/remove_reaction
 through the paced pipeline) and the social reads (profile / mutual
 friends). Parser packs can read and complete conversations on
 Discord today. Track C (the direct client connection) shipped
-earlier. Next: game-agnostic plugin packs on the new surface.
+earlier. Next: game-agnostic plugin packs on the new surface the
+parser design contract is available here `plans/parser-manager-design-contract.md`.
 
 ### 2 — Overseer + Task Runner (core infrastructure)
 
