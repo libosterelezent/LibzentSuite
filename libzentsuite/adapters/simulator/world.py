@@ -146,6 +146,10 @@ class WorldMessage:
     attachments: tuple[DiscordAttachment, ...] = ()
     reactions: tuple[DiscordReaction, ...] = ()
     reference_message_id: int | None = None
+    #: emoji -> reacting user ids (aggregate reactions carry no ownership;
+    # a removal may only consume its own owner's add — live parity with
+    # removing a reaction you never added: a silent 204)
+    reaction_owners: dict[str, set[int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -426,7 +430,14 @@ class SimWorld:
                                 *message.reactions,
                                 DiscordReaction(emoji=emoji, name=name, id=emoji_id, count=1),
                             )
+                        message.reaction_owners.setdefault(emoji, set()).add(user_id)
                     elif kind == "remove":
+                        has_entry = any(r.emoji == emoji for r in message.reactions)
+                        if has_entry and user_id not in message.reaction_owners.get(emoji, set()):
+                            # another account's reaction: live answers a silent
+                            # 204 — the aggregate and the event stay untouched
+                            return
+                        message.reaction_owners.setdefault(emoji, set()).discard(user_id)
                         for index, existing in enumerate(message.reactions):
                             if existing.emoji != emoji:
                                 continue

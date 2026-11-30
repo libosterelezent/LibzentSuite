@@ -554,14 +554,22 @@ class AccountPluginServices:
         """Fail fast, wait for the read grant, then re-check the client.
 
         An account that stops while the grant wait parks must not run
-        its read on the discarded client: the re-check raises
-        ConnectionError exactly like an account that was offline from
-        the start (the offline check before the wait keeps such reads
-        out of the pacing queue entirely).
+        its read on the discarded client, and a client REPLACED under the
+        same account name (stop + recreate) must not answer the old
+        caller's read: the re-check compares the client OBJECT, so either
+        change raises ConnectionError. A reconnect that swaps the session
+        mid-read rejects the read too — the conservative, honest outcome
+        (the caller's retry lands on the fresh client); the exposure
+        window is the grant's jitter pause.
         """
-        self._live_client()
+        before = self._live_client()
         await self._acquire_read_grant()
-        return self._live_client()
+        after = self._live_client()
+        if after is not before:
+            raise ConnectionError(
+                f"account {self._account!r} changed sessions during the read; retry"
+            )
+        return after
 
     async def channel_history(
         self, channel_id: int, limit: int, *, before: int | None = None, after: int | None = None

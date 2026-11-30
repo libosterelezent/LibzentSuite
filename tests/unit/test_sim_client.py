@@ -20,7 +20,7 @@ from libzentsuite.adapters.simulator.world import (
     SYNTHETIC_OWNER_ID,
     SimWorld,
 )
-from libzentsuite.core.errors import ServerRateLimit, TargetGone
+from libzentsuite.core.errors import AccessDenied, ServerRateLimit, TargetGone
 
 
 def _world() -> SimWorld:
@@ -481,9 +481,22 @@ class TestReads(unittest.IsolatedAsyncioTestCase):
         rows = await client.channel_history(dm, 10)
         self.assertEqual([r.content for r in rows], ["psst"])
 
+    async def test_search_nonpositive_limit_returns_empty(self) -> None:
+        """Review round: a negative slice drops matches from the END — the
+        library answers nothing for a nonpositive limit."""
+        world, client, _ = await self._seeded()
+        world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_BOT_ID, "karma hit")
+        self.assertEqual(await client.search_messages("karma", channel_id=SYNTHETIC_GUILD_CHANNEL, limit=0), [])
+        self.assertEqual(await client.search_messages("karma", channel_id=SYNTHETIC_GUILD_CHANNEL, limit=-1), [])
 
-class TestLifecycle(unittest.IsolatedAsyncioTestCase):
-    """Track A lifecycle: edit/delete/reply/forward, acks, unreact, social."""
+
+class TestMessageLifecycle(unittest.IsolatedAsyncioTestCase):
+    """Track A message lifecycle: edit/delete/reply/forward, acks, unreact.
+
+    Named apart from the module's connection ``TestLifecycle`` — a
+    duplicate class name would shadow it and silently drop its tests
+    from discovery (review round finding).
+    """
 
     async def _seeded(self) -> tuple[SimWorld, SimClient, list[Any]]:
         world = _world()
@@ -496,16 +509,18 @@ class TestLifecycle(unittest.IsolatedAsyncioTestCase):
         return world, client, sent
 
     async def test_edit_rewrites_and_returns_shape(self) -> None:
-        world, client, sent = await self._seeded()
-        dto = await client.edit_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "edited")
+        world, client, _ = await self._seeded()
+        own = world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_ALPHA_ID, "mine")
+        dto = await client.edit_message(SYNTHETIC_GUILD_CHANNEL, own.id, "edited")
         self.assertIsInstance(dto, DiscordMessage)
         self.assertEqual(dto.content, "edited")
-        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].content, "edited")
+        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][-1].content, "edited")
 
     async def test_delete_removes_message(self) -> None:
-        world, client, sent = await self._seeded()
-        await client.delete_message(SYNTHETIC_GUILD_CHANNEL, sent[1].id)
-        self.assertEqual([m.id for m in world.history[SYNTHETIC_GUILD_CHANNEL]], [sent[0].id])
+        world, client, _ = await self._seeded()
+        own = world.deliver(SYNTHETIC_GUILD_CHANNEL, SYNTHETIC_ALPHA_ID, "mine")
+        await client.delete_message(SYNTHETIC_GUILD_CHANNEL, own.id)
+        self.assertNotIn(own.id, [m.id for m in world.history[SYNTHETIC_GUILD_CHANNEL]])
 
     async def test_reply_references_target_in_same_channel(self) -> None:
         world, client, sent = await self._seeded()
@@ -514,6 +529,42 @@ class TestLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply.reference_message_id, sent[0].id)
         self.assertEqual(reply.author_id, SYNTHETIC_ALPHA_ID)
         self.assertEqual(dto.id, reply.id)
+
+    async def test_edit_and_delete_reject_foreign_authors(self) -> None:
+        """Review round: live answers Forbidden (-> AccessDenied) for another
+        author's message — the sim refuses the mutation, untouched state."""
+        world, client, sent = await self._seeded()  # bot-authored
+        with self.assertRaises(AccessDenied):
+            await client.edit_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "hijack")
+        with self.assertRaises(AccessDenied):
+            await client.delete_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id)
+        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].content, "one")
+
+    async def test_reply_consumes_queued_server_limit(self) -> None:
+        """Review round: lifecycle sends consume the queued one-shot 429 like
+        ordinary sends — the limit must not leak to a later message."""
+        world, client, sent = await self._seeded()
+        world.server_limit_next(channel_id=SYNTHETIC_GUILD_CHANNEL, retry_after=0.5)
+        with self.assertRaises(ServerRateLimit):
+            await client.reply_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "answer")
+        self.assertEqual(len(world.blocked_sends), 1)  # consumed by the reply
+        dto = await client.reply_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "answer")
+        self.assertEqual(dto.content, "answer")  # the one-shot is spent
+
+    async def test_reply_rejected_target_leaves_limit_pending(self) -> None:
+        world, client, _ = await self._seeded()
+        world.server_limit_next(channel_id=SYNTHETIC_GUILD_CHANNEL, retry_after=0.5)
+        with self.assertRaises(TargetGone):  # validation fires before the limit
+            await client.reply_message(SYNTHETIC_GUILD_CHANNEL, 424242, "answer")
+        self.assertEqual(len(world.blocked_sends), 0)  # still armed
+
+    async def test_forward_consumes_limit_on_delivery_channel(self) -> None:
+        world, client, sent = await self._seeded()
+        world.add_channel(777004, "relay")
+        world.server_limit_next(channel_id=777004, retry_after=0.5)
+        with self.assertRaises(ServerRateLimit):
+            await client.forward_message(SYNTHETIC_GUILD_CHANNEL, sent[0].id, 777004)
+        self.assertEqual(len(world.blocked_sends), 1)
 
     async def test_forward_copies_content_to_target_channel(self) -> None:
         world, client, sent = await self._seeded()
@@ -551,6 +602,17 @@ class TestLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].reactions[0].count, 1)
         await client.remove_reaction(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "heart")
         self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].reactions, ())
+
+    async def test_remove_reaction_preserves_foreign_reactions(self) -> None:
+        """Review round: a removal may only consume its own owner's add —
+        alpha cannot burn beta's reaction."""
+        world, client, sent = await self._seeded()
+        world.react(SYNTHETIC_BETA_ID, sent[0].id, "heart")  # beta's reaction
+        await client.remove_reaction(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "heart")
+        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].reactions[0].count, 1)
+        world.react(SYNTHETIC_ALPHA_ID, sent[0].id, "heart")  # alpha joins (count 2)
+        await client.remove_reaction(SYNTHETIC_GUILD_CHANNEL, sent[0].id, "heart")
+        self.assertEqual(world.history[SYNTHETIC_GUILD_CHANNEL][0].reactions[0].count, 1)
 
     async def test_gone_message_raises_target_gone(self) -> None:
         _, client, _ = await self._seeded()

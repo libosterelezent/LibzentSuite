@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from libzentsuite.adapters.base import DiscordMessage
 from libzentsuite.adapters.simulator.world import SimWorld, WorldMessage, to_discord_message
-from libzentsuite.core.errors import ServerRateLimit, TargetGone
+from libzentsuite.core.errors import AccessDenied, ServerRateLimit, TargetGone
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -278,6 +278,8 @@ class SimClient:
             and (author_id is None or m.author_id == int(author_id))
         ]
         matches.sort(key=lambda m: m.id, reverse=True)
+        if int(limit) <= 0:
+            return []  # a negative slice would drop matches from the END
         return [self._world._to_dto(m) for m in matches[: int(limit)]]
 
     # -------------------------------------------------- Track A lifecycle
@@ -293,7 +295,9 @@ class SimClient:
         self._guard_connection()
         self._guard_channel(channel_id)
         self._guard_visibility(channel_id)
-        self._world_message(channel_id, message_id)
+        original = self._world_message(channel_id, message_id)
+        if original.author_id != self.user_id:
+            raise AccessDenied("", f"message {message_id} is not this account's to edit")
         edited = self._world.edit_message(message_id, str(content))
         return self._world._to_dto(edited)
 
@@ -302,7 +306,9 @@ class SimClient:
         self._guard_connection()
         self._guard_channel(channel_id)
         self._guard_visibility(channel_id)
-        self._world_message(channel_id, message_id)
+        original = self._world_message(channel_id, message_id)
+        if original.author_id != self.user_id:
+            raise AccessDenied("", f"message {message_id} is not this account's to delete")
         self._world.delete_message(message_id)
 
     async def reply_message(self, channel_id: int, message_id: int, content: str) -> Any:
@@ -311,6 +317,9 @@ class SimClient:
         self._guard_channel(channel_id)
         self._guard_visibility(channel_id)
         self._world_message(channel_id, message_id)
+        limit = self._guard_send(channel_id)  # lifecycle sends consume queued 429s
+        if limit is not None:
+            raise limit
         replied = self._world.deliver(
             channel_id,
             self.user_id,
@@ -334,6 +343,9 @@ class SimClient:
         self._guard_channel(int(target_channel_id))
         self._guard_visibility(int(target_channel_id))
         original = self._world_message(channel_id, message_id)
+        limit = self._guard_send(int(target_channel_id))  # the delivery channel's 429
+        if limit is not None:
+            raise limit
         forwarded = self._world.deliver(
             int(target_channel_id),
             self.user_id,

@@ -1604,8 +1604,9 @@ class RealDiscordClient:
     async def channel_pins(self, channel_id: int) -> list[Any]:
         """The channel's pinned messages (newest-first, the library default).
 
-        Iterates the fork's paginated ``pins()`` iterator — the deprecated
-        await-flatten path is avoided on purpose. Library rate limits map
+        Iterates the fork's paginated ``pins()`` iterator with
+        ``limit=None`` — every page, no implicit 50-pin cap (the deprecated
+        await-flatten path is avoided on purpose). Library rate limits map
         to ServerRateLimit like every read.
         """
         try:
@@ -1614,7 +1615,7 @@ class RealDiscordClient:
             if channel is None:
                 raise TargetGone(self._account, f"channel {channel_id} not in cache")
             dm = self._is_dm_channel(channel)
-            return [convert_message(msg, dm=dm) async for msg in channel.pins()]
+            return [convert_message(msg, dm=dm) async for msg in channel.pins(limit=None)]
         except Exception as exc:
             mapped = self._map_send_error(exc, channel_id)
             if mapped is not None:

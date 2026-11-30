@@ -758,7 +758,8 @@ class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
             for m in self.messages:
                 yield m
 
-        def pins(self) -> Any:
+        def pins(self, *, limit: Any = None) -> Any:
+            self.pins_limit = limit
             return self._rows()
 
         def search(self, query: str, **kwargs: Any) -> Any:
@@ -825,6 +826,8 @@ class TestReadVerbsBoundary(unittest.IsolatedAsyncioTestCase):
         out = await client.channel_pins(500)
         self.assertEqual([m.id for m in out], [1001, 1002])
         self.assertEqual(out[0].content, "$mu")
+        # every page, no implicit cap (review round: pins() defaults to 50)
+        self.assertIsNone(channel.pins_limit)
 
     async def test_pins_unknown_channel_raises_target_gone(self) -> None:
         client = self._ready_client(NS(get_channel=lambda cid: None))

@@ -1006,3 +1006,24 @@ class TrackALifecycleTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(ConnectionError):
             await services.channel_pins(100)
+
+    async def test_read_rejects_replaced_client_mid_wait(self) -> None:
+        """Review round (heavy): a client REPLACED under the same account name
+        during the grant wait must not answer the old caller's read."""
+        holder: dict[str, Any] = {"client": FakeClient()}
+
+        class _ReplacingLimiter(_RecordingLimiter):
+            async def acquire(
+                self, action: str, account: str | None = None, plugin: str | None = None, priority: Any = 0
+            ) -> Any:
+                holder["client"] = FakeClient()  # stop + recreate, same name
+                return await super().acquire(action, account, plugin, priority)
+
+        services = make_services(
+            client=holder["client"],
+            client_getter=lambda: holder["client"],
+            rate_limiter=_ReplacingLimiter(),
+        )
+        with self.assertRaises(ConnectionError) as ctx:
+            await services.channel_pins(100)
+        self.assertIn("changed sessions", str(ctx.exception))
