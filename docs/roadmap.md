@@ -46,12 +46,15 @@ then the interfaces, then the first release.*
 
 ### 1 — Overseer + Task Runner (core infrastructure)
 
-`docs/plans/overseer-future-planned-lifecycle-upgrade.md`. Overseer
-as a first-class monitoring service (health, security, data-flow
-observability), then the Task Runner — the future executor that
-registers with Overseer and replaces the scheduler's task dispatch
-with a richer, observable runtime. The scheduler stays until the
-runner proves itself.
+`docs/plans/overseer-future-planned-lifecycle-upgrade.md`. The
+Overseer half has LANDED (phases 1-4, 2026-12-02): the component
+registry, health evaluation, incidents + telemetry persistence
+(migration v18), security monitoring, correlation ids, and the
+bootstrap/ControlAPI wiring — see `docs/operations/overseer.rst`.
+What remains of this item is the Task Runner — the future executor
+that registers with the Overseer (its eighth component) and replaces
+the scheduler's task dispatch with a richer, observable runtime. The
+scheduler stays until the runner proves itself.
 
 ### 2 — Game-agnostic plugin packs (the plugin surface's consumers)
 

@@ -1,0 +1,110 @@
+The Overseer
+============
+
+The Overseer is the suite's monitoring service: it watches the health
+of every core component, classifies security-relevant events, keeps a
+bounded telemetry trail, and records structured incidents. It observes
+— it never remediates, never enforces, and never replaces the
+AccessManager, the credential service, or any gate.
+
+It boots with the framework (constructed before any manager, its
+evaluation worker starting right after the scheduler), monitors seven
+components — ``database``, ``bus``, ``limiter``, ``scheduler``,
+``plugin_manager``, ``account_manager``, ``workspace_service`` — and
+publishes every health change on the event bus as
+``ComponentHealthChanged``. Task execution and chain execution are
+explicitly out of scope: the future Task Runtime will register as an
+eighth component.
+
+Health states
+-------------
+
+Each component carries one of five states: ``unknown`` (registered,
+never assessed — a birth state, never a verdict), ``healthy``,
+``degraded`` (working, but failing or under pressure), ``unavailable``,
+and ``failed``. Assessments are dependency-aware and worst-wins: a
+component is at least as unhealthy as its most severe dependency (an
+unassessed dependency never degrades its dependent).
+
+The classification is deliberately simple and documented in one place
+per domain: supervisor death fails the account manager (an unmanaged
+account); any account failure, scheduler queue pressure at CRITICAL,
+dangerous rate-policy configurations, event-bus losses, or database
+write failures degrade the owning component.
+
+Incidents
+---------
+
+A failure TRANSITION (not a level — a component that stays degraded
+opens one incident) records a structured incident: a stable numeric id
+(the AUTOINCREMENT rowid — pruning never reuses a retired id), severity
+(``info``/``low``/``medium``/``high``/``critical`` — one ladder shared
+by health and security findings), category, affected component and
+account, correlation ids, evidence references (row ids, never row
+content), and an append-only transition trail (opened → acknowledged →
+resolved; each step at most once, duplicates are no-ops).
+
+Retention is keep-newest and configurable: ``Database(...,
+incident_keep=5000)`` and ``Database(..., telemetry_keep=20000)`` bound
+the two stores (the same constructor-knob pattern as ``audit_keep`` and
+``log_keep``).
+
+Boot security audit findings (loose file permissions, a master key that
+cannot decrypt stored credentials) persist as incidents too — a
+boot-time misconfiguration is queryable, not just scrolled past.
+
+Telemetry
+---------
+
+The telemetry pipeline has two lanes with deliberately different
+backpressure contracts:
+
+* ordinary records ride a bounded queue (drops above the cap are
+  counted AND marked — a loss marker lands in the persisted trail);
+* critical security records (severity ``high``/``critical``) ride a
+  small lane that NEVER silently drops: at capacity the caller sees
+  ``TelemetryOverflow``, and records that cannot be written within the
+  shutdown budget are counted and reported, never lost quietly.
+
+Security monitoring
+-------------------
+
+The security monitor is observation only. It classifies account auth
+failures using the account manager's own status verdict
+(``invalid_credential``/``missing_credential``), flags identity drift
+(an account's Discord user id changed under it — a token swap), and
+persists the boot audit findings. Permission denials are not classified
+yet: the command gate refuses invokers inside the Discord adapter and
+publishes no bus event.
+
+ControlAPI verbs
+----------------
+
+Operational access goes through ControlAPI (never the Overseer's
+internals):
+
+- ``overseer_status()`` — the suite health summary: worst effective
+  state, per-state counts, worker pulse, incident tallies, telemetry
+  loss counters.
+- ``overseer_components()`` — every component's status (own + effective
+  health, reason, dependencies).
+- ``overseer_incidents(...)`` — the newest incidents, filters AND-ed
+  (status/severity/component_id/category/account).
+- ``overseer_incident_ack(id, surface=...)`` /
+  ``overseer_incident_resolve(id, surface=..., note=...)`` — the two
+  mutations, audit-attributed to the calling surface
+  (``mgmt:overseer-incident-*`` rows).
+- ``status()`` — the overview carries one suite-health line
+  (``health``/``components``/``incidents_open``; ``None`` marks stacks
+  built without monitoring).
+
+On stacks constructed without an Overseer every verb raises
+``RuntimeError("overseer is not configured on this api")``.
+
+Shutdown order
+--------------
+
+``Framework.shutdown()`` stops the evaluation worker AFTER the bus tail
+drain (the worker observes the shutdown's own events) and BEFORE log
+persistence; the telemetry drains stop in the persistence block,
+strictly BEFORE the database closes. Every stop is bounded.

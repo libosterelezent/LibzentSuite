@@ -16,7 +16,29 @@ nothing can ship until that hold is lifted; see
 
 ## [Unreleased]
 
+## [Unreleased]
+
 ### Added
+- The Overseer — the suite's monitoring infrastructure
+  (`docs/plans/overseer-future-planned-lifecycle-upgrade.md`, phase 1-4
+  landed; task execution and chain execution remain explicit
+  exclusions for the future Task Runtime): a component registry with
+  dependency-aware worst-wins health assessment, read-only adapters
+  over the existing manager surfaces, a periodic evaluation worker
+  (boot pass awaited at start; 30s cadence), structured incidents with
+  an append-only transition trail (migration v18; keep-newest
+  retention), a two-lane telemetry pipeline whose critical security
+  records are never silently dropped (ordinary drops are counted AND
+  marked), security monitoring that classifies auth failures via the
+  account manager's own verdict and flags identity drift (observation
+  only — never enforcement), correlation ids riding the Event base +
+  terminal task events, and the ControlAPI verbs
+  `overseer_status`/`overseer_components`/`overseer_incidents`/
+  `overseer_incident_ack`/`overseer_incident_resolve` with
+  `mgmt:overseer-*` audit attribution plus a suite-health line in
+  `status()`. Health transitions publish as `ComponentHealthChanged`
+  on the bus; boot security-audit findings persist as incidents.
+  See `docs/operations/overseer.rst`.
 - The project requires and pins Python 3.13, enforced by the root
   `.python-version` and provisioned by every CI job — one interpreter,
   locally and remotely, by construction. 3.10 retired the same day it
