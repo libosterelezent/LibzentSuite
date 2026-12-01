@@ -809,6 +809,7 @@ async def _assemble(
         kv_repo=database.kv,
     )
     await limiter.load_persisted()  # stored policies + lane config -> memory
+    overseer.bind("limiter", limiter)
     # Config-file policies are FIRST-BOOT DEFAULTS only: they apply solely
     # when no policy exists for that (level, owner, action) in the database.
     # Once the user removes or changes a policy from either surface, the DB

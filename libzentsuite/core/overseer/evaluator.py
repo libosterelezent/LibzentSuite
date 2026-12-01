@@ -379,9 +379,17 @@ class HealthEvaluator:
     async def start(self) -> asyncio.Task[None]:
         """Start the periodic worker (idempotent; the bootstrap calls it
         after ``scheduler.start()`` — the same slot the cooldown-resync
-        loop occupies)."""
+        loop occupies).
+
+        The BOOT PASS is awaited inline: every source is bound by the
+        time the bootstrap reaches here, so the suite's health is fresh
+        the moment the worker starts, not one period later. Per-component
+        adapter failures are isolated inside the pass; only a broken
+        core (the registry) propagates — and that SHOULD fail the boot.
+        """
         if self._task is not None and not self._task.done():
             return self._task
+        await self.evaluate()
         self._stop_evt = asyncio.Event()
         self._running = True
         self._task = asyncio.get_running_loop().create_task(self._run(), name="overseer-evaluator")
@@ -411,7 +419,9 @@ class HealthEvaluator:
 
     async def _run(self) -> None:
         """The periodic loop (cooldown-resync shape: bounded wait on the
-        stop event, one pass, never a hot spin, exceptions never fatal)."""
+        stop event, one pass, never a hot spin, exceptions never fatal).
+        The boot pass already ran in :meth:`start` (awaited, so the
+        suite's health is fresh the moment the worker starts)."""
         assert self._stop_evt is not None
         while not self._stop_evt.is_set():
             try:
