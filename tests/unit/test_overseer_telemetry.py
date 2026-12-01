@@ -1,0 +1,178 @@
+"""Overseer telemetry pipeline tests (phase 2).
+
+Covers the two-lane backpressure contract: ordinary records drop under
+pressure with the loss OBSERVABLE (counter + persisted loss marker),
+critical records NEVER silently drop (TelemetryOverflow at capacity,
+persistence failures counted + never swallowed), records accepted
+before start() persist once the drain is armed, stop() flushes within
+a bounded budget, and the write path never blocks the record path.
+
+Deterministic and offline: a duck-typed fake repository (the queued-
+persistence suite's pattern) — no real database, no wall-clock sleeps.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from typing import Any
+
+from libzentsuite.core.errors import TelemetryOverflow
+from libzentsuite.core.overseer.telemetry import LOSS_MARKER_KIND, OverseerTelemetry
+
+
+class FakeTelemetryRepo:
+    """Duck-typed OverseerTelemetryRepository: records writes."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.fail_add_many = False
+        self.fail_add = False
+
+    async def add(self, entry: dict[str, Any]) -> None:
+        if self.fail_add:
+            raise RuntimeError("disk full")
+        self.rows.append(dict(entry))
+
+    async def add_many(self, entries: list[dict[str, Any]]) -> int:
+        if self.fail_add_many:
+            raise RuntimeError("batch write failed")
+        for entry in entries:
+            await self.add(entry)
+        return len(entries)
+
+
+class RecordPathTests(unittest.IsolatedAsyncioTestCase):
+    async def test_critical_records_persist_through_flush(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical(
+            {"source": "overseer:security", "kind": "auth_failure", "severity": "high"}
+        )
+        await telemetry.start(repo)
+        await telemetry.flush()
+        self.assertEqual(len(repo.rows), 1)
+        self.assertEqual(repo.rows[0]["kind"], "auth_failure")
+        self.assertEqual(repo.rows[0]["severity"], "high")
+        await telemetry.stop()
+
+    async def test_critical_lane_overflow_raises_and_counts(self) -> None:
+        telemetry = OverseerTelemetry(critical_cap=2)
+        telemetry.record_critical({"kind": "a"})
+        telemetry.record_critical({"kind": "b"})
+        with self.assertRaises(TelemetryOverflow):
+            telemetry.record_critical({"kind": "c"})
+        stats = telemetry.stats()
+        self.assertEqual(stats["critical_refused"], 1)
+        self.assertEqual(stats["critical_queued"], 2)
+
+    async def test_ordinary_records_persist_via_flush(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry()
+        telemetry.record({"source": "overseer", "kind": "transition"})
+        await telemetry.start(repo)
+        await telemetry.flush()
+        self.assertEqual([r["kind"] for r in repo.rows], ["transition"])
+        await telemetry.stop()
+
+    async def test_records_accepted_before_start_persist_once_started(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry()
+        telemetry.record({"kind": "boot-finding"})
+        telemetry.record_critical({"kind": "security-seed"})
+        await telemetry.start(repo)
+        await telemetry.flush()
+        self.assertEqual(len(repo.rows), 2)
+        await telemetry.stop()
+
+
+class BackpressureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ordinary_drop_leaves_counter_and_persisted_marker(self) -> None:
+        repo = FakeTelemetryRepo()
+        # cap 1 with no drain running: the second record is dropped
+        telemetry = OverseerTelemetry(max_inflight=1)
+        telemetry.record({"kind": "first"})
+        telemetry.record({"kind": "second"})
+        stats = telemetry.stats()
+        self.assertEqual(stats["ordinary_dropped"], 1)
+        # the loss marker rides the critical lane into the trail
+        await telemetry.start(repo)
+        await telemetry.flush()
+        kinds = [r["kind"] for r in repo.rows]
+        self.assertIn(LOSS_MARKER_KIND, kinds)
+        marker = next(r for r in repo.rows if r["kind"] == LOSS_MARKER_KIND)
+        self.assertEqual(marker["payload"], {"ordinary_dropped": 1})
+        await telemetry.stop()
+
+    async def test_critical_write_failure_is_counted_never_silent(self) -> None:
+        repo = FakeTelemetryRepo()
+        repo.fail_add_many = True
+        repo.fail_add = True
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical({"kind": "evidence"})
+        await telemetry.start(repo)
+        await telemetry.flush()
+        stats = telemetry.stats()
+        self.assertEqual(stats["critical_lost"], 1)
+        self.assertEqual(stats["critical_written"], 0)
+        self.assertEqual(stats["critical_queued"], 0)  # counted, then gone
+        await telemetry.stop()
+
+    async def test_add_many_failure_falls_back_per_item(self) -> None:
+        repo = FakeTelemetryRepo()
+        repo.fail_add_many = True
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical({"kind": "one"})
+        telemetry.record_critical({"kind": "two"})
+        await telemetry.start(repo)
+        await telemetry.flush()
+        self.assertEqual(len(repo.rows), 2)  # per-item fallback wrote both
+        self.assertEqual(telemetry.stats()["critical_written"], 2)
+        await telemetry.stop()
+
+    async def test_stop_flushes_queued_critical_records(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical({"kind": "at-shutdown"})
+        await telemetry.start(repo)
+        await telemetry.stop(timeout=2.0)
+        self.assertEqual([r["kind"] for r in repo.rows], ["at-shutdown"])
+        self.assertFalse(telemetry.active)
+
+    async def test_stop_without_writer_counts_visible_loss(self) -> None:
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical({"kind": "nowhere"})
+        await telemetry.stop(timeout=1.0)
+        self.assertEqual(telemetry.stats()["critical_lost"], 1)
+
+
+class WorkerLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_is_idempotent_and_stop_leaves_no_task(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry()
+        first = await telemetry.start(repo)
+        second = await telemetry.start(repo)
+        self.assertIs(first, second)
+        assert first is not None
+        self.assertFalse(first.done())
+        await telemetry.stop(timeout=2.0)
+        self.assertTrue(first.done())
+        self.assertEqual(telemetry.stats()["critical_queued"], 0)
+
+    async def test_worker_survives_repository_outage_and_recovers(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry()
+        await telemetry.start(repo)
+        repo.fail_add = True
+        telemetry.record_critical({"kind": "during-outage"})
+        await telemetry.flush()
+        self.assertEqual(telemetry.stats()["critical_lost"], 1)  # visible
+        repo.fail_add = False
+        telemetry.record_critical({"kind": "after-recovery"})
+        await telemetry.flush()
+        self.assertEqual([r["kind"] for r in repo.rows], ["after-recovery"])
+        await telemetry.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()
