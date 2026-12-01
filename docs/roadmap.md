@@ -46,16 +46,20 @@ first release.*
 
 ### 1 — Client capability adoption (the plugin surface)
 
-`docs/plans/client-capability-adoption.md`. Track A is SHIPPED in
-full (2026-11-29): the `expect` primitive (send-coupled reactive
-window, race-free by construction), the reads (`search_messages` /
+`docs/plans/client-capability-adoption.md`. Track A is SHIPPED in full
+(2026-11-29): the `expect` primitive (send-coupled reactive window,
+race-free by construction), the reads (`search_messages` /
 `channel_history` / `channel_pins` on their own `read` class), the
 lifecycle writes (edit/delete/reply/forward/ack/remove_reaction
 through the paced pipeline) and the social reads (profile / mutual
-friends). Parser packs can read and complete conversations on
-Discord today. Track C (the direct client connection) shipped
-earlier. Next: game-agnostic plugin packs on the new surface the
-parser design contract is available here `plans/parser-manager-design-contract.md`.
+friends). Track C (the direct client connection) shipped earlier.
+The plugin-owned parser rule system SHIPPED (2026-12-01):
+`parsers.rules` — one fused match-and-extract evaluate per rule,
+all-matches with rule-level exclusivity, the rule-unaware registry
+(the design contract, `plans/parser-manager-design-contract.md`, is
+implemented and repo-tracked). What remains: the game-agnostic plugin
+packs — deliberately sequenced behind the Task Runner (item 2),
+because packs need the task-execution runtime the Runner provides.
 
 ### 2 — Overseer + Task Runner (core infrastructure)
 
