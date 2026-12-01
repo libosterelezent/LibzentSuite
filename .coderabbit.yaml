@@ -6,9 +6,9 @@
 
 language: en-US
 tone_instructions: >-
-  Be direct and technical. The gates already catch lint/types (mypy
-  zero floor, ruff, coverage floor, 3.10-3.13 matrix) — do not restate
-  those. Focus on logic, contracts, and account isolation.
+  Be direct and technical. The gates already catch lint/types (pyright
+  zero floor, ruff, coverage floor, 3.13-only interpreter) — do not
+  restate those. Focus on logic, contracts, and account isolation.
 
 reviews:
   profile: chill

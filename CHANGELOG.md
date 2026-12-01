@@ -97,6 +97,17 @@ nothing can ship until that hold is lifted; see
   Discord refuses) and `mutual_friends` (None when the user is
   unresolvable) ride the `read` pacing class. The simulator gained a
   seeded friend graph and per-account ack state.
+- The plugin-owned parsing rule system (the parser-manager design
+  contract): `libzentsuite.parsers.rules` ships the shared vocabulary
+  — `Rule` (stable identity + one fused match-and-extract
+  `evaluate`), `RuleMatch` (event + extracted data), `ParseResult`
+  (all matches, empty on no-match, `.first` for the single case),
+  `ParserContext` (parser + account), `evaluate_rules` (all-matches
+  walk with rule-level `exclusive` stop — first-match and priority
+  are its degenerate cases), and `RuleBasedParser` (the recommended
+  backend: declare `parser_id`/`rules`, `parse` comes free). The
+  `ParserManager` registry stays rule-unaware; rules recognize and
+  never act.
 
 ### Removed
 - The self-command hub (`core.plugin_manager.commands`): `COMMAND_HUB`,
@@ -112,6 +123,12 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
+  1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
+  with platformdirs and cyclonedx-python-lib riding along in the dev
+  tree. The runtime export (requirements.txt) is unchanged — every
+  bump lives in the dev/test/optional surface; pip-audit is clean on
+  the new lock and the suite is green on the upgraded stack.
 - The test runner is pytest + xdist (`-n auto --dist loadscope`);
   `unittest discover` retired — each CI/gate leg drops from ~7.5
   minutes to ~2m45s. pyright (basic mode, 3.10 target) owns static

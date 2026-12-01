@@ -63,6 +63,24 @@ embeds/components/attachments/reactions/reference/author/channel/guild,
 the runtime-only ``unwrap()`` escape hatch. Missing optionals are ``None``
 by design — never fetched to populate.
 
+Parsing rules
+-------------
+Interpreting bot output is plugin-owned (``libzentsuite.parsers``):
+each parser declares lightweight :class:`parsers.rules.Rule` objects
+— a stable ``rule_id`` and ONE fused
+``evaluate(payload, context) -> RuleMatch | None`` (match and
+extraction in a single pass). ``evaluate_rules`` walks them in
+declaration order collecting matches. A rule with ``exclusive = True``
+stops the walk only when it matches; a ``None`` result allows evaluation
+to continue to later rules. A
+:class:`parsers.rules.RuleBasedParser` subclasses ``parser_id`` /
+``rules`` and implements the ``parse`` backend contract for free,
+returning a ``ParseResult`` (``.matches`` — empty when nothing
+matched; ``.first`` for the single-match case). Register it with
+``PARSER_MANAGER.register_parser`` under the same name as
+``parser_id``; the manager dispatches and stays rule-unaware. Rules
+recognize — they never send, cool down, or execute tasks.
+
 Expect windows
 --------------
 ``expect(check, timeout)`` opens a send-coupled reactive window:

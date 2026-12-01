@@ -37,8 +37,10 @@ Registering a parser pack::
     )
 
 The backend contract is one callable:
-``parse(message, *, account_username=None) -> typed result`` (any
-result type with a ``family``-like discriminator).
+``parse(message, *, account_username=None) -> typed result``. The
+recommended shape is ``RuleBasedParser`` — the plugin-owned rule system
+(``Rule`` / ``RuleMatch`` / ``ParseResult``, see parsers.rules) from the
+design contract.
 """
 
 from __future__ import annotations
@@ -51,12 +53,26 @@ from .manager import (
     UnknownParserError,
     parse,
 )
+from .rules import (
+    ParserContext,
+    ParseResult,
+    Rule,
+    RuleBasedParser,
+    RuleMatch,
+    evaluate_rules,
+)
 
 __all__ = [
     "PARSER_MANAGER",
     "InvalidMessageError",
+    "ParseResult",
     "ParserBackend",
+    "ParserContext",
     "ParserManager",
+    "Rule",
+    "RuleBasedParser",
+    "RuleMatch",
     "UnknownParserError",
+    "evaluate_rules",
     "parse",
 ]

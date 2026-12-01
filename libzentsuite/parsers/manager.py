@@ -36,8 +36,11 @@ Registering a parser pack::
     )
 
 The backend contract is one callable:
-``parse(message, *, account_username=None) -> typed result`` (any
-result type with a ``family``-like discriminator).
+``parse(message, *, account_username=None) -> typed result``. The
+recommended shape is :class:`parsers.rules.RuleBasedParser` — the
+plugin-owned rule system (``Rule`` / ``RuleMatch`` / ``ParseResult``)
+from the design contract; any typed result works, and the manager
+stays rule-unaware either way.
 """
 
 from __future__ import annotations
