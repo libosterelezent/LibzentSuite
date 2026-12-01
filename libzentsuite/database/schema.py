@@ -883,6 +883,73 @@ MIGRATIONS: list[tuple[int, str, str]] = [
         "retire the framework primary-bot id (game-agnostic owner rule)",
         "DELETE FROM kv WHERE key = 'access:primary_bot_id';",
     ),
+    (
+        18,
+        "overseer incidents + telemetry persistence",
+        """
+        -- OVERSEER (docs/plans/overseer-future-planned-lifecycle-
+        -- upgrade.md): the structured incident store + the bounded
+        -- telemetry trail. Incidents are id-first (INTEGER ids from
+        -- the rowid, like task_history; AUTOINCREMENT pins the
+        -- high-water mark so a restart never reuses a retired id).
+        -- EVIDENCE IS REFERENCES, NEVER CONTENT: evidence_json holds
+        -- {"kind": "log"|"audit"|..., "id": ...} pointers, so trail
+        -- retention (pruning) governs the payload, and sensitive row
+        -- content is never copied into a second store.
+        CREATE TABLE IF NOT EXISTS overseer_incidents (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            severity        TEXT NOT NULL,
+            category        TEXT NOT NULL,
+            component_id    TEXT NOT NULL DEFAULT '',
+            account         TEXT NOT NULL DEFAULT '',
+            title           TEXT NOT NULL DEFAULT '',
+            detail          TEXT NOT NULL DEFAULT '',
+            correlation_ids TEXT NOT NULL DEFAULT '[]',
+            evidence_json   TEXT NOT NULL DEFAULT '[]',
+            status          TEXT NOT NULL DEFAULT 'open',
+            opened_at       REAL NOT NULL,
+            acknowledged_at REAL,
+            acknowledged_by TEXT NOT NULL DEFAULT '',
+            resolved_at     REAL,
+            resolved_by     TEXT NOT NULL DEFAULT '',
+            resolve_note    TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_overseer_incidents_status
+            ON overseer_incidents(status, id DESC);
+        -- The AUDITABLE transition trail: append-only, one row per
+        -- real lifecycle change (opened/acknowledged/resolved). The
+        -- incident row's status columns are a PROJECTION of the last
+        -- transition, never a rewrite of history. Orphaned transition
+        -- rows (their incident pruned) are swept by the repository in
+        -- the same transaction as the prune.
+        CREATE TABLE IF NOT EXISTS overseer_incident_transitions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            incident_id INTEGER NOT NULL,
+            kind        TEXT NOT NULL,
+            actor       TEXT NOT NULL DEFAULT '',
+            note        TEXT NOT NULL DEFAULT '',
+            occurred_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_overseer_incident_transitions
+            ON overseer_incident_transitions(incident_id, id);
+        -- The telemetry trail: bounded (keep-newest pruning like the
+        -- logs/audit trails), one row per observation record. Payloads
+        -- are small summaries the overseer itself builds (counters,
+        -- ids, state names) — never message content or credentials.
+        -- severity '' marks ordinary records; critical security
+        -- records ride the never-dropped ingestion lane.
+        CREATE TABLE IF NOT EXISTS overseer_telemetry (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts             REAL NOT NULL,
+            source         TEXT NOT NULL,
+            kind           TEXT NOT NULL,
+            severity       TEXT NOT NULL DEFAULT '',
+            account        TEXT NOT NULL DEFAULT '',
+            correlation_id TEXT NOT NULL DEFAULT '',
+            payload_json   TEXT NOT NULL DEFAULT '{}'
+        );
+        """,
+    ),
 ]
 
 

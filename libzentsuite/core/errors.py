@@ -115,6 +115,16 @@ class SimulationError(RuntimeError):
     """Scenario/runner problem (unknown scenario, broken script)."""
 
 
+class TelemetryOverflow(RuntimeError):
+    """The telemetry CRITICAL lane is at capacity (visible backpressure).
+
+    Raised by record_critical when the never-dropped lane is full: the
+    caller (the security monitor) decides how to surface the pressure —
+    ordinary records are dropped-and-counted instead, so this error is
+    the critical lane's designed escalation, never a silent loss.
+    """
+
+
 #: Domain errors render their (safe, human-written) message bare as an
 #: ``error: …`` reply/line; anything else is an INTERNAL failure the
 #: surface must mask (``failed internally, see logs`` — logs carry the
@@ -152,6 +162,7 @@ __all__ = [
     "SimulationError",
     "SyncGroupError",
     "TargetGone",
+    "TelemetryOverflow",
     "UnsafePolicyError",
 ]
 
