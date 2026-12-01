@@ -251,6 +251,23 @@ class ReactionAdded(Event):
     raw: Any = field(default=None, repr=False)
 
 
+# --------------------------------------------------------------- overseer
+@dataclass
+class ComponentHealthChanged(Event):
+    """A monitored component's health changed (the Overseer's registry).
+
+    Emitted by the registry's transition listener via the bus, AFTER the
+    registry recorded the change: surfaces (and the future Task Runtime)
+    observe health without polling the Overseer. ``from_state``/``to_state``
+    are HealthState values; ``reason`` is the adapter's human verdict.
+    """
+
+    component_id: str = ""
+    from_state: str = ""
+    to_state: str = ""
+    reason: str = ""
+
+
 # -------------------------------------------------------------- simulation
 @dataclass
 class ScenarioStarted(Event):
@@ -607,6 +624,7 @@ __all__ = [
     "AccountConnected",
     "AccountDisconnected",
     "AccountFailed",
+    "ComponentHealthChanged",
     "Event",
     "EventBus",
     "MessageDeleted",
