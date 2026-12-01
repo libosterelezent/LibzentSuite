@@ -1,0 +1,207 @@
+"""Overseer integration tests (phase 4): the booted framework.
+
+The full bootstrap wiring, end-to-end over a disposable database (the
+test_bootstrap_fixes.py pattern — quiet build, temp dir, NEVER the real
+``state/`` directory):
+
+* the Overseer exists on a booted Framework, the monitored roster is
+  registered, the evaluation worker runs (and its boot pass ran — the
+  suite's health is fresh at boot, not 30s later);
+* health transitions reach the BUS as ComponentHealthChanged;
+* Framework.shutdown tears the worker and the telemetry drains down in
+  the ordered steps — nothing leaks, no step fails;
+* the ControlAPI verbs work wired and fail honestly unwired, with the
+  audit trail carrying the mutation attribution.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from libzentsuite.core.bootstrap import Framework, build
+from libzentsuite.core.event_bus import ComponentHealthChanged
+from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS
+from libzentsuite.core.overseer.states import HealthState
+
+
+class _BootedCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="ovs-int-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    async def _framework(self) -> Framework:
+        return await build(
+            env_file=str(self.root / "absent.env"),
+            config_dir=str(self.root / "config"),
+            db_path=str(self.root / "state" / "libzent.db"),
+            plugin_dir="tests/fixtures/plugins",
+            quiet=True,
+        )
+
+
+class BootWiringTests(_BootedCase):
+    async def test_framework_carries_a_live_overseer(self) -> None:
+        fw = await self._framework()
+        try:
+            overseer = fw.overseer
+            self.assertIsNotNone(overseer)
+            assert overseer is not None
+            self.assertEqual(
+                tuple(sorted(cid for cid, _, _ in MONITORED_COMPONENTS)),
+                overseer.registry.component_ids(),
+            )
+            self.assertTrue(overseer.evaluator.running)
+            # the boot pass ran: every component carries a verdict
+            for status in overseer.registry.statuses():
+                self.assertNotEqual(status.health.value, "unknown")
+        finally:
+            await fw.shutdown()
+
+    async def test_health_transitions_publish_on_the_bus(self) -> None:
+        fw = await self._framework()
+        try:
+            seen: list[ComponentHealthChanged] = []
+            await fw.bus.drain(timeout=1.0)  # deliver the boot pass's backlog
+            unsub = fw.bus.subscribe(ComponentHealthChanged, seen.append)
+            # a forced transition exercises the listener seam end-to-end
+            fw.overseer.registry.set_health("database", HealthState.DEGRADED, reason="forced")
+            await fw.bus.drain(timeout=1.0)  # publish_nowait defers delivery
+            unsub()
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(
+                (seen[0].component_id, seen[0].from_state, seen[0].to_state),
+                ("database", "healthy", "degraded"),
+            )
+        finally:
+            await fw.shutdown()
+
+    async def test_shutdown_is_clean_and_leaks_nothing(self) -> None:
+        fw = await self._framework()
+        overseer = fw.overseer
+        assert overseer is not None
+        await fw.shutdown()
+        self.assertEqual(fw.shutdown_failures, [])
+        self.assertFalse(overseer.evaluator.running)
+        self.assertFalse(overseer.telemetry.active)
+        await fw.shutdown()  # idempotent
+
+
+class ControlAPIAccessTests(_BootedCase):
+    async def test_overseer_verbs_over_the_wired_api(self) -> None:
+        fw = await self._framework()
+        try:
+            api = fw.api
+            status = await api.overseer_status()
+            self.assertIn(status["health"], {"healthy", "degraded"})
+            self.assertEqual(status["components"], len(MONITORED_COMPONENTS))
+            self.assertTrue(status["worker_running"])
+
+            components = await api.overseer_components()
+            self.assertEqual(
+                {c["component_id"] for c in components},
+                {cid for cid, _, _ in MONITORED_COMPONENTS},
+            )
+
+            incident_id = await fw.database.incidents.add(
+                {
+                    "severity": "medium",
+                    "category": "health",
+                    "title": "integration incident",
+                    "component_id": "bus",
+                }
+            )
+            listed = await api.overseer_incidents(status="open")
+            self.assertEqual([r["id"] for r in listed], [incident_id])
+            acked = await api.overseer_incident_ack(incident_id, surface="cli")
+            self.assertEqual(acked["status"], "acknowledged")
+            resolved = await api.overseer_incident_resolve(
+                incident_id, surface="cli", note="handled"
+            )
+            self.assertEqual(resolved["status"], "resolved")
+            self.assertEqual(resolved["resolve_note"], "handled")
+            self.assertEqual(await api.overseer_incidents(status="open"), [])
+        finally:
+            await fw.shutdown()
+
+    async def test_unwired_verbs_fail_honestly(self) -> None:
+        fw = await self._framework()
+        try:
+            with mock.patch.object(fw.api, "_overseer", None):
+                for verb in (
+                    fw.api.overseer_status,
+                    fw.api.overseer_components,
+                    fw.api.overseer_incidents,
+                ):
+                    with self.subTest(verb=verb):
+                        with self.assertRaises(RuntimeError) as ctx:
+                            await verb()
+                        self.assertIn("overseer is not configured", str(ctx.exception))
+                with self.assertRaises(RuntimeError):
+                    await fw.api.overseer_incident_ack(1)
+                status = await fw.api.status()
+                self.assertIsNone(status["overseer"])
+        finally:
+            await fw.shutdown()
+
+    async def test_status_overview_carries_the_health_line(self) -> None:
+        fw = await self._framework()
+        try:
+            status = await fw.api.status()
+            line = status["overseer"]
+            self.assertIsNotNone(line)
+            assert line is not None
+            self.assertIn(line["health"], {"healthy", "degraded"})
+            self.assertEqual(line["components"], len(MONITORED_COMPONENTS))
+            self.assertIn("incidents_open", line)
+        finally:
+            await fw.shutdown()
+
+    async def test_incident_mutations_carry_audit_attribution(self) -> None:
+        fw = await self._framework()
+        try:
+            incident_id = await fw.database.incidents.add(
+                {
+                    "severity": "low",
+                    "category": "security.config",
+                    "title": "audit attribution probe",
+                }
+            )
+            await fw.api.overseer_incident_resolve(incident_id, surface="dashboard")
+            await fw.audit.stop_persistence()  # flush the queued audit rows
+            trail = await fw.api.audit_tail(20)
+            row = next(
+                (r for r in trail if r.get("action") == "mgmt:overseer-incident-resolve"),
+                None,
+            )
+            self.assertIsNotNone(row, "the mutation left its management audit row")
+            assert row is not None
+            self.assertIn("surface=dashboard", str(row.get("note") or ""))
+        finally:
+            await fw.shutdown()
+
+
+class TelemetryWiringTests(_BootedCase):
+    async def test_transitions_persist_into_the_telemetry_trail(self) -> None:
+        fw = await self._framework()
+        try:
+            fw.overseer.registry.set_health("bus", HealthState.DEGRADED, reason="forced")
+            fw.overseer.registry.set_health("bus", HealthState.HEALTHY, reason="recovered")
+            await fw.overseer.telemetry.stop()  # bounded flush
+            rows = await fw.database.overseer_telemetry.recent(50)
+            transitions = [r for r in rows if r["kind"] == "health_transition"]
+            # the boot pass's seven transitions precede the forced pair
+            self.assertEqual(
+                [(t["payload"]["to"], t["payload"]["component_id"]) for t in transitions[-2:]],
+                [("degraded", "bus"), ("healthy", "bus")],
+            )
+        finally:
+            await fw.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()
