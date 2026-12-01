@@ -417,6 +417,15 @@ The live Discord client is the better.py-self fork, adopted fully
 - Typed events communicate observations; **an event is never
   authorization** for an operation. Durable changes go through the
   owner service, validated, persisted, then published.
+- **Identifiers are ids; names are display.** Discord entities key on
+  snowflakes, internal records on stable unique ids or monotonic
+  numbers, and operations carry correlation ids. Names (account
+  slugs, plugin names, display titles) are cosmetics on the surface:
+  an operator-facing label may share a row with its id, may be
+  unique by contract, but never serves as the join key where an id
+  exists. New subsystems are id-first at birth; retrofitting the
+  slug-keyed core (accounts, plugins) is a deliberate migration
+  decision, never a drift.
 - The adapter converts raw library objects into immutable DTOs ONCE at
   the boundary; runtime-only ``raw`` handles never persist.
 - Repositories own persistence; services own transactions. Applied
