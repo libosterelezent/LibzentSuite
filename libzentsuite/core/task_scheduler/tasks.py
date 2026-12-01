@@ -139,6 +139,9 @@ class Task:
     #: cache validation / DM resolution all failed before any client
     #: call) — no audit row may exist for a send that never happened.
     wire_sent: bool | None = None
+    #: the operation this task belongs to (data-flow correlation; ""
+    #: when uncorrelated — additive, rides the terminal events)
+    correlation_id: str = ""
 
     @property
     def is_terminal(self) -> bool:

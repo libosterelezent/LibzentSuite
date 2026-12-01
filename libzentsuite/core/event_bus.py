@@ -40,10 +40,19 @@ StoredHandler = Callable[[Any], Any]
 
 @dataclass
 class Event:
-    """Base event. ts defaults to wall clock; account is "" when not per-account."""
+    """Base event. ts defaults to wall clock; account is "" when not
+    per-account.
+
+    ``correlation_id`` (additive, default "") is the data-flow seam:
+    whatever emitted the event may stamp the operation it belongs to
+    so the Overseer's incidents can reference related records across
+    components. Ids ride — nothing consumes them yet beyond the
+    incident correlation references.
+    """
 
     account: str = ""
     ts: float = field(default_factory=time.time)
+    correlation_id: str = ""
 
     @property
     def name(self) -> str:
