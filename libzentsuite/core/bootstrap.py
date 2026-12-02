@@ -869,7 +869,6 @@ async def _assemble(
         publisher=lambda ev: ROOT_LOGGER.debug("workspace event: %s %s", ev.kind, ev.workspace),
     )
     await workspaces.load()
-    await workspaces.load()
     await workspaces.sync_runtime()
     # the workspace_service component's observation source: the signal
     # outbox + chain-run reads live on the database (read-only adapters)
@@ -991,7 +990,6 @@ async def _assemble(
     # task ids continue after the archived ones (they used to restart at 1
     # every boot, colliding with old rows; the swallowed insert error meant
     # a restarted process archived none of its tasks)
-    await scheduler.restore_sequence()
     await scheduler.restore_sequence()
     cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
     overseer.bind("scheduler", scheduler)
