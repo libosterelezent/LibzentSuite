@@ -14,6 +14,7 @@ persistence suite's pattern) — no real database, no wall-clock sleeps.
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from typing import Any
 
@@ -172,6 +173,64 @@ class WorkerLoopTests(unittest.IsolatedAsyncioTestCase):
         await telemetry.flush()
         self.assertEqual([r["kind"] for r in repo.rows], ["after-recovery"])
         await telemetry.stop()
+
+
+class ReviewRoundTests(unittest.IsolatedAsyncioTestCase):
+    """The CodeRabbit round: one drain owner, the marker reserve, and the
+    never-armed teardown path."""
+
+    async def test_concurrent_flushes_write_each_record_once(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry()
+        for index in range(20):
+            telemetry.record_critical({"kind": f"evidence-{index}"})
+        await telemetry.start(repo)
+        await asyncio.gather(telemetry.flush(), telemetry.flush(), telemetry.flush())
+        kinds = [r["kind"] for r in repo.rows if r["kind"] != LOSS_MARKER_KIND]
+        self.assertEqual(len(kinds), 20)
+        self.assertEqual(len(set(kinds)), 20)  # no duplicates — one drain owner
+        await telemetry.stop()
+
+    async def test_markers_leave_the_last_slot_for_security(self) -> None:
+        repo = FakeTelemetryRepo()
+        telemetry = OverseerTelemetry(max_inflight=1, critical_cap=2)
+        telemetry.record({"kind": "first"})
+        telemetry.record({"kind": "second"})  # dropped -> a loss marker wants the lane
+        telemetry.record_critical({"kind": "evidence"})  # fits the reserved slot
+        self.assertEqual(telemetry.stats()["marker_failures"], 0)
+        with self.assertRaises(TelemetryOverflow):
+            telemetry.record_critical({"kind": "one too many"})
+        await telemetry.start(repo)
+        await telemetry.flush()
+        kinds = [r["kind"] for r in repo.rows]
+        self.assertIn(LOSS_MARKER_KIND, kinds)  # the marker got a slot
+        self.assertIn("evidence", kinds)  # and the security record kept its reserve
+        self.assertEqual(kinds.count(LOSS_MARKER_KIND), 1)
+        await telemetry.stop()
+
+    async def test_never_armed_teardown_counts_the_loss_visibly(self) -> None:
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical({"kind": "boot evidence"})
+        telemetry.count_unwritten()  # the boot-rolled-back-before-start path
+        stats = telemetry.stats()
+        self.assertEqual(stats["critical_lost"], 1)
+        self.assertEqual(stats["critical_queued"], 0)
+
+
+class PayloadCapTests(unittest.TestCase):
+    def test_an_oversized_payload_degrades_to_valid_json(self) -> None:
+        from libzentsuite.database.repositories.overseer_telemetry import (
+            _PAYLOAD_CAP,
+            _capped_payload_text,
+        )
+
+        payload = {"blob": "x" * (_PAYLOAD_CAP + 500)}
+        text = _capped_payload_text(payload, json.dumps(payload))
+        parsed = json.loads(text)  # a raw slice would not parse
+        self.assertTrue(parsed["_truncated"])
+        self.assertEqual(parsed["keys"], ["blob"])
+        small = {"ok": 1}
+        self.assertEqual(_capped_payload_text(small, json.dumps(small)), json.dumps(small))
 
 
 if __name__ == "__main__":

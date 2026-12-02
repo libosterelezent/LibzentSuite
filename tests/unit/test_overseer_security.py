@@ -193,5 +193,40 @@ class BootAuditTests(MonitorCase):
         self.assertEqual(incidents.entries, [])
 
 
+class ReviewRoundTests(MonitorCase):
+    """The CodeRabbit round: the verdict rides the event (a recovered
+    account still records its auth failure), and a transient identity
+    blank never clobbers the drift baseline."""
+
+    async def test_the_events_verdict_outranks_a_stale_reread(self) -> None:
+        monitor, incidents, _ = self._monitor()
+        # a re-read would say "running" — the account recovered first
+        monitor.bind_accounts(FakeAccounts([{"name": "a", "status": "running"}]))
+        await monitor.on_event(
+            AccountFailed(account="a", error="login rejected", status="invalid_credential")
+        )
+        auths = [e for e in incidents.entries if e["category"] == "security.auth"]
+        self.assertEqual(len(auths), 1)
+        self.assertIn("invalid credential", auths[0]["title"].lower())
+
+    async def test_an_event_without_a_verdict_falls_back_to_the_reread(self) -> None:
+        monitor, incidents, _ = self._monitor()
+        monitor.bind_accounts(FakeAccounts([{"name": "a", "status": "missing_credential"}]))
+        await monitor.on_event(AccountFailed(account="a", error="no token"))  # pre-verdict event
+        self.assertEqual([e["category"] for e in incidents.entries], ["security.config"])
+
+    async def test_identity_drift_survives_a_transient_blank(self) -> None:
+        monitor, incidents, _ = self._monitor()
+        monitor.bind_accounts(FakeAccounts([{"name": "a", "user_id": 101}]))
+        await monitor.review_accounts()  # baseline 101
+        monitor.bind_accounts(FakeAccounts([{"name": "a", "user_id": None}]))  # a read glitch
+        await monitor.review_accounts()
+        monitor.bind_accounts(FakeAccounts([{"name": "a", "user_id": 202}]))  # the swap
+        await monitor.review_accounts()
+        drifts = [e for e in incidents.entries if e["category"] == "security.identity"]
+        self.assertEqual(len(drifts), 1)
+        self.assertIn("101 -> 202", drifts[0]["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

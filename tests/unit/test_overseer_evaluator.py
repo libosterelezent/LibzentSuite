@@ -350,5 +350,49 @@ class WorkerTests(EvaluatorCase):
             await evaluator.stop()
 
 
+class ReviewRoundTests(EvaluatorCase):
+    """The CodeRabbit round on the overseer wave: a failed incident write
+    retries on the next pass (a transition fires ONCE — the retry is the
+    only chance it gets), and the periodic security review has a caller."""
+
+    async def test_failed_incident_write_retries_on_the_next_pass(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator.bind(
+            "account_manager",
+            FakeAccounts([{"name": "beta", "status": "failed", "last_error": "boom"}]),
+        )
+        incidents.fail = True
+        first = await evaluator.evaluate()
+        self.assertEqual(first["incidents_opened"], 1)
+        self.assertEqual(first["incidents_deferred"], 1)
+        self.assertEqual(incidents.entries, [])  # nothing persisted yet
+        incidents.fail = False  # storage recovers
+        second = await evaluator.evaluate()  # SAME unhealthy state: no new transition
+        self.assertEqual(second["incidents_opened"], 0)
+        self.assertEqual(second["incidents_deferred"], 0)
+        self.assertEqual(len(incidents.entries), 1)  # the deferred write landed
+
+    async def test_the_pass_runs_the_security_review(self) -> None:
+        calls: list[int] = []
+
+        async def review() -> int:
+            calls.append(1)
+            return 0
+
+        evaluator, _, _ = self._evaluator(security_review=review)
+        report = await evaluator.evaluate()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(report["security_findings"], 0)
+
+    async def test_a_failing_security_review_is_isolated_not_a_verdict(self) -> None:
+        async def boom() -> int:
+            raise RuntimeError("identity review wedged")
+
+        evaluator, _, _ = self._evaluator(security_review=boom)
+        report = await evaluator.evaluate()  # must not raise
+        self.assertIn("security", report["errors"])
+        self.assertEqual(evaluator.evaluations, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

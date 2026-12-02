@@ -23,7 +23,8 @@ from typing import Any
 from unittest import mock
 
 from libzentsuite.core.bootstrap import Framework, build
-from libzentsuite.core.event_bus import ComponentHealthChanged
+from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
+from libzentsuite.core.overseer.service import Overseer
 from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS
 from libzentsuite.core.overseer.states import HealthState
 
@@ -201,6 +202,89 @@ class TelemetryWiringTests(_BootedCase):
             )
         finally:
             await fw.shutdown()
+
+
+class _FakeIncidentCounts:
+    """Duck-typed incidents repository: ``counts()`` that can fail."""
+
+    def __init__(self) -> None:
+        self.fail_counts = False
+
+    async def counts(self) -> dict[str, int]:
+        if self.fail_counts:
+            raise RuntimeError("database is closing")
+        return {"open": 2, "acknowledged": 1}
+
+    async def add(self, entry: dict[str, Any]) -> int:
+        return 1
+
+
+class _FakeTelemetrySink:
+    """Duck-typed OverseerTelemetryRepository for the drain arming."""
+
+    def __init__(self) -> None:
+        self.batches = 0
+
+    async def add_many(self, entries: list[dict[str, Any]]) -> int:
+        self.batches += 1
+        return len(entries)
+
+    async def add(self, entry: dict[str, Any]) -> None:
+        self.batches += 1
+
+
+class _FakeDatabase:
+    def __init__(self) -> None:
+        self.incidents = _FakeIncidentCounts()
+        self.overseer_telemetry = _FakeTelemetrySink()
+
+
+class ServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    """The CodeRabbit round on the service seam: a failed persistence
+    start stays retryable, a never-armed teardown counts its loss, and
+    the overview's health line survives an incident-counts read failure."""
+
+    def _overseer(self) -> tuple[Overseer, _FakeDatabase, EventBus]:
+        database = _FakeDatabase()
+        bus = EventBus()
+        return Overseer(database, bus), database, bus
+
+    async def test_a_failed_persistence_start_stays_retryable(self) -> None:
+        overseer, _database, _ = self._overseer()
+        calls = {"n": 0}
+        real_start = overseer.telemetry.start
+
+        async def flaky(repo: Any) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("drain arm failed")
+            return await real_start(repo)
+
+        with mock.patch.object(overseer.telemetry, "start", flaky):
+            with self.assertRaises(RuntimeError):
+                await overseer.start_persistence()
+            self.assertFalse(overseer._telemetry_started)  # NOT remembered as armed
+            await overseer.start_persistence()  # the retry arms for real
+            self.assertTrue(overseer._telemetry_started)
+            self.assertEqual(calls["n"], 2)
+        await overseer.stop_telemetry()
+
+    async def test_a_never_armed_teardown_counts_the_loss_visibly(self) -> None:
+        overseer, _database, _ = self._overseer()
+        overseer.telemetry.record_critical({"kind": "boot evidence"})
+        await overseer.stop_telemetry()  # never started: the rollback path
+        stats = overseer.telemetry.stats()
+        self.assertEqual(stats["critical_lost"], 1)
+        self.assertEqual(stats["critical_queued"], 0)
+
+    async def test_the_health_line_survives_a_counts_read_failure(self) -> None:
+        overseer, database, _ = self._overseer()
+        database.incidents.fail_counts = True
+        line = await overseer.health_line()  # must not raise
+        self.assertEqual(line["incidents_open"], 0)
+        self.assertIn("health", line)
+        database.incidents.fail_counts = False
+        self.assertEqual((await overseer.health_line())["incidents_open"], 3)
 
 
 if __name__ == "__main__":

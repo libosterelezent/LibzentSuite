@@ -426,7 +426,9 @@ class TestCancel(SchedulerTestBase):
         t1 = self.scheduler.submit("alpha", "p", "message", channel_id=1)
         # t1 picked up and parked in acquire: its recorded acquire call is the proof
         self.assertTrue(await self.wait_until(lambda: len(self.limiter.acquire_calls) == 1))
-        t2 = self.scheduler.submit("alpha", "p", "message", channel_id=2)
+        t2 = self.scheduler.submit(
+            "alpha", "p", "message", channel_id=2, correlation_id="op-17"
+        )
         t3 = self.scheduler.submit("alpha", "p", "message", channel_id=3)
 
         self.assertTrue(self.scheduler.cancel(t2.id))
@@ -435,6 +437,8 @@ class TestCancel(SchedulerTestBase):
         await self.wait_finished(t2)  # its tail publishes TaskCancelled
         cancelled_events = self.recorder.of(TaskCancelled)
         self.assertEqual([e.task_id for e in cancelled_events], [t2.id])
+        # the cancellation carries the operation id too (review round)
+        self.assertEqual(cancelled_events[0].correlation_id, "op-17")
 
         gate.set()
         await self.wait_finished(t1, t3)
