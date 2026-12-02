@@ -150,6 +150,29 @@ class TransitionTests(unittest.TestCase):
         status = registry.status("limiter")
         self.assertEqual((status.health, status.reason), (HealthState.DEGRADED, "429 storm"))
 
+    def test_same_state_observation_refreshes_the_reason_without_an_event(self) -> None:
+        """A held state keeps its verdict CURRENT (the real-time audit caught
+        the first pass's reason frozen for the whole run) — but a reason
+        refresh is not a transition: no event, None returned."""
+        registry = ComponentRegistry()
+        registry.register("account_manager")
+        registry.set_health("account_manager", HealthState.HEALTHY, reason="0 accounts up")
+        seen: list[HealthTransition] = []
+        registry.set_transition_listener(seen.append)
+        later = registry.set_health(
+            "account_manager", HealthState.HEALTHY, reason="2 of 2 accounts running"
+        )
+        self.assertIsNone(later)  # no transition
+        self.assertEqual(seen, [])  # no event
+        self.assertEqual(
+            registry.status("account_manager").reason, "2 of 2 accounts running"
+        )
+        # an empty reason never clobbers a known one
+        registry.set_health("account_manager", HealthState.HEALTHY, reason="")
+        self.assertEqual(
+            registry.status("account_manager").reason, "2 of 2 accounts running"
+        )
+
     def test_unknown_component_and_bad_state_are_rejected(self) -> None:
         registry = ComponentRegistry()
         with self.assertRaises(ValueError):

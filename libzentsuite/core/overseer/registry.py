@@ -184,7 +184,14 @@ class ComponentRegistry:
             )
         current = self._health[component_id]
         if health is current:
-            return None  # same-state observation: a no-op, no event
+            # same-state observation: no transition, no event — but the
+            # verdict text REFRESHES, so a held state never keeps showing
+            # the reason from the pass that first set it (the real-time
+            # audit caught "0 accounts up" and "baseline pass" frozen
+            # for the whole run while later passes computed real verdicts)
+            if reason and str(reason) != self._reasons[component_id]:
+                self._reasons[component_id] = str(reason)
+            return None
         transition = HealthTransition(
             component_id=component_id,
             from_state=current,

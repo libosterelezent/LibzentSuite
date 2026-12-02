@@ -209,6 +209,14 @@ nothing can ship until that hold is lifted; see
   note, a half-lost CHANGELOG entry (PR #27's review round 7, rebuilt
   from the knowledgebase record), two glued CLI verb lists in the docs,
   two short rst underlines, and a stale `integration.md` reference.
+- The Overseer's health verdicts stay CURRENT: a same-state
+  observation now refreshes the component's reason text (still no
+  transition, no event), and the account manager's reason counts
+  RUNNING accounts over the roster. A real-time observation run (booted
+  stack, accounts registered but never started, 100 s of live passes)
+  caught the first pass's verdict frozen for the whole run — "0 accounts
+  up" and "baseline pass" while later passes computed real verdicts the
+  registry discarded.
 - Two timing flakes the first Windows CI run of the portability branch
   exposed: the quiet-sender collector raced its own 0.05 s idle timeout
   against a 0.02 s staging sleep (now 0.5 s vs 0.1 s — 5x margin), and

@@ -113,7 +113,10 @@ async def assess_accounts(manager: AccountManager) -> Assessment:
             f"{len(failed)} account(s) not working: {', '.join(sorted(failed))}",
             details,
         )
-    return Assessment(HealthState.HEALTHY, f"{len(statuses)} accounts up", details)
+    running = sum(1 for row in statuses if str(row.get("status")) == "running")
+    return Assessment(
+        HealthState.HEALTHY, f"{running} of {len(statuses)} accounts running", details
+    )
 
 
 def assess_scheduler(scheduler: TaskScheduler) -> Assessment:

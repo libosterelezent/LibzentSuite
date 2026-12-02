@@ -102,6 +102,15 @@ class AssessAccountsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assessment.details["accounts_total"], 2)
         self.assertEqual(assessment.details["failed"], [])
         self.assertEqual(manager.calls, 1)
+        # the reason counts RUNNING accounts over the roster (the real-time
+        # audit: a never-started fleet read "2 accounts up", which is false)
+        self.assertEqual(assessment.reason, "1 of 2 accounts running")
+
+    async def test_a_never_started_fleet_reads_running_over_total(self) -> None:
+        manager = FakeAccounts([_account("alpha", "created"), _account("beta", "created")])
+        assessment = await assess_accounts(manager)
+        self.assertEqual(assessment.health, HealthState.HEALTHY)
+        self.assertEqual(assessment.reason, "0 of 2 accounts running")
 
     async def test_failed_account_degrades_and_names_it(self) -> None:
         manager = FakeAccounts(
