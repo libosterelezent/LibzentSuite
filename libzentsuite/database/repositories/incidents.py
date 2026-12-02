@@ -309,9 +309,17 @@ class IncidentRepository(BaseRepository):
             await self._append_transition(
                 conn, incident_id, target, str(actor or "unknown"), str(note), now
             )
-        updated = await self.get(incident_id)
-        assert updated is not None, "the row was just written in-transaction"
-        return updated
+            # the read-back happens INSIDE the transaction: releasing it
+            # first lets a racing transition replace what THIS call returns
+            # (the connection guard is per-task re-entrant, so the read is
+            # safe here — the same task already holds the gate)
+            updated = await self._fetch_one(
+                "SELECT * FROM overseer_incidents WHERE id = ?",
+                (incident_id,),
+                what=f"read back {target} incident {incident_id}",
+            )
+            assert updated is not None, "the row was just written in-transaction"
+        return self._decoded(updated)
 
     async def _append_transition(
         self,

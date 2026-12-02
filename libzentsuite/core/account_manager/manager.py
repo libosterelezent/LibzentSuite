@@ -2191,7 +2191,9 @@ class AccountManager:
             invalid_credential=rt.status == AccountStatus.INVALID_CREDENTIAL,
         )
         self._logger.error("account %s failed to start: %s", name, rt.last_error)
-        self._bus.publish_nowait(AccountFailed(account=name, error=rt.last_error))
+        self._bus.publish_nowait(
+            AccountFailed(account=name, error=rt.last_error, status=rt.status.value)
+        )
 
     # --------------------------------------------------------------- sending
     async def _maybe_typing(self, name: str, rt: AccountRuntime, channel_id: int) -> None:

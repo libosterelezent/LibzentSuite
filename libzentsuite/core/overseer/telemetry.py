@@ -57,6 +57,11 @@ CRITICAL_LANE_CAP = 256
 #: the persisted loss marker's kind (source stays "overseer")
 LOSS_MARKER_KIND = "telemetry_loss"
 
+#: slots the critical lane keeps FREE for security records: loss
+#: markers (ordinary-lane drop visibility) are lower-priority evidence
+#: and must never take the last slot an auth failure needs
+MARKER_RESERVE = 1
+
 
 class OverseerTelemetry:
     """Bounded two-lane telemetry ingestion + write-through persistence."""
@@ -87,6 +92,10 @@ class OverseerTelemetry:
         self._critical_lost = 0
         self._critical_written = 0
         self._marker_failures = 0
+        #: one drain owner at a time — the worker and stop() both flush
+        #: the critical lane; two concurrent flushers would peek the same
+        #: batch (duplicate writes, interleaved pops)
+        self._flush_lock = asyncio.Lock()
 
     # ----------------------------------------------------------- producers
     def record(self, entry: dict[str, Any]) -> None:
@@ -104,7 +113,7 @@ class OverseerTelemetry:
         self._ordinary.put(stamped)
         dropped = self._ordinary.stats()["dropped"]
         if dropped > before:
-            if len(self._critical) < self._critical_cap:
+            if len(self._critical) < self._critical_cap - MARKER_RESERVE:
                 self._critical.append(
                     {
                         "source": "overseer",
@@ -210,6 +219,13 @@ class OverseerTelemetry:
         await asyncio.sleep(0)
         await self._flush_critical(deadline)
 
+    def count_unwritten(self) -> None:
+        """Never-armed teardown: queued critical records have no writer —
+        count them visibly instead of dropping them silently (a boot
+        rollback before ``start()`` lands here; ``stop()`` covers the
+        started case itself)."""
+        self._count_critical_loss()
+
     # --------------------------------------------------------------- drain
     async def _run(self) -> None:
         """The critical-lane flusher (cooldown-resync loop shape: stop
@@ -228,24 +244,36 @@ class OverseerTelemetry:
 
         Entries are removed ONLY after their write returned (cancellation
         mid-write leaves them queued — at-least-once, the outbox rule).
+        One drain owner at a time (the lock): the worker and ``stop()``
+        both reach this. The deadline binds the WRITE too — a write that
+        outlives the remaining budget is abandoned and what remains
+        unwritten is counted visibly, never silently.
         """
-        while self._critical:
-            if asyncio.get_running_loop().time() >= deadline:
-                self._count_critical_loss()
-                return
-            batch = self._peek(self._critical, self._batch)
-            try:
-                await self._write_critical(batch)
-            except asyncio.CancelledError:
-                # entries stay queued; an OUTER cancellation (this very
-                # flush being cancelled by its caller) must propagate —
-                # the budget-expiry path returns cleanly instead
-                if outer_cancel_pending(unknown=True):
-                    raise
-                return
-            for _ in batch:
-                self._critical.popleft()
-            await asyncio.sleep(0)  # yield between batches (big drains)
+        async with self._flush_lock:
+            while self._critical:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    self._count_critical_loss()
+                    return
+                batch = self._peek(self._critical, self._batch)
+                try:
+                    await asyncio.wait_for(self._write_critical(batch), timeout=remaining)
+                except TimeoutError:
+                    # the write outlived the budget: its fate is unknown,
+                    # and the deadline has passed — what remains unwritten
+                    # is counted visibly (never silent)
+                    self._count_critical_loss()
+                    return
+                except asyncio.CancelledError:
+                    # entries stay queued; an OUTER cancellation (this very
+                    # flush being cancelled by its caller) must propagate —
+                    # the budget-expiry path returns cleanly instead
+                    if outer_cancel_pending(unknown=True):
+                        raise
+                    return
+                for _ in batch:
+                    self._critical.popleft()
+                await asyncio.sleep(0)  # yield between batches (big drains)
 
     async def _write_critical(self, batch: list[dict[str, Any]]) -> None:
         """One critical batch: add_many, falling back per-item so one

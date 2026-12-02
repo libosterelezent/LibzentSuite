@@ -60,8 +60,27 @@ def _row(entry: dict[str, Any]) -> tuple[Any, ...]:
         str(entry.get("severity") or ""),
         str(entry.get("account") or ""),
         str(entry.get("correlation_id") or ""),
-        payload_text[:_PAYLOAD_CAP],
+        _capped_payload_text(payload, payload_text),
     )
+
+
+def _capped_payload_text(payload: Any, text: str) -> str:
+    """The JSON text, capped WITHOUT breaking parseability.
+
+    A raw string slice can cut an escape or a brace mid-token, and the
+    stored row would no longer parse. Over the cap the payload degrades
+    to a compact marker carrying the original keys — the row stays
+    valid JSON and the loss is explicit.
+    """
+    if len(text) <= _PAYLOAD_CAP:
+        return text
+    keys: list[str] = []
+    if isinstance(payload, dict):
+        keys = sorted(str(key) for key in payload)[:50]
+    marker = json.dumps({"_truncated": True, "keys": keys}, separators=(",", ":"))
+    if len(marker) <= _PAYLOAD_CAP:
+        return marker
+    return json.dumps({"_truncated": True}, separators=(",", ":"))
 
 
 class OverseerTelemetryRepository(BaseRepository):

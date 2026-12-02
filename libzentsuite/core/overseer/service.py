@@ -32,6 +32,7 @@ log/audit persistence block, strictly BEFORE database close.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -70,14 +71,18 @@ class Overseer:
         self._bus = bus
         self._telemetry = OverseerTelemetry(clock=clock_fn)
         self._registry = ComponentRegistry()
+        self.security = SecurityMonitor(database.incidents, self._telemetry, clock=clock_fn)
         self._evaluator = HealthEvaluator(
             self._registry,
             database.incidents,
             self._telemetry,
             clock=clock_fn,
             period=period,
+            # the identity review rides the periodic pass — without a
+            # caller it would never run (the review's own docstring says
+            # "the evaluator's periodic call"; this is that call)
+            security_review=self.security.review_accounts,
         )
-        self.security = SecurityMonitor(database.incidents, self._telemetry, clock=clock_fn)
         self._unsubscribe: Callable[[], None] | None = None
         self._telemetry_started = False
         # the transition listener: publish on the bus + persist the line
@@ -120,8 +125,10 @@ class Overseer:
         is connected; records accepted earlier persist on start."""
         if self._telemetry_started:
             return
-        self._telemetry_started = True
         await self._telemetry.start(self._database.overseer_telemetry)
+        # the flag flips ONLY on success: a failed start must be
+        # retryable, never remembered as armed
+        self._telemetry_started = True
 
     async def start_worker(self) -> None:
         """Start the periodic evaluation worker (idempotent; the
@@ -140,6 +147,10 @@ class Overseer:
         """Stop the telemetry drains, bounded (the Framework's
         persistence-block step, strictly before database close)."""
         if not self._telemetry_started:
+            # never armed (a boot rolled back before start_persistence):
+            # any queued critical records have no writer — count them
+            # visibly instead of dropping them silently
+            self._telemetry.count_unwritten()
             return
         self._telemetry_started = False
         await self._telemetry.stop()
@@ -193,7 +204,19 @@ class Overseer:
                 HEALTH_SEVERITY[status.effective] > HEALTH_SEVERITY[worst]
             ):
                 worst = status.effective
-        counts = await self._database.incidents.counts()
+        try:
+            counts = await self._database.incidents.counts()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # the overview must never die because monitoring hiccuped:
+            # the health line degrades to "incident tally unknown"
+            LOG.warning(
+                "health line could not read incident counts: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            counts = {}
         return {
             "health": worst.value,
             "components": len(statuses),

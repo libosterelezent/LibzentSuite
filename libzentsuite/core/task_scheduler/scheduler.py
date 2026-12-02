@@ -1681,7 +1681,13 @@ class TaskScheduler:
                     )
                 )
             elif status == STATUS_CANCELLED:
-                self._emit(TaskCancelled(account=task.account, task_id=task.id))
+                self._emit(
+                    TaskCancelled(
+                        account=task.account,
+                        task_id=task.id,
+                        correlation_id=task.correlation_id,
+                    )
+                )
         finally:
             self._inflight_tails -= 1
 

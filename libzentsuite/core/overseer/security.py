@@ -160,24 +160,31 @@ class SecurityMonitor:
         logged, never raised into the bus dispatcher.
         """
         name = str(getattr(event, "account", "") or "")
-        if not name or self._accounts is None:
+        if not name:
             return
-        try:
-            statuses = await self._accounts.accounts()
-            status = next(
-                (str(row.get("status")) for row in statuses if str(row.get("name")) == name),
-                "",
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # observation must never break dispatch
-            LOG.warning(
-                "security classification could not read account %s: %s: %s",
-                name,
-                type(exc).__name__,
-                exc,
-            )
-            return
+        status = str(getattr(event, "status", "") or "")
+        if not status:
+            # an event from before the verdict rode it: fall back to a
+            # re-read — racy by nature (the account may have moved on),
+            # which is exactly why the verdict now rides the event
+            if self._accounts is None:
+                return
+            try:
+                statuses = await self._accounts.accounts()
+                status = next(
+                    (str(row.get("status")) for row in statuses if str(row.get("name")) == name),
+                    "",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # observation must never break dispatch
+                LOG.warning(
+                    "security classification could not read account %s: %s: %s",
+                    name,
+                    type(exc).__name__,
+                    exc,
+                )
+                return
         finding = _finding_from_status(name, status)
         if finding is not None:
             await self._persist(finding)
@@ -217,7 +224,11 @@ class SecurityMonitor:
                         account=name,
                     )
                 )
-            self._seen_ids[name] = user_id
+            if user_id is not None:
+                # a transient None (pre-connect, a read glitch) never
+                # clobbers a known baseline — or the next real change
+                # would go unnoticed
+                self._seen_ids[name] = user_id
         return persisted
 
     async def persist_audit_findings(self, findings: list[dict[str, Any]]) -> int:

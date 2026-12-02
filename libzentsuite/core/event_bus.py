@@ -82,6 +82,11 @@ class AccountFailed(Event):
     """An account failed to start or reconnect."""
 
     error: str = ""
+    #: the manager's CLASSIFIED status at failure time (an AccountStatus
+    #: value) — the verdict rides the event, so a handler that runs after
+    #: the account recovered still sees the failure's classification
+    #: instead of re-reading a status that has moved on
+    status: str = ""
 
 
 # ---------------------------------------------------------------- plugins

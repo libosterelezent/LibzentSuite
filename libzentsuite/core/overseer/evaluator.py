@@ -63,7 +63,7 @@ from .incidents import HEALTH_INCIDENT_SEVERITY, Incident, IncidentSeverity
 from .states import HealthState
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from .registry import ComponentRegistry
     from .telemetry import OverseerTelemetry
@@ -71,6 +71,11 @@ if TYPE_CHECKING:
 __all__ = ["MONITORED_COMPONENTS", "HealthEvaluator"]
 
 LOG = logging.getLogger("libzent.overseer")
+
+#: bound on deferred incidents awaiting a persistence retry — a long
+#: storage outage must not grow the queue without limit; overflow is
+#: counted (``incidents_deferred_dropped``), never silent
+_RETRY_CAP = 200
 
 #: the monitored roster: (component_id, kind, dependencies). Boot order
 #: is not dependency order (the registry allows forward references);
@@ -114,6 +119,7 @@ class HealthEvaluator:
         signal_pending_threshold: int = 100,
         signal_stall_s: float = 300.0,
         run_stall_s: float = 3600.0,
+        security_review: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         if float(period) <= 0:
             raise ValueError(f"period must be > 0 seconds, got {period!r}")
@@ -135,6 +141,14 @@ class HealthEvaluator:
         self._running = False
         self._evaluations = 0
         self._last_report: dict[str, Any] = {}
+        #: the periodic identity review (the security monitor's
+        #: ``review_accounts``) — None disables it on stacks without one
+        self._security_review = security_review
+        #: incidents whose write failed, retried on the next pass: a
+        #: transition fires ONCE, so the retry is the only chance a
+        #: failed write ever gets
+        self._retry: list[Incident] = []
+        self._retry_dropped = 0
         for component_id, kind, deps in MONITORED_COMPONENTS:
             registry.register(component_id, kind=kind, dependencies=deps)
 
@@ -176,6 +190,7 @@ class HealthEvaluator:
             "components": {},
             "transitions": [],
             "incidents_opened": 0,
+            "incidents_deferred": 0,
             "stalled": {},
             "errors": {},
         }
@@ -202,6 +217,14 @@ class HealthEvaluator:
         for component_id, assessment in assessments.items():
             self._record(component_id, assessment, report, opened)
         self._detect_stalls(assessments, report, opened)
+        if self._security_review is not None:
+            try:
+                report["security_findings"] = await self._security_review()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # a monitoring failure, not a verdict
+                LOG.warning("overseer security review failed: %s: %s", type(exc).__name__, exc)
+                report["errors"]["security"] = f"{type(exc).__name__}: {exc}"
         # The status view is built AFTER every recording: a component's
         # effective (dependency-aware) health reflects the whole pass.
         for component_id, _kind, _deps in MONITORED_COMPONENTS:
@@ -215,17 +238,35 @@ class HealthEvaluator:
                 entry["observation_error"] = report["errors"][component_id]
             report["components"][component_id] = entry
         report["incidents_opened"] = len(opened)
-        for incident in opened:
+        # deferred incidents from a previous pass's write failure retry
+        # FIRST — see ``_retry``: a transition fires once, so this is the
+        # only chance a failed write ever gets
+        pending = self._retry + opened
+        self._retry = []
+        deferred = 0
+        for index, incident in enumerate(pending):
             try:
                 entry_dict = incident.as_dict()
                 entry_dict["ts"] = self._clock()
                 await self._incidents.add(entry_dict)
             except asyncio.CancelledError:
+                # a cancelled pass must not lose what it was about to write:
+                # the rest defer to the next pass (bounded, overflow counted)
+                rest = pending[index:]
+                self._retry = rest[:_RETRY_CAP]
+                self._retry_dropped += max(0, len(rest) - _RETRY_CAP)
                 raise
             except Exception:
                 # an incident write failure must never fail the pass —
-                # the transition is already recorded in the registry
+                # the transition is already recorded in the registry; the
+                # incident defers to the next pass (bounded)
                 LOG.exception("could not persist overseer incident %r", incident.title)
+                deferred += 1
+                if len(self._retry) < _RETRY_CAP:
+                    self._retry.append(incident)
+                else:
+                    self._retry_dropped += 1
+        report["incidents_deferred"] = deferred
         self._evaluations += 1
         self._last_report = report
         self._telemetry.record(
