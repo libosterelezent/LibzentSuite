@@ -85,10 +85,17 @@ class BootWiringTests(_BootedCase):
         fw = await self._framework()
         overseer = fw.overseer
         assert overseer is not None
+        reconciler = fw.workspace_reconciler
+        assert reconciler is not None
+        assert reconciler._task is not None  # the 30s loop is alive at boot
         await fw.shutdown()
         self.assertEqual(fw.shutdown_failures, [])
         self.assertFalse(overseer.evaluator.running)
         self.assertFalse(overseer.telemetry.active)
+        # the workspace reconciler stops with the framework (integrity
+        # audit 2026-12-02: the slot's comment existed, the step never
+        # did — the loop outlived teardown and swept a closed database)
+        self.assertIsNone(reconciler._task)
         await fw.shutdown()  # idempotent
 
 

@@ -382,6 +382,7 @@ class Framework:
         claims_stderr: bool = False,
         chain_triggers: _TerminalTriggerNursery | None = None,
         overseer: Any = None,
+        workspace_reconciler: Any = None,
     ) -> None:
         self.api = api
         self.bus = bus
@@ -410,6 +411,10 @@ class Framework:
         #: worker after the bus tail drain and its telemetry
         #: persistence before the database closes
         self.overseer = overseer
+        #: the workspace reconciler's periodic loop (None on stacks built
+        #: without one); shutdown stops it BEFORE the bus drains so its
+        #: final outbox sweep cannot race them
+        self.workspace_reconciler = workspace_reconciler
         #: owns the terminal-trigger tasks; shutdown closes it FIRST
         self.chain_triggers = chain_triggers or _TerminalTriggerNursery()
 
@@ -460,6 +465,9 @@ class Framework:
             ("scheduler", lambda: self.scheduler.stop(drain=True)),
             ("cooldown resync", self._stop_cooldown_resync),
             # stop the reconciler's periodic pass BEFORE the drains so its
+            # final outbox sweep (signal deliveries -> chain runs -> tasks)
+            # cannot race the scheduler drain or the bus teardown
+            ("workspace reconciler", self._stop_workspace_reconciler),
             ("bus drain", self.bus.drain),
             ("accounts", self.accounts.stop_all),
             # SECOND drain: stop_all emits AccountDisconnected (and plugin
@@ -547,6 +555,10 @@ class Framework:
     async def _stop_overseer_telemetry(self) -> None:
         if self.overseer is not None:
             await self.overseer.stop_telemetry()
+
+    async def _stop_workspace_reconciler(self) -> None:
+        if self.workspace_reconciler is not None:
+            await self.workspace_reconciler.stop()
 
     @staticmethod
     async def _detach_bridge() -> None:
@@ -1207,4 +1219,5 @@ async def _assemble(
         claims_stderr=stderr_claimed,
         chain_triggers=chain_triggers,
         overseer=overseer,
+        workspace_reconciler=workspace_reconciler,
     )
