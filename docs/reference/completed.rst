@@ -1,5 +1,5 @@
 Completed Features
-=================
+==================
 
 The user-facing historical record — what shipped, when, and where its
 detail lives. The full engineering detail is in the local
@@ -159,7 +159,6 @@ Flet UI Shell (2026-11-14)
 
 The dashboard-replacement shell: page registry, API client, flet
 NavigationRail with Status/Accounts/Workspaces/Logs pages. Flet
-imports lazily (testable without the UI dependency). The full
 imports lazily (testable without the UI dependency). The full
 interface per the owner's design contract is a queued roadmap item.
 

@@ -1,7 +1,7 @@
 # LibzentSuite — Central Task Runner & Task Definition Architecture
 
-**Document type:** Architecture and contract design  
-**Status:** Proposed design  
+**Document type:** Architecture and contract design
+**Status:** Proposed design
 **Scope:** Core Task Runtime, plugin task registration, task definitions, centralized execution, and Workspace orchestration integration
 
 > **Phase A complete (2026-12-01):** the code-traced feasibility map

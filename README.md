@@ -296,8 +296,6 @@ additionally needs the user-account client fork `better.py-self`
 require a live network connection.
 
 > **Runtime environment note** — the project is platform-independent: its
-
-> **Runtime environment note** — the project is platform-independent: its
 > whole test suite runs green on Linux and on native Windows. CI runs it
 > on Windows; `scripts/preflight.sh` (ruff + pyright, bash) runs the fast local checks. The CI runner does the suite.
 ## Architecture: who calls what
@@ -452,6 +450,6 @@ will expose the same surface over REST + WebSocket.
   `knowledgebase/API_ENDPOINTS.md`.
 - `docs/` — Sphinx user-facing reference: `pip install --user sphinx
   myst-parser` then `python3 -m sphinx -W -b html docs docs/_build/html`
-- `docs/architecture/integration.md` — inter-module contracts
+- `docs/architecture/integration.rst` — inter-module contracts
 - `scripts/bench_db.py`, `scripts/bench_hot.py` — perf harnesses
 - `benchmark/README.md` — the benchmark subsystem

@@ -200,6 +200,15 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The workspace reconciler now stops on `Framework.shutdown()`. Its
+  slot in the ordered teardown list carried a comment but never the
+  step — the 30 s loop (outbox sweeps, deletion resumption, interrupted
+  run repair) outlived teardown and swept a closed database, its errors
+  eaten by the pass's own `suppress(Exception)`. Found by the repo-wide
+  integrity audit (2026-12-02), which also repaired a truncated README
+  note, a half-lost CHANGELOG entry (PR #27's review round 7, rebuilt
+  from the knowledgebase record), two glued CLI verb lists in the docs,
+  two short rst underlines, and a stale `integration.md` reference.
 - Two timing flakes the first Windows CI run of the portability branch
   exposed: the quiet-sender collector raced its own 0.05 s idle timeout
   against a 0.02 s staging sleep (now 0.5 s vs 0.1 s — 5x margin), and
@@ -309,7 +318,18 @@ nothing can ship until that hold is lifted; see
   the event is published, so the assertion could race.
 - PR #27 review round 7 (2026-11-18), all nine findings:
   `ControlAPI.plugins_set_enabled` now validates the account and
-
+  plugin BEFORE mutating/auditing (the facade convention — an audit row
+  could ride a no-op for an account the plugin manager knew but the
+  registry did not); `reconcile_plugin_cogs` fails closed on an unknown
+  account and rolls back a stop race; `build()` locates the side-car
+  files (`credentials.key`, `plugin-data.db`) from the passed
+  `database`, never the default path; chain definitions must carry a
+  `name` and validate before persisting; the actor/follower fixture
+  split (`ldp_worker` / `ldp_follower`); `Framework.shutdown_failures`
+  becomes the durable teardown witness; `scripts/local-ci.sh` parses
+  `--review` anywhere on the command line and scopes the venv. (The
+  list was truncated to its first clause by a bad edit; reconstructed
+  2026-12-02 from the round's knowledgebase record.)
 - Dead code removed: the `[tool.mypy]` section in `pyproject.toml`
   (mypy was retired from the dev group and the lock; the config
   described a CI step that no longer runs) and two stale `__all__`

@@ -143,7 +143,7 @@ it does not legislate):
   ``@commands.Cog.listener`` methods — the event-side utilities.
 
 Chain declarations: EMITS and FOLLOWS
------------------------------------
+-------------------------------------
 
 Plugins opt into workspace chains (the coordinated flows where account
 A acts and a follow-up handler runs on account B) with two optional
