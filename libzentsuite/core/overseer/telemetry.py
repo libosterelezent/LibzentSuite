@@ -254,7 +254,8 @@ class OverseerTelemetry:
 
         Entries are removed ONLY after their write returned (cancellation
         mid-write leaves them queued — at-least-once, the outbox rule);
-        the per-item fallback releases each row the moment it lands.
+        the per-item fallback retires each row the moment its outcome
+        settles (landed or failed).
         One drain owner at a time (the lock): the worker and ``stop()``
         both reach this. The deadline binds the WRITE too — a write that
         outlives the remaining budget is abandoned and what remains
@@ -301,9 +302,10 @@ class OverseerTelemetry:
 
     async def _write_each(self, repo: Any, batch: list[dict[str, Any]], cause: Exception) -> None:
         """Per-item fallback: a failure isolates to its row; a lost
-        critical record is counted and said aloud (never silent). A row
-        that lands leaves the lane at once, so a later row's failure or
-        timeout never counts it as lost."""
+        critical record is counted and said aloud (never silent). A row's
+        outcome settles it at once — landed or failed — so a later row's
+        timeout never recounts a settled one, and a failed row never
+        blocks its neighbours' release."""
         for entry in batch:
             try:
                 await repo.add(entry)
@@ -314,6 +316,7 @@ class OverseerTelemetry:
             except Exception:
                 self._critical_lost += 1
                 self._notify(cause if self._critical_lost == 1 else None)
+                self._release(entry)  # retired: counted, never recounted or rewritten
 
     def _release(self, entry: dict[str, Any]) -> None:
         """Drop ``entry`` from the head of the lane: its write returned.

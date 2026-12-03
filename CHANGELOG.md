@@ -232,7 +232,8 @@ nothing can ship until that hold is lifted; see
   a racing second call cleared the critical queue under the drain and
   raised IndexError out of shutdown; a cancelled stop still stops the
   ordinary lane; a landed fallback row leaves the critical lane, so a
-  later row's timeout never counts it lost); an unreadable incident
+  later row's timeout never counts it lost, and a FAILED row retires
+  at once — counted, never recounted or rewritten); an unreadable incident
   tally reads ``None`` instead of a measured-looking zero; a master
   key that cannot decrypt stored credentials reaches the incident
   store as the high ``security.keys`` finding (the probe used to

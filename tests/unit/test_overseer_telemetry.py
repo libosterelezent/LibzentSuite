@@ -48,19 +48,24 @@ class FakeTelemetryRepo:
 
 
 class _ParkedWriteRepo:
-    """Writes of one marked kind sit on a gate the test controls (the
-    write that outlives any budget); every other write lands. ``parked``
-    says a write is on the gate."""
+    """A scripted repo: writes of the parked kind sit on a gate the test
+    controls (the write that outlives any budget); writes of the failing
+    kind raise; everything else lands. ``fail_batch`` fails add_many so
+    the per-item fallback path runs."""
 
-    def __init__(self, parked_kind: str) -> None:
+    def __init__(self, parked_kind: str, failing_kind: str = "") -> None:
         self._parked_kind = parked_kind
+        self._failing_kind = failing_kind
         self.parked = asyncio.Event()
         self.gate = asyncio.Event()
         self.fail_batch = False
         self.rows: list[dict[str, Any]] = []
 
     async def add(self, entry: dict[str, Any]) -> None:
-        if entry.get("kind") == self._parked_kind:
+        kind = entry.get("kind")
+        if kind == self._failing_kind:
+            raise RuntimeError("row rejected")
+        if kind == self._parked_kind:
             self.parked.set()
             await self.gate.wait()
         self.rows.append(dict(entry))
@@ -163,6 +168,25 @@ class BackpressureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(repo.rows), 2)  # per-item fallback wrote both
         self.assertEqual(telemetry.stats()["critical_written"], 2)
         await telemetry.stop()
+
+    async def test_a_failed_row_retires_so_later_rows_settle_normally(self) -> None:
+        """The follow-up round: a fallback row that FAILS is retired at
+        once (counted lost, off the lane), so a later row's success
+        releases normally and a final timeout counts only the row that
+        never landed — not the failed one twice, not the landed one."""
+        repo = _ParkedWriteRepo(parked_kind="three", failing_kind="one")
+        repo.fail_batch = True  # add_many fails: the per-item fallback runs
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical({"kind": "one"})  # fails, retires
+        telemetry.record_critical({"kind": "two"})  # lands
+        telemetry.record_critical({"kind": "three"})  # outlives the budget
+        await telemetry.start(repo)
+        await telemetry.stop(timeout=0.3)
+        stats = telemetry.stats()
+        self.assertEqual([r["kind"] for r in repo.rows], ["two"])
+        self.assertEqual(stats["critical_written"], 1)
+        self.assertEqual(stats["critical_lost"], 2)  # one (failed) + three (timed out)
+        self.assertEqual(stats["critical_queued"], 0)
 
     async def test_stop_flushes_queued_critical_records(self) -> None:
         repo = FakeTelemetryRepo()
