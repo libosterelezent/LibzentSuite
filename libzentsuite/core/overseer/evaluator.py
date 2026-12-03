@@ -5,23 +5,31 @@ the ComponentRegistry, opens incidents on failures, and detects
 stalled operations. Deliberately simple, deliberately isolated:
 
 * ONE PASS = fixed component order (accounts first: the plugin
-  assessment consumes the account roster). A per-component adapter
-  failure is a MONITORING failure — logged, reported, and skipped:
-  the component keeps its last verdict, never inherits a fake one
-  (monitoring failures must not cascade into monitored components).
+  assessment consumes the account roster — with no roster it is
+  skipped too, never assessing zero plugins into a fake recovery).
+  A per-component adapter failure is a MONITORING failure — logged,
+  reported, and skipped: the component keeps its last verdict, never
+  inherits a fake one (monitoring failures must not cascade into
+  monitored components).
 * TRANSITIONS, not levels, open incidents: a component that stays
   degraded opens ONE incident (the registry's set_health no-ops
   same-state observations). Recovery is first-class: HEALTHY
   transitions are recorded, never billed as incidents.
+* A PASS COMMITS OR LEAVES NOTHING: incidents pass to the retry
+  queue's ownership before the pass's next await, and counter
+  baselines advance only with the recording — a cancelled pass
+  (shutdown mid-review, a cancelled boot pass) costs neither an
+  opened incident nor a window of counters.
 * THE REPORT VIEW is built AFTER every recording of the pass, from
   the registry — so a component's ``effective`` (dependency-aware)
   health reflects the whole pass, not the moment it happened to be
   assessed.
 * STALLED OPERATIONS are CONDITIONS, keyed and deduplicated: a stall
-  that persists across passes stays ONE incident; a stall that clears
-  writes a recovery telemetry line. Conditions live in memory (a
-  restart re-derives them on the next pass; incidents are the durable
-  record).
+  that persists across passes stays ONE incident; a stall clears only
+  on a SUCCESSFUL observation that shows recovery (a failed one keeps
+  the condition) and writes a recovery telemetry line. Conditions
+  live in memory (a restart re-derives them on the next pass;
+  incidents are the durable record).
 * THE LOOP follows the cooldown-resync shape exactly (bootstrap):
   stop-event + bounded wait + one pass, exceptions logged never fatal,
   shutdown bounded — the worker can never hang the framework.
@@ -74,7 +82,8 @@ LOG = logging.getLogger("libzent.overseer")
 
 #: bound on deferred incidents awaiting a persistence retry — a long
 #: storage outage must not grow the queue without limit; overflow is
-#: counted (``incidents_deferred_dropped``), never silent
+#: counted (the pass report's ``incidents_deferred_dropped``), never
+#: silent
 _RETRY_CAP = 200
 
 #: the monitored roster: (component_id, kind, dependencies). Boot order
@@ -102,6 +111,19 @@ _EVAL_ORDER = (
     "database",
     "workspace_service",
 )
+
+
+#: counter-based adapters (delta-assessed): their baseline advances
+#: WITH the pass's recording, never inside the assessment itself
+_COUNTER_BASELINED = frozenset({"bus", "database"})
+
+#: the component each stall condition observes — a condition clears
+#: only when THAT component's assessment succeeded and shows recovery
+_CONDITION_COMPONENT = {
+    "task_queue": "scheduler",
+    "signals": "workspace_service",
+    "run": "workspace_service",
+}
 
 
 class HealthEvaluator:
@@ -191,6 +213,7 @@ class HealthEvaluator:
             "transitions": [],
             "incidents_opened": 0,
             "incidents_deferred": 0,
+            "incidents_deferred_dropped": 0,
             "stalled": {},
             "errors": {},
         }
@@ -198,6 +221,12 @@ class HealthEvaluator:
         accounts_details: dict[str, Any] = {}
         assessments: dict[str, Assessment] = {}
         for component_id in _EVAL_ORDER:
+            if component_id == "plugin_manager" and "account_manager" in report["errors"]:
+                # the plugin pass consumes the account roster: without
+                # one it would assess ZERO plugins and report a fake
+                # recovery — the component keeps its last verdict
+                report["errors"][component_id] = "skipped: account roster unavailable"
+                continue
             try:
                 assessment = await self._assess_one(component_id, accounts_details)
             except asyncio.CancelledError:
@@ -216,7 +245,19 @@ class HealthEvaluator:
                 accounts_details = assessment.details
         for component_id, assessment in assessments.items():
             self._record(component_id, assessment, report, opened)
+            if component_id in _COUNTER_BASELINED:
+                # the baseline advances WITH the recording: a pass that
+                # records nothing (cancelled mid-observation) must not
+                # move the floor either — the next pass judges that
+                # window too
+                self._baselines[component_id] = assessment.details["snapshot"]
         self._detect_stalls(assessments, report, opened)
+        report["incidents_opened"] = len(opened)
+        # ownership passes to the retry queue BEFORE the pass's next
+        # await (the security review): the registry already transitioned,
+        # so a same-state observation never re-opens these — the queue is
+        # the only place a cancelled pass can still find them
+        self._defer(opened)
         if self._security_review is not None:
             try:
                 report["security_findings"] = await self._security_review()
@@ -237,12 +278,10 @@ class HealthEvaluator:
             if component_id in report["errors"]:
                 entry["observation_error"] = report["errors"][component_id]
             report["components"][component_id] = entry
-        report["incidents_opened"] = len(opened)
-        # deferred incidents from a previous pass's write failure retry
-        # FIRST — see ``_retry``: a transition fires once, so this is the
-        # only chance a failed write ever gets
-        pending = self._retry + opened
-        self._retry = []
+        # earlier passes' deferred incidents retry FIRST — see
+        # ``_retry``: a transition fires once, so this is the only
+        # chance a failed write ever gets
+        pending, self._retry = self._retry, []
         deferred = 0
         for index, incident in enumerate(pending):
             try:
@@ -250,11 +289,10 @@ class HealthEvaluator:
                 entry_dict["ts"] = self._clock()
                 await self._incidents.add(entry_dict)
             except asyncio.CancelledError:
-                # a cancelled pass must not lose what it was about to write:
-                # the rest defer to the next pass (bounded, overflow counted)
-                rest = pending[index:]
-                self._retry = rest[:_RETRY_CAP]
-                self._retry_dropped += max(0, len(rest) - _RETRY_CAP)
+                # a cancelled pass must not lose what it was about to
+                # write: the rest rejoin the entries this pass already
+                # deferred (bounded, overflow counted)
+                self._defer(pending[index:])
                 raise
             except Exception:
                 # an incident write failure must never fail the pass —
@@ -262,11 +300,9 @@ class HealthEvaluator:
                 # incident defers to the next pass (bounded)
                 LOG.exception("could not persist overseer incident %r", incident.title)
                 deferred += 1
-                if len(self._retry) < _RETRY_CAP:
-                    self._retry.append(incident)
-                else:
-                    self._retry_dropped += 1
+                self._defer([incident])
         report["incidents_deferred"] = deferred
+        report["incidents_deferred_dropped"] = self._retry_dropped
         self._evaluations += 1
         self._last_report = report
         self._telemetry.record(
@@ -282,7 +318,10 @@ class HealthEvaluator:
         return report
 
     async def _assess_one(self, component_id: str, accounts_details: dict[str, Any]) -> Assessment:
-        """Run one component's adapter over its bound source."""
+        """Run one component's adapter over its bound source.
+
+        The counter-based adapters only READ their baseline: the pass
+        commits the new one once it records (see ``evaluate``)."""
         source = self._sources.get(component_id)
         if source is None:
             raise LookupError("source not bound yet")
@@ -295,9 +334,7 @@ class HealthEvaluator:
         if component_id == "limiter":
             return assess_limiter(source)
         if component_id == "bus":
-            assessment = assess_bus(source, self._baselines.get("bus"))
-            self._baselines["bus"] = assessment.details["snapshot"]
-            return assessment
+            return assess_bus(source, self._baselines.get("bus"))
         if component_id == "database":
             stats = dict(source.stats())
             # DB-boundary telemetry errors (the opt-in boundary probe)
@@ -305,9 +342,7 @@ class HealthEvaluator:
             # store from both instrumentation layers
             requests = TELEMETRY.snapshot().get("requests", {})
             stats["db_errors"] = int(requests.get("errors", 0) or 0)
-            assessment = assess_database(stats, self._baselines.get("database"))
-            self._baselines["database"] = assessment.details["snapshot"]
-            return assessment
+            return assess_database(stats, self._baselines.get("database"))
         if component_id == "workspace_service":
             signals = await assess_workspace_signals(
                 source.signals,
@@ -361,11 +396,24 @@ class HealthEvaluator:
                 )
             )
 
+    def _defer(self, incidents: list[Incident]) -> None:
+        """Hand unpersisted incidents to the next pass, oldest first.
+
+        The ONE owner of everything not yet written: a pass's own
+        incidents, the writes that failed in it, and what a
+        cancellation left in flight all queue here. Bounded by
+        ``_RETRY_CAP`` — overflow is counted, never silent.
+        """
+        room = max(0, _RETRY_CAP - len(self._retry))
+        self._retry.extend(incidents[:room])
+        self._retry_dropped += len(incidents[room:])
+
     def _detect_stalls(
         self, assessments: dict[str, Assessment], report: dict[str, Any], opened: list[Incident]
     ) -> None:
-        """Stalled-operation conditions: open on appearance, clear with a
-        telemetry line, persist nothing for the in-between passes."""
+        """Stalled-operation conditions: open on appearance, clear only
+        on a successful observation that shows recovery (with a
+        telemetry line), persist nothing for the in-between passes."""
         conditions: dict[tuple[str, str], str] = {}
         scheduler = assessments.get("scheduler")
         if scheduler is not None and (
@@ -390,6 +438,13 @@ class HealthEvaluator:
                 conditions[("run", str(run_id))] = (
                     f"chain run {run_id} still running past {self._run_stall_s:.0f}s"
                 )
+        # a component whose observation FAILED this pass keeps its
+        # conditions: an absent entry then means "not observed", never
+        # "recovered" — else a flaky adapter clears the stall here and
+        # re-opens it (plus a second incident) on the next look
+        for key, detail in self._stalled.items():
+            if _CONDITION_COMPONENT[key[0]] not in assessments:
+                conditions[key] = detail
         for key, detail in conditions.items():
             if key not in self._stalled:  # new stall -> one incident
                 opened.append(
@@ -397,9 +452,7 @@ class HealthEvaluator:
                         severity=IncidentSeverity.MEDIUM,
                         category="stalled",
                         title=f"stalled operation: {key[0]}",
-                        component_id=(
-                            "scheduler" if key[0] == "task_queue" else "workspace_service"
-                        ),
+                        component_id=_CONDITION_COMPONENT[key[0]],
                         detail=detail,
                         source="overseer:evaluator",
                     )

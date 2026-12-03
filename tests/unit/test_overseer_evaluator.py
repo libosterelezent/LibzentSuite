@@ -13,8 +13,12 @@ import unittest
 from types import SimpleNamespace
 from typing import Any
 
-from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS, HealthEvaluator
-from libzentsuite.core.overseer.incidents import IncidentSeverity
+from libzentsuite.core.overseer.evaluator import (
+    MONITORED_COMPONENTS,
+    HealthEvaluator,
+    _RETRY_CAP,
+)
+from libzentsuite.core.overseer.incidents import Incident, IncidentSeverity
 from libzentsuite.core.overseer.registry import ComponentRegistry
 from libzentsuite.core.overseer.states import HealthState
 
@@ -23,10 +27,18 @@ class FakeIncidentRepo:
     def __init__(self) -> None:
         self.entries: list[dict[str, Any]] = []
         self.fail = False
+        #: per-call outcomes consumed from the head ("fail" | "block" |
+        #: "ok"); an exhausted script falls back to ``fail``
+        self.script: list[str] = []
+        self.blocked = asyncio.Event()
 
     async def add(self, entry: dict[str, Any]) -> int:
-        if self.fail:
+        outcome = self.script.pop(0) if self.script else ("fail" if self.fail else "ok")
+        if outcome == "fail":
             raise RuntimeError("incident store down")
+        if outcome == "block":
+            self.blocked.set()
+            await asyncio.Event().wait()  # until the caller is cancelled
         self.entries.append(dict(entry))
         return len(self.entries)
 
@@ -64,14 +76,22 @@ class FakeAccounts:
 class FakeScheduler:
     def __init__(self, stats: dict[str, Any] | None = None) -> None:
         self._stats = stats or {}
+        self.raise_on_call = False
 
     def stats(self) -> dict[str, Any]:
+        if self.raise_on_call:
+            raise RuntimeError("scheduler stats unavailable")
         return dict(self._stats)
 
 
 class FakePlugins:
+    """``states()`` over a per-account map of errored runtime rows."""
+
+    def __init__(self, errored: dict[str, list[dict[str, Any]]] | None = None) -> None:
+        self._errored = errored or {}
+
     def states(self, account: str) -> list[dict[str, Any]]:
-        return []
+        return [dict(row) for row in self._errored.get(account, [])]
 
     def dispatch_stats(self, account: str) -> dict[str, int]:
         return {"dropped": 0, "in_flight": 0, "running": 0}
@@ -83,8 +103,19 @@ class FakeLimiter:
 
 
 class FakeBus:
+    """``stats()`` over a mutable counters dict: a test moves a counter
+    between passes to land a loss in the window it chooses."""
+
+    def __init__(self) -> None:
+        self.counters = {
+            "queued": 0,
+            "dropped": 0,
+            "control_dropped": 0,
+            "unattributed_cancels": 0,
+        }
+
     def stats(self) -> dict[str, int]:
-        return {"queued": 0, "dropped": 0, "control_dropped": 0, "unattributed_cancels": 0}
+        return dict(self.counters)
 
 
 class FakeSignals:
@@ -111,6 +142,28 @@ class FakeWorkspaceSource:
     def __init__(self, pending_ages: list[float] | None = None, runs: list[dict] | None = None):
         self.signals = FakeSignals(pending_ages or [])
         self.workspaces = FakeRuns(runs or [])
+
+
+class _GatedSignals:
+    """A signal read that parks until released (or cancelled)."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def pending(self, limit: int) -> list[Any]:
+        self.entered.set()
+        await self.gate.wait()
+        return []
+
+
+class GatedWorkspaceSource:
+    """The workspace binding whose signal read parks: where a pass is
+    caught by a cancellation mid-observation."""
+
+    def __init__(self) -> None:
+        self.signals = _GatedSignals()
+        self.workspaces = FakeRuns([])
 
 
 class EvaluatorCase(unittest.IsolatedAsyncioTestCase):
@@ -393,6 +446,137 @@ class ReviewRoundTests(EvaluatorCase):
         self.assertIn("security", report["errors"])
         self.assertEqual(evaluator.evaluations, 1)
 
+
+class ReviewRoundTwoTests(EvaluatorCase):
+    """The second CodeRabbit round: a pass COMMITS OR LEAVES NOTHING.
+    Unpersisted incidents have one owner (the retry queue) and counter
+    baselines advance only with the recording, so a cancelled pass (the
+    shutdown's cancel mid-review, a caller cancelling the boot pass)
+    costs neither an opened incident nor a window of counters."""
+
+    async def test_a_pass_cancelled_during_the_security_review_keeps_its_incidents(
+        self,
+    ) -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def review() -> int:
+            entered.set()
+            await release.wait()
+            return 0
+
+        evaluator, incidents, _ = self._evaluator(security_review=review)
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        task = asyncio.create_task(evaluator.evaluate())
+        await entered.wait()  # the transition is recorded; its incident is not written yet
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(incidents.entries, [])  # the cancelled pass wrote nothing
+        release.set()
+        second = await evaluator.evaluate()  # the SAME unhealthy state
+        self.assertEqual(second["incidents_opened"], 0)  # no second transition...
+        self.assertEqual(
+            [e["title"] for e in incidents.entries], ["account_manager is degraded"]
+        )  # ...and the first pass's incident still landed
+
+    async def test_a_cancelled_write_keeps_what_the_pass_already_deferred(self) -> None:
+        evaluator, incidents, _ = self._evaluator(task_stall_s=60.0)
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        evaluator.bind(
+            "scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0})
+        )
+        incidents.script = ["fail", "block"]  # the health write fails; the stall write hangs
+        task = asyncio.create_task(evaluator.evaluate())
+        await incidents.blocked.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(incidents.entries, [])
+        await evaluator.evaluate()  # storage answers again: the deferred writes land first
+        self.assertEqual(
+            [e["title"] for e in incidents.entries],
+            ["account_manager is degraded", "stalled operation: task_queue"],
+        )
+
+    async def test_a_cancelled_pass_does_not_advance_the_counter_baselines(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        await evaluator.evaluate()  # the baseline pass
+        bus = FakeBus()
+        gate = GatedWorkspaceSource()
+        evaluator.bind("bus", bus)
+        evaluator.bind("workspace_service", gate)
+        bus.counters["dropped"] = 1  # a loss in the window only the next pass observes
+        second = asyncio.create_task(evaluator.evaluate())
+        await gate.signals.entered.wait()  # bus + database assessed; nothing recorded
+        second.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await second
+        gate.signals.gate.set()
+        third = await evaluator.evaluate()
+        self.assertEqual(third["components"]["bus"]["health"], "degraded")
+        self.assertIn("bus is degraded", [e["title"] for e in incidents.entries])
+
+    async def test_retry_overflow_is_counted_in_the_report(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator._retry[:] = [
+            Incident(severity=IncidentSeverity.LOW, category="health", title=f"deferred {n}")
+            for n in range(_RETRY_CAP)
+        ]  # a full queue: earlier passes' write failures
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        report = await evaluator.evaluate()
+        # the queue was full when this pass's incident arrived: the older
+        # entries keep their place (and land), the newcomer is dropped
+        self.assertEqual(len(incidents.entries), _RETRY_CAP)
+        self.assertNotIn("account_manager is degraded", [e["title"] for e in incidents.entries])
+        self.assertEqual(report["incidents_deferred"], 0)
+        self.assertEqual(report["incidents_deferred_dropped"], 1)  # counted, never silent
+
+
+class FailedObservationTests(EvaluatorCase):
+    """The second CodeRabbit round: a FAILED observation is not a verdict
+    — neither an empty roster reporting a fake recovery, nor an absent
+    queue entry clearing a stall."""
+
+    async def test_an_unavailable_roster_never_reports_a_plugin_recovery(self) -> None:
+        evaluator, _incidents, _ = self._evaluator()
+        accounts = FakeAccounts([{"name": "alpha", "status": "running"}])
+        evaluator.bind("account_manager", accounts)
+        evaluator.bind(
+            "plugin_manager", FakePlugins({"alpha": [{"name": "greeter", "last_error": "boom"}]})
+        )
+        first = await evaluator.evaluate()
+        self.assertEqual(first["components"]["plugin_manager"]["health"], "degraded")
+        accounts.raise_on_call = True  # the roster cannot be observed this pass
+        second = await evaluator.evaluate()
+        self.assertIn("plugin_manager", second["errors"])
+        plugin = second["components"]["plugin_manager"]
+        self.assertEqual(plugin["observation_error"], second["errors"]["plugin_manager"])
+        self.assertEqual(plugin["health"], "degraded")  # KEEPS its verdict: no fake recovery
+        self.assertEqual(second["incidents_opened"], 0)
+
+    async def test_an_empty_roster_on_a_successful_observation_is_healthy(self) -> None:
+        evaluator, _incidents, _ = self._evaluator()
+        evaluator.bind("account_manager", FakeAccounts())  # observed: no accounts at all
+        report = await evaluator.evaluate()
+        self.assertNotIn("plugin_manager", report["errors"])
+        self.assertEqual(report["components"]["plugin_manager"]["health"], "healthy")
+
+    async def test_a_failed_observation_retains_the_stall_condition(self) -> None:
+        evaluator, incidents, telemetry = self._evaluator(task_stall_s=60.0)
+        evaluator.bind(
+            "scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0})
+        )
+        await evaluator.evaluate()  # the stall opens ONE incident
+        scheduler = evaluator._sources["scheduler"]
+        scheduler.raise_on_call = True  # the adapter fails this pass
+        failed = await evaluator.evaluate()
+        self.assertIn("scheduler", failed["errors"])
+        self.assertIn("task_queue:", failed["stalled"])  # retained: not observed, not recovered
+        self.assertEqual([e for e in telemetry.ordinary if e["kind"] == "stall_cleared"], [])
+        scheduler.raise_on_call = False
+        await evaluator.evaluate()  # observed again, still stalled
+        self.assertEqual(len(incidents.entries), 1)  # no clear/re-open flap, no second incident
 
 if __name__ == "__main__":
     unittest.main()
