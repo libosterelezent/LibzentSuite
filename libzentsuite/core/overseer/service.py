@@ -200,7 +200,8 @@ class Overseer:
         """The one-line suite health for ControlAPI.status(): worst
         effective state + component count + open-incident tally (the
         cheap version of :meth:`status` — registry-only plus one
-        counts() query)."""
+        counts() query). The tally reads ``None`` when it could not be
+        read: unknown is never reported as a measured zero."""
         statuses = self._registry.statuses()
         worst = HealthState.UNKNOWN
         for status in statuses:
@@ -210,23 +211,25 @@ class Overseer:
                 HEALTH_SEVERITY[status.effective] > HEALTH_SEVERITY[worst]
             ):
                 worst = status.effective
+        tally: int | None = None
         try:
             counts = await self._database.incidents.counts()
+            tally = counts.get("open", 0) + counts.get("acknowledged", 0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             # the overview must never die because monitoring hiccuped:
-            # the health line degrades to "incident tally unknown"
+            # the health line degrades to "incident tally unknown" —
+            # None, never a measured-looking zero
             LOG.warning(
                 "health line could not read incident counts: %s: %s",
                 type(exc).__name__,
                 exc,
             )
-            counts = {}
         return {
             "health": worst.value,
             "components": len(statuses),
-            "incidents_open": counts.get("open", 0) + counts.get("acknowledged", 0),
+            "incidents_open": tally,
         }
 
     async def incidents(

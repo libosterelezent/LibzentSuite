@@ -193,6 +193,19 @@ class ControlAPIAccessTests(_BootedCase):
         finally:
             await fw.shutdown()
 
+    async def test_the_overview_reports_an_unreadable_tally_as_unknown(self) -> None:
+        fw = await self._framework()
+        try:
+            async def closing() -> dict[str, int]:
+                raise RuntimeError("database is closing")
+
+            with mock.patch.object(fw.database.incidents, "counts", closing):
+                line = (await fw.api.status())["overseer"]
+            self.assertIsNone(line["incidents_open"])  # unknown, never a measured-looking 0
+            self.assertIn(line["health"], {"healthy", "degraded"})  # the rest of the line holds
+        finally:
+            await fw.shutdown()
+
 
 class TelemetryWiringTests(_BootedCase):
     async def test_transitions_persist_into_the_telemetry_trail(self) -> None:
@@ -303,7 +316,7 @@ class ServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
         overseer, database, _ = self._overseer()
         database.incidents.fail_counts = True
         line = await overseer.health_line()  # must not raise
-        self.assertEqual(line["incidents_open"], 0)
+        self.assertIsNone(line["incidents_open"])  # UNKNOWN, never a measured-looking zero
         self.assertIn("health", line)
         database.incidents.fail_counts = False
         self.assertEqual((await overseer.health_line())["incidents_open"], 3)
