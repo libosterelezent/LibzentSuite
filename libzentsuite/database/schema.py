@@ -950,6 +950,50 @@ MIGRATIONS: list[tuple[int, str, str]] = [
         );
         """,
     ),
+    (
+        19,
+        "task runtime execution trail",
+        """
+        -- TASK RUNTIME (docs/plans/task-runner-design-contract.md):
+        -- the execution trail. One row per accepted task execution,
+        -- carrying the TASK REFERENCE (plugin_id + task_id + version —
+        -- never the callable itself), the state machine, the input
+        -- and outcome as bounded JSON, and the lifecycle timestamps.
+        -- The scheduler's task_history table is a DIFFERENT domain
+        -- (its dispatch and pacing); this is the Task Runner's own
+        -- execution record (the map's verdict #5).
+        -- RECOVERY (§13): restart recovery reads this table, resolves
+        -- each (plugin_id, task_id) through the registry, and marks
+        -- QUEUED work requeue-safe, RUNNING work interrupted (a plain
+        -- callable cannot resume mid-instruction), and terminal work
+        -- untouched.
+        CREATE TABLE IF NOT EXISTS task_executions (
+            id                   TEXT PRIMARY KEY,
+            plugin_id            TEXT NOT NULL,
+            task_id              TEXT NOT NULL,
+            definition_version   INTEGER NOT NULL DEFAULT 1,
+            account_id           TEXT NOT NULL DEFAULT '',
+            state                TEXT NOT NULL,
+            payload_json         TEXT NOT NULL DEFAULT '{}',
+            result_json          TEXT NOT NULL DEFAULT 'null',
+            error                TEXT NOT NULL DEFAULT '',
+            correlation_id       TEXT NOT NULL DEFAULT '',
+            workspace_execution_id TEXT NOT NULL DEFAULT '',
+            requested_by         TEXT NOT NULL DEFAULT '',
+            idempotency_key      TEXT NOT NULL DEFAULT '',
+            attempt_count        INTEGER NOT NULL DEFAULT 1,
+            created_at           REAL NOT NULL,
+            started_at           REAL,
+            completed_at         REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_executions_plugin
+            ON task_executions(plugin_id, task_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_task_executions_account
+            ON task_executions(account_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_task_executions_state
+            ON task_executions(state, id DESC);
+        """,
+    ),
 ]
 
 
