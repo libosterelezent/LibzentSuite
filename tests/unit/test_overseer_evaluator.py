@@ -652,5 +652,24 @@ class ShutdownDrainTests(EvaluatorCase):
         await evaluator.evaluate()  # the next pass retries the write
         self.assertEqual([e["title"] for e in incidents.entries], ["account_manager is degraded"])
 
+    async def test_abandon_reports_and_clears_the_queue(self) -> None:
+        """The drain's cancellation path re-queues on the assumption the
+        framework lives on; abandon_deferred is what the caller invokes
+        when it knows teardown continues anyway — every queued incident
+        reported as lost in ONE record, the queue cleared."""
+        evaluator, incidents, telemetry = self._evaluator()
+        evaluator._retry[:] = [
+            Incident(severity=IncidentSeverity.LOW, category="health", title=f"deferred {n}")
+            for n in range(3)
+        ]
+        evaluator.abandon_deferred("teardown continued after a cancelled drain")
+        dropped = [e for e in telemetry.ordinary if e["kind"] == "incident_retry_dropped"]
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual(dropped[0]["payload"]["dropped"], 3)  # all three, one report
+        self.assertEqual(len(dropped[0]["payload"]["titles"]), 3)
+        self.assertEqual(evaluator._retry, [])  # cleared: never silently re-dropped
+        self.assertEqual(evaluator._retry_dropped, 3)
+        self.assertEqual(incidents.entries, [])  # nothing was written
+
 if __name__ == "__main__":
     unittest.main()

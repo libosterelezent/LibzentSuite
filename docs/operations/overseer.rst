@@ -116,6 +116,9 @@ Shutdown order
 drain (the worker observes the shutdown's own events) and BEFORE log
 persistence — the worker's stop first makes one bounded attempt to
 persist the deferred incidents (the retry queue's last writer: what
-cannot be written is counted and reported); the telemetry drains stop
+cannot be written is counted and reported; a shutdown interrupted
+mid-drain abandons the re-queued remainder with the same report —
+teardown continues and the database still closes); the telemetry
+drains stop
 in the persistence block, strictly BEFORE the database closes. Every
 stop is bounded.

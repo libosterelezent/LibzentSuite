@@ -229,8 +229,10 @@ nothing can ship until that hold is lifted; see
   (a full queue no longer swallows the newcomer once storage recovers),
   and shutdown drains the retry queue: the worker's stop makes one
   bounded final write attempt before the database closes — unwritten
-  incidents are counted and reported, never lost silently;
-  the telemetry teardown
+  incidents are counted and reported, never lost silently; a shutdown
+  interrupted mid-drain abandons the re-queued remainder with the same
+  report (teardown continues past the cancelled step — the database
+  still closes); the telemetry teardown
   owns its lanes (the armed flag flips only once the drain returns —
   a racing second call cleared the critical queue under the drain and
   raised IndexError out of shutdown; a cancelled stop still stops the

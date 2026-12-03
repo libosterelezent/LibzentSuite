@@ -26,7 +26,10 @@ stalled operations. Deliberately simple, deliberately isolated:
   bounded attempt to persist every deferred incident (the database
   closes after it — a queued transition is the only durable record of
   the failure it observed). What cannot be written is counted and
-  reported: visible loss, never silent.
+  reported: visible loss, never silent. A shutdown interrupted
+  mid-drain ABANDONS the re-queued remainder with the same report —
+  teardown continues past the cancelled step, and the framework does
+  not live on.
 * THE REPORT VIEW is built AFTER every recording of the pass, from
   the registry — so a component's ``effective`` (dependency-aware)
   health reflects the whole pass, not the moment it happened to be
@@ -567,8 +570,28 @@ class HealthEvaluator:
                 # will not fare better — count them and say so
                 self._report_shutdown_loss(pending[index:], f"{type(exc).__name__}: {exc}")
                 return
+            except BaseException:
+                # an interruption that is not a store failure (Ctrl-C
+                # and friends): re-queue like a cancellation — the
+                # caller's step decides the fate — and propagate
+                self._defer(pending[index:])
+                raise
         if written:
             LOG.info("overseer persisted %d deferred incident(s) at shutdown", written)
+
+    def abandon_deferred(self, why: str) -> None:
+        """Give up on every deferred incident, explicitly.
+
+        The drain's cancellation path re-queues on the assumption the
+        framework lives on; this is what the caller invokes when it
+        knows better — teardown CONTINUES and the database is about to
+        close, so the re-queue would be a silent loss. Synchronous by
+        construction: it must complete inside a cancellation handler.
+        """
+        if not self._retry:
+            return
+        pending, self._retry = self._retry, []
+        self._report_shutdown_loss(pending, why)
 
     def _report_shutdown_loss(self, incidents: list[Incident], why: str) -> None:
         """Deferred incidents that will never be written: counted and

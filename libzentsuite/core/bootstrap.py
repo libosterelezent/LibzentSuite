@@ -550,7 +550,20 @@ class Framework:
 
     async def _stop_overseer_worker(self) -> None:
         if self.overseer is not None:
-            await self.overseer.stop_worker()
+            try:
+                await self.overseer.stop_worker()
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                # the generic step loop ABSORBS the interruption and
+                # continues the teardown — the database still closes.
+                # The drain re-queued its incidents on the assumption
+                # the framework lives on; it does not: abandon them
+                # with the explicit loss report (synchronous, so this
+                # handler itself cannot be interrupted) while the
+                # telemetry lanes are still armed — the report persists.
+                self.overseer.abandon_deferred_incidents(
+                    "teardown continued after a cancelled overseer-worker step"
+                )
+                raise
 
     async def _stop_overseer_telemetry(self) -> None:
         if self.overseer is not None:

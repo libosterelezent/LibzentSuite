@@ -145,6 +145,13 @@ class Overseer:
             unsubscribe()
         await self._evaluator.stop()
 
+    def abandon_deferred_incidents(self, why: str) -> None:
+        """Abandon the deferred incidents with the explicit loss report
+        (synchronous — the Framework calls it inside a cancellation
+        handler, when a cancelled worker step leaves teardown
+        continuing toward database close)."""
+        self._evaluator.abandon_deferred(why)
+
     async def stop_telemetry(self) -> None:
         """Stop the telemetry drains, bounded (the Framework's
         persistence-block step, strictly before database close)."""

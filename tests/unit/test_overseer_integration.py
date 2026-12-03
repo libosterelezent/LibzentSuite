@@ -123,6 +123,56 @@ class BootWiringTests(_BootedCase):
             await db.close()
         self.assertIn("database is degraded", titles)
 
+    async def test_a_shutdown_cancelled_during_the_drain_reports_the_loss(self) -> None:
+        """The reviewer's cancellation case: Framework.shutdown() is
+        cancelled under the drain's write — the generic step loop absorbs
+        the interruption, continues the teardown, and closes the
+        database. The re-queued incidents must be persisted or
+        explicitly reported as lost; this test pins the report, durable
+        past the close (the telemetry lanes are still armed when the
+        abandon fires)."""
+        fw = await self._framework()
+        try:
+            async def store_down(entry: dict[str, Any]) -> int:
+                raise RuntimeError("incident store down")
+
+            with (
+                mock.patch.object(fw.overseer.telemetry, "stats", lambda: {"critical_lost": 5}),
+                mock.patch.object(fw.database.incidents, "add", store_down),
+            ):
+                report = await fw.overseer.evaluator.evaluate()
+            self.assertEqual(report["incidents_deferred"], 1)  # queued by a failing store
+
+            gate = asyncio.Event()
+
+            async def parked(entry: dict[str, Any]) -> int:
+                gate.set()  # the drain's write is in flight
+                await asyncio.Event().wait()
+                return 1
+
+            with mock.patch.object(fw.database.incidents, "add", parked):
+                shutdown_task = asyncio.create_task(fw.shutdown())
+                try:
+                    await asyncio.wait_for(gate.wait(), timeout=5.0)
+                except TimeoutError:
+                    self.fail("the shutdown drain never reached its write")
+                shutdown_task.cancel()  # cancelled DURING Framework.shutdown
+                with self.assertRaises(asyncio.CancelledError):
+                    await shutdown_task  # teardown ran to completion; the interruption re-raised
+        finally:
+            await fw.shutdown()  # idempotent completion of anything a failure skipped
+        self.assertIn("step 'overseer worker' was cancelled", " ".join(fw.shutdown_failures))
+        db = Database(str(self.root / "state" / "libzent.db"))
+        await db.connect()
+        try:
+            rows = await db.overseer_telemetry.recent(50)
+        finally:
+            await db.close()
+        dropped = [r for r in rows if r["kind"] == "incident_retry_dropped"]
+        self.assertEqual(len(dropped), 1)  # explicitly reported as lost — not vanished
+        self.assertEqual(dropped[0]["payload"]["dropped"], 1)
+        self.assertIn("database is degraded", dropped[0]["payload"]["titles"])
+
 
 class ControlAPIAccessTests(_BootedCase):
     async def test_overseer_verbs_over_the_wired_api(self) -> None:
