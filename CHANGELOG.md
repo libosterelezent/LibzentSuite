@@ -149,6 +149,12 @@ nothing can ship until that hold is lifted; see
   app. The stale mypy references in the health workflow, the pre-commit
   header, and the UI type-check comments now name pyright — the type
   checker since 2026-11-19 (mypy retired at zero).
+- The review metadata now works for the repo: labels are applied
+  automatically from the real label set (enhancement / bug /
+  documentation / ci / accessibility, each with application
+  instructions), AGENTS.md and the architecture contracts are read as
+  code guidelines, the PR summary is shaped to the wave format, and
+  auto-pause is off — review rounds are owner-managed.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
   1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
   with platformdirs and cyclonedx-python-lib riding along in the dev

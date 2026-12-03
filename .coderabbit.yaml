@@ -47,15 +47,63 @@ reviews:
       toolbox (CogServices.client) — that access is the documented
       contract, NOT a finding; what stays a blocker is bypassing pacing
       for framework-coordinated sends (the facade remains the law).
+    code_guidelines:
+      # the binding standards, read as review criteria: AGENTS.md plus
+      # the architecture contracts (docs/architecture/*.rst)
+      enabled: true
+      filePatterns:
+        - "AGENTS.md"
+        - "docs/architecture/*.rst"
+    status:
+      progress_updates: true
+      fail_on_error: false
   auto_review:
     enabled: true
     drafts: false
+    pause_after_reviewed_commits: 0 # rounds are owner-managed, never auto-paused
     base_branches:
       - ".*"
   output:
     review_details: true
     summary:
       placement: description
+      instructions: >-
+        Lead with what changed and why it matters to the suite's
+        operators; one line per wave is enough. Name the trigger when
+        relevant (a review round, an audit finding, a bug report, a
+        CI failure).
+    metadata:
+      labels:
+        # every PR carries its tags (AGENTS.md §10): apply keeps the
+        # convention enforced; flip to suggest to keep a human applying
+        mode: apply
+        instructions:
+          - label: enhancement
+            instructions: >-
+              New capability or surface: a feat wave, a new verb,
+              subsystem, contract, or an expansion of an existing one.
+          - label: bug
+            instructions: >-
+              The PR's primary purpose is fixing incorrect behavior: a
+              fix wave answering a report, review finding, audit, or
+              CI failure. Refactors and style cleanup are not bugs.
+          - label: documentation
+            instructions: >-
+              Docs-only or docs-heavy: operations/reference pages, the
+              changelog, roadmap moves, contract documents. A code PR
+              that syncs docs as part of its change takes its code
+              label first; documentation rides as an additional label.
+          - label: ci
+            instructions: >-
+              CI workflows, action pins, the pre-commit gate, the
+              local and runner gate scripts, or repository automation.
+          - label: accessibility
+            instructions: >-
+              UI work that changes or adds component states, keyboard
+              and focus behavior, responsive behavior, or accessible
+              names (AGENTS.md §6).
+      reviewers:
+        mode: off # solo-owner repository: nothing to suggest
     walkthrough:
       review_status: true
   tools:
