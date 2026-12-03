@@ -1,0 +1,645 @@
+"""Task Runtime phase-D tests: the central runner.
+
+The section 19 central-execution and lifecycle plans over the runner:
+submission and admission (accepted, rejected, distinct executions),
+dispatch and execution (context wiring, payload snapshot, results,
+failures, timeouts), cancellation (queued, running, cooperative),
+await semantics, the TaskExecution* event family on a recording bus,
+bounded shutdown (drain, interrupt, queued cancellation, closed
+submissions), concurrency scopes (definition, plugin, global) and
+dispatch ordering (priority, FIFO).
+
+Deterministic and offline: the real in-memory TaskRegistry with fake
+callables (the phase-B test precedent), a recording fake bus, asyncio
+events as gates — a parked callable never moves until the test
+releases it, and submit never suspends, so ordering assertions hold
+without sleeps. The only wall-clock waits are the deadline mechanisms
+under test themselves: the policy timeout, the wait budget, and the
+shutdown drain budget — each asserts outcomes, never timings.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from typing import Any
+
+from libzentsuite.core.event_bus import Event
+from libzentsuite.core.task_runtime.context import CancellationToken, TaskContext
+from libzentsuite.core.task_runtime.definitions import TaskDefinition, TaskExecutionPolicy
+from libzentsuite.core.task_runtime.events import (
+    TaskExecutionFailed,
+    TaskExecutionStarted,
+    TaskExecutionSucceeded,
+)
+from libzentsuite.core.task_runtime.execution import TaskExecutionState
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.retry import RetryPolicy
+from libzentsuite.core.task_runtime.runner import TaskRunner
+
+
+class FakeBus:
+    """The runner's bus seam (14): publish_nowait, recorded."""
+
+    def __init__(self) -> None:
+        self.events: list[Event] = []
+
+    def publish_nowait(self, event: Event) -> asyncio.Task[None] | None:
+        self.events.append(event)
+        return None
+
+    def names(self) -> list[str]:
+        return [type(event).__name__ for event in self.events]
+
+    def started_task_ids(self) -> list[str]:
+        return [
+            event.task_id for event in self.events if isinstance(event, TaskExecutionStarted)
+        ]
+
+
+class TransientError(Exception):
+    """A stand-in retryable failure class."""
+
+
+async def _ok(ctx: TaskContext, payload: Any) -> Any:
+    """A stand-in plugin callable."""
+    return "done"
+
+
+def _definition(
+    plugin_id: str = "example_plugin",
+    task_id: str = "collect_data",
+    fn: Any = _ok,
+    policy: TaskExecutionPolicy | None = None,
+) -> TaskDefinition:
+    """A registered-definition stand-in; the default policy is permissive."""
+    return TaskDefinition(
+        id=task_id,
+        name=f"Task {task_id}",
+        callable=fn,
+        plugin_id=plugin_id,
+        execution_policy=policy if policy is not None else TaskExecutionPolicy(),
+    )
+
+
+class RunnerTestCase(unittest.IsolatedAsyncioTestCase):
+    """Common scaffolding: a fresh registry and recording bus per test,
+    and every test's runner stopped on teardown so no dispatch worker
+    or execution task outlives its loop."""
+
+    def setUp(self) -> None:
+        self.bus = FakeBus()
+        self.registry = TaskRegistry()
+        self.runner: TaskRunner | None = None
+        self.addAsyncCleanup(self._stop_runner)
+
+    def make_runner(self, *definitions: TaskDefinition, **config: Any) -> TaskRunner:
+        for definition in definitions:
+            self.registry.register(definition)
+        self.runner = TaskRunner(self.registry, self.bus, **config)
+        return self.runner
+
+    async def _stop_runner(self) -> None:
+        if self.runner is not None:
+            await self.runner.stop(timeout=0.0)
+
+
+class ConstructorTests(unittest.TestCase):
+    """The runner validates its own configuration at construction."""
+
+    def test_invalid_bounds_raise(self) -> None:
+        registry = TaskRegistry()
+        for kwargs in ({"max_running": 0}, {"max_per_plugin": 0}, {"max_per_account": -1}):
+            with self.subTest(**kwargs):
+                with self.assertRaises(ValueError):
+                    TaskRunner(registry, FakeBus(), **kwargs)
+
+
+class SubmissionTests(RunnerTestCase):
+    """Section 7: submission is admission, never the output."""
+
+    async def test_a_registered_task_runs_to_succeeded(self) -> None:
+        seen: list[Any] = []
+
+        async def collect(ctx: TaskContext, payload: Any) -> Any:
+            seen.append((ctx, payload))
+            return "result"
+
+        runner = self.make_runner(_definition(fn=collect))
+        submission = await runner.submit(
+            "example_plugin", "collect_data", account_id="alpha", payload={"target": "x"}
+        )
+        self.assertIs(submission.status, TaskExecutionState.QUEUED)
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(outcome.result, "result")
+        self.assertEqual(outcome.attempts, 1)
+        self.assertEqual(seen[0][1], {"target": "x"})
+
+    async def test_an_unknown_task_is_rejected_not_raised(self) -> None:
+        runner = self.make_runner()
+        submission = await runner.submit("example_plugin", "nope", account_id="alpha")
+        self.assertIs(submission.status, TaskExecutionState.REJECTED)
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.REJECTED)
+        self.assertEqual(outcome.attempts, 0)
+
+    async def test_a_missing_required_account_is_rejected(self) -> None:
+        runner = self.make_runner(_definition())  # requires_account defaults True
+        submission = await runner.submit("example_plugin", "collect_data", account_id=None)
+        self.assertIs(submission.status, TaskExecutionState.REJECTED)
+        self.assertIs(
+            (await runner.wait(submission.execution_id)).state, TaskExecutionState.REJECTED
+        )
+
+    async def test_accountless_definitions_accept_a_missing_account(self) -> None:
+        policy = TaskExecutionPolicy(requires_account=False)
+        runner = self.make_runner(_definition(policy=policy))
+        submission = await runner.submit("example_plugin", "collect_data")
+        self.assertIs(submission.status, TaskExecutionState.QUEUED)
+        self.assertIs(
+            (await runner.wait(submission.execution_id)).state, TaskExecutionState.SUCCEEDED
+        )
+
+    async def test_a_malformed_payload_raises_at_construction(self) -> None:
+        # the phase-C distinction: malformed input is a programmer
+        # error (fail fast), not a domain rejection
+        runner = self.make_runner(_definition())
+        with self.assertRaises(TypeError):
+            await runner.submit("example_plugin", "collect_data", account_id="a", payload=[1, 2])
+
+    async def test_two_submissions_create_distinct_executions(self) -> None:
+        runner = self.make_runner(_definition())
+        first = await runner.submit("example_plugin", "collect_data", account_id="a")
+        second = await runner.submit("example_plugin", "collect_data", account_id="a")
+        self.assertNotEqual(first.execution_id, second.execution_id)
+        self.assertIs((await runner.wait(first.execution_id)).state, TaskExecutionState.SUCCEEDED)
+        self.assertIs((await runner.wait(second.execution_id)).state, TaskExecutionState.SUCCEEDED)
+
+    async def test_the_callable_receives_the_task_context(self) -> None:
+        captured: list[TaskContext] = []
+
+        async def collect(ctx: TaskContext, payload: Any) -> Any:
+            captured.append(ctx)
+            return None
+
+        runner = self.make_runner(_definition(fn=collect))
+        submission = await runner.submit(
+            "example_plugin", "collect_data", account_id="alpha", correlation_id="corr-1"
+        )
+        await runner.wait(submission.execution_id)
+        (ctx,) = captured
+        self.assertEqual(ctx.execution_id, submission.execution_id)
+        self.assertEqual(ctx.plugin_id, "example_plugin")
+        self.assertEqual(ctx.task_id, "collect_data")
+        self.assertEqual(ctx.account_id, "alpha")
+        self.assertEqual(ctx.correlation_id, "corr-1")
+        self.assertIsInstance(ctx.cancellation, CancellationToken)
+
+    async def test_the_payload_is_snapshotted_at_submission(self) -> None:
+        captured: list[Any] = []
+
+        async def collect(ctx: TaskContext, payload: Any) -> Any:
+            captured.append(dict(payload))
+            return None
+
+        runner = self.make_runner(_definition(fn=collect))
+        payload = {"target": "x"}
+        submission = await runner.submit(
+            "example_plugin", "collect_data", account_id="a", payload=payload
+        )
+        payload["target"] = "mutated"
+        await runner.wait(submission.execution_id)
+        self.assertEqual(captured, [{"target": "x"}])
+
+    async def test_a_raising_callable_fails_the_execution(self) -> None:
+        async def boom(ctx: TaskContext, payload: Any) -> Any:
+            raise RuntimeError("the plugin broke")
+
+        runner = self.make_runner(_definition(fn=boom))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.FAILED)
+        self.assertIn("RuntimeError", outcome.error)
+        self.assertIn("the plugin broke", outcome.error)
+        self.assertEqual(outcome.attempts, 1)
+
+
+class TimeoutTests(RunnerTestCase):
+    """Section 8: the wall-clock budget per attempt."""
+
+    async def test_a_slow_callable_times_out(self) -> None:
+        # the deadline IS the mechanism under test — the one test in
+        # this file where wall-clock time passes by design
+        async def slow(ctx: TaskContext, payload: Any) -> Any:
+            await asyncio.sleep(5.0)
+            return None
+
+        policy = TaskExecutionPolicy(timeout=0.1)
+        runner = self.make_runner(_definition(fn=slow, policy=policy))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.TIMED_OUT)
+        self.assertEqual(outcome.attempts, 1)
+        self.assertIn("deadline", outcome.error)
+
+
+class AwaitTests(RunnerTestCase):
+    """Section 7.4: fire-and-forget submission, awaitable completion."""
+
+    async def test_wait_on_a_terminal_execution_returns_immediately(self) -> None:
+        runner = self.make_runner(_definition())
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        first = await runner.wait(submission.execution_id)
+        second = await runner.wait(submission.execution_id)
+        self.assertIs(first, second)
+
+    async def test_wait_on_an_in_flight_execution_blocks_until_completion(self) -> None:
+        release = asyncio.Event()
+
+        async def parked(ctx: TaskContext, payload: Any) -> Any:
+            await release.wait()
+            return "late"
+
+        runner = self.make_runner(_definition(fn=parked))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertIs(runner.get_status(submission.execution_id), TaskExecutionState.RUNNING)
+
+        waiter = asyncio.create_task(runner.wait(submission.execution_id))
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertFalse(waiter.done())
+
+        release.set()
+        outcome = await waiter
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(outcome.result, "late")
+
+    async def test_wait_timeout_raises_timeout_error(self) -> None:
+        release = asyncio.Event()
+
+        async def parked(ctx: TaskContext, payload: Any) -> Any:
+            await release.wait()
+            return None
+
+        runner = self.make_runner(_definition(fn=parked))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        with self.assertRaises(TimeoutError):
+            await runner.wait(submission.execution_id, timeout=0.01)
+        release.set()
+        self.assertIs(
+            (await runner.wait(submission.execution_id)).state, TaskExecutionState.SUCCEEDED
+        )
+
+    async def test_wait_on_an_unknown_execution_raises(self) -> None:
+        runner = self.make_runner()
+        with self.assertRaises(KeyError):
+            await runner.wait("no-such-execution")
+
+    async def test_get_status_on_an_unknown_execution_raises(self) -> None:
+        runner = self.make_runner()
+        with self.assertRaises(KeyError):
+            runner.get_status("no-such-execution")
+
+
+class CancellationTests(RunnerTestCase):
+    """Section 12: centrally managed, cooperative cancellation."""
+
+    async def test_cancelling_a_queued_execution_prevents_dispatch(self) -> None:
+        gate = asyncio.Event()
+        invoked: list[str] = []
+
+        async def gated(ctx: TaskContext, payload: Any) -> Any:
+            await gate.wait()
+            return None
+
+        async def second(ctx: TaskContext, payload: Any) -> Any:
+            invoked.append(ctx.execution_id)
+            return None
+
+        # max_running=1: the gated execution occupies the only slot, so
+        # the second submission stays QUEUED on admission
+        runner = self.make_runner(
+            _definition(task_id="gated", fn=gated),
+            _definition(task_id="second", fn=second),
+            max_running=1,
+        )
+        running = await runner.submit("example_plugin", "gated", account_id="a")
+        queued = await runner.submit("example_plugin", "second", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertIs(runner.get_status(queued.execution_id), TaskExecutionState.QUEUED)
+
+        self.assertTrue(runner.cancel(queued.execution_id))
+        self.assertIs(runner.get_status(queued.execution_id), TaskExecutionState.CANCELLED)
+        outcome = await runner.wait(queued.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
+        self.assertEqual(outcome.attempts, 0)
+        self.assertIn("TaskExecutionCancelled", self.bus.names())
+
+        gate.set()
+        self.assertIs((await runner.wait(running.execution_id)).state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(invoked, [])  # the cancelled entry never dispatched
+
+    async def test_cancelling_a_running_execution_requests_then_cancels(self) -> None:
+        async def cooperative(ctx: TaskContext, payload: Any) -> Any:
+            await ctx.cancellation.wait()
+            ctx.cancellation.raise_if_requested()
+            return "unreachable"
+
+        runner = self.make_runner(_definition(fn=cooperative))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertIs(runner.get_status(submission.execution_id), TaskExecutionState.RUNNING)
+
+        self.assertTrue(runner.cancel(submission.execution_id))
+        # observed before the callable's next tick: the checkpoint state
+        self.assertIs(
+            runner.get_status(submission.execution_id), TaskExecutionState.CANCEL_REQUESTED
+        )
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
+        self.assertEqual(outcome.attempts, 1)
+
+    async def test_cancelling_an_unknown_execution_returns_false(self) -> None:
+        runner = self.make_runner()
+        self.assertFalse(runner.cancel("no-such-execution"))
+
+    async def test_cancelling_a_terminal_execution_returns_false(self) -> None:
+        runner = self.make_runner(_definition())
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        await runner.wait(submission.execution_id)
+        self.assertFalse(runner.cancel(submission.execution_id))
+
+
+class EventTests(RunnerTestCase):
+    """Section 14: the TaskExecution* family on the existing bus."""
+
+    async def test_the_full_success_sequence_rides_the_bus(self) -> None:
+        runner = self.make_runner(_definition())
+        submission = await runner.submit(
+            "example_plugin", "collect_data", account_id="alpha", correlation_id="corr-9"
+        )
+        await runner.wait(submission.execution_id)
+        self.assertEqual(
+            self.bus.names(),
+            [
+                "TaskExecutionSubmitted",
+                "TaskExecutionQueued",
+                "TaskExecutionStarted",
+                "TaskExecutionSucceeded",
+            ],
+        )
+        started = next(e for e in self.bus.events if isinstance(e, TaskExecutionStarted))
+        self.assertEqual(started.execution_id, submission.execution_id)
+        self.assertEqual(started.plugin_id, "example_plugin")
+        self.assertEqual(started.task_id, "collect_data")
+        self.assertEqual(started.account_id, "alpha")
+        self.assertEqual(started.correlation_id, "corr-9")
+        succeeded = next(e for e in self.bus.events if isinstance(e, TaskExecutionSucceeded))
+        self.assertIsNotNone(succeeded.ts)
+        self.assertGreaterEqual(succeeded.duration_ms, 0.0)
+
+    async def test_a_failure_event_carries_the_error(self) -> None:
+        async def boom(ctx: TaskContext, payload: Any) -> Any:
+            raise RuntimeError("nope")
+
+        runner = self.make_runner(_definition(fn=boom))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        await runner.wait(submission.execution_id)
+        self.assertIn("TaskExecutionFailed", self.bus.names())
+        failed = next(e for e in self.bus.events if isinstance(e, TaskExecutionFailed))
+        self.assertEqual(failed.execution_id, submission.execution_id)
+        self.assertIn("nope", failed.error)
+
+
+class ShutdownTests(RunnerTestCase):
+    """Section 12.3: bounded shutdown, in order."""
+
+    async def test_stop_marks_running_work_interrupted(self) -> None:
+        never = asyncio.Event()
+
+        async def hanging(ctx: TaskContext, payload: Any) -> Any:
+            # a non-cooperative callable: ignores its token, parks forever
+            await never.wait()
+
+        runner = self.make_runner(_definition(fn=hanging))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertIs(runner.get_status(submission.execution_id), TaskExecutionState.RUNNING)
+
+        await runner.stop(timeout=0.05)
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.INTERRUPTED)
+        self.assertIn("TaskExecutionInterrupted", self.bus.names())
+
+    async def test_stop_drains_cooperative_work_to_its_outcome(self) -> None:
+        async def cooperative(ctx: TaskContext, payload: Any) -> Any:
+            await ctx.cancellation.wait()
+            ctx.cancellation.raise_if_requested()
+            return "unreachable"
+
+        runner = self.make_runner(_definition(fn=cooperative))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        await runner.stop(timeout=10.0)
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)  # drained, not interrupted
+
+    async def test_stop_cancels_queued_work(self) -> None:
+        gate = asyncio.Event()
+
+        async def gated(ctx: TaskContext, payload: Any) -> Any:
+            await gate.wait()
+            return None
+
+        runner = self.make_runner(_definition(fn=gated), max_running=1)
+        running = await runner.submit("example_plugin", "collect_data", account_id="a")
+        queued = await runner.submit("example_plugin", "collect_data", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertIs(runner.get_status(queued.execution_id), TaskExecutionState.QUEUED)
+
+        await runner.stop(timeout=0.0)
+        self.assertIs((await runner.wait(queued.execution_id)).state, TaskExecutionState.CANCELLED)
+        self.assertIs((await runner.wait(running.execution_id)).state, TaskExecutionState.INTERRUPTED)
+
+    async def test_stop_rejects_new_submissions(self) -> None:
+        runner = self.make_runner(_definition())
+        await runner.stop(timeout=0.0)
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        self.assertIs(submission.status, TaskExecutionState.REJECTED)
+
+    async def test_stop_is_idempotent(self) -> None:
+        runner = self.make_runner(_definition())
+        await runner.stop(timeout=0.0)
+        await runner.stop(timeout=0.0)
+
+
+class DispatchOrderTests(RunnerTestCase):
+    """Sections 8.1/8.3/15: admission order and bounded concurrency."""
+
+    async def test_higher_priority_dispatches_first(self) -> None:
+        # submit never suspends: all three entries are queued before the
+        # worker's first tick, so the Started order IS the queue's order
+        runner = self.make_runner(
+            _definition(task_id="low", policy=TaskExecutionPolicy(priority=0)),
+            _definition(task_id="mid", policy=TaskExecutionPolicy(priority=5)),
+            _definition(task_id="high", policy=TaskExecutionPolicy(priority=10)),
+        )
+        for task_id in ("low", "mid", "high"):
+            await runner.submit("example_plugin", task_id, account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertEqual(self.bus.started_task_ids(), ["high", "mid", "low"])
+
+    async def test_equal_priority_is_fifo(self) -> None:
+        runner = self.make_runner(
+            _definition(task_id="first"),
+            _definition(task_id="second"),
+            _definition(task_id="third"),
+        )
+        for task_id in ("first", "second", "third"):
+            await runner.submit("example_plugin", task_id, account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertEqual(self.bus.started_task_ids(), ["first", "second", "third"])
+
+    async def test_concurrent_tasks_progress_independently(self) -> None:
+        release = asyncio.Event()
+        order: list[str] = []
+
+        async def slow(ctx: TaskContext, payload: Any) -> Any:
+            await release.wait()
+            order.append("slow")
+            return None
+
+        async def fast(ctx: TaskContext, payload: Any) -> Any:
+            order.append("fast")
+            return None
+
+        runner = self.make_runner(
+            _definition(task_id="slow", fn=slow),
+            _definition(task_id="fast", fn=fast),
+        )
+        slow_id = (await runner.submit("example_plugin", "slow", account_id="a")).execution_id
+        fast_id = (await runner.submit("example_plugin", "fast", account_id="a")).execution_id
+
+        outcome = await runner.wait(fast_id)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(order, ["fast"])  # the slow task did not block the fast one
+        self.assertIs(runner.get_status(slow_id), TaskExecutionState.RUNNING)
+
+        release.set()
+        self.assertIs((await runner.wait(slow_id)).state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(order, ["fast", "slow"])
+
+    async def test_a_definition_bound_admits_one_at_a_time(self) -> None:
+        release = asyncio.Event()
+
+        async def parked(ctx: TaskContext, payload: Any) -> Any:
+            await release.wait()
+            return None
+
+        policy = TaskExecutionPolicy(max_concurrency=1)
+        runner = self.make_runner(_definition(fn=parked, policy=policy))
+        first = await runner.submit("example_plugin", "collect_data", account_id="a")
+        second = await runner.submit("example_plugin", "collect_data", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertIs(runner.get_status(first.execution_id), TaskExecutionState.RUNNING)
+        self.assertIs(runner.get_status(second.execution_id), TaskExecutionState.QUEUED)
+
+        release.set()
+        for submission in (first, second):
+            self.assertIs(
+                (await runner.wait(submission.execution_id)).state, TaskExecutionState.SUCCEEDED
+            )
+
+    async def test_a_plugin_bound_admits_one_at_a_time(self) -> None:
+        release = asyncio.Event()
+
+        async def parked(ctx: TaskContext, payload: Any) -> Any:
+            await release.wait()
+            return None
+
+        runner = self.make_runner(
+            _definition(task_id="one", fn=parked),
+            _definition(task_id="two", fn=parked),
+            max_per_plugin=1,
+        )
+        first = await runner.submit("example_plugin", "one", account_id="a")
+        second = await runner.submit("example_plugin", "two", account_id="a")
+        for _ in range(4):
+            await asyncio.sleep(0)
+        self.assertIs(runner.get_status(first.execution_id), TaskExecutionState.RUNNING)
+        self.assertIs(runner.get_status(second.execution_id), TaskExecutionState.QUEUED)
+
+        release.set()
+        for submission in (first, second):
+            self.assertIs(
+                (await runner.wait(submission.execution_id)).state, TaskExecutionState.SUCCEEDED
+            )
+
+
+class RetryTests(RunnerTestCase):
+    """Section 13: retries are explicit, never automatic."""
+
+    async def test_a_retryable_failure_runs_again_and_succeeds(self) -> None:
+        calls: list[int] = []
+
+        async def flaky(ctx: TaskContext, payload: Any) -> Any:
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                raise TransientError("first attempt fails")
+            return "recovered"
+
+        runner = self.make_runner(_definition(fn=flaky))
+        policy = RetryPolicy(
+            retry_on={TransientError}, max_attempts=2, backoff_base_s=0.001
+        )
+        submission = await runner.submit(
+            "example_plugin", "collect_data", account_id="a", retry_policy=policy
+        )
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(outcome.result, "recovered")
+        self.assertEqual(outcome.attempts, 2)
+
+    async def test_retries_exhaust_to_a_failure(self) -> None:
+        async def always_transient(ctx: TaskContext, payload: Any) -> Any:
+            raise TransientError("nope")
+
+        runner = self.make_runner(_definition(fn=always_transient))
+        policy = RetryPolicy(
+            retry_on={TransientError}, max_attempts=2, backoff_base_s=0.001
+        )
+        submission = await runner.submit(
+            "example_plugin", "collect_data", account_id="a", retry_policy=policy
+        )
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.FAILED)
+        self.assertEqual(outcome.attempts, 2)
+
+    async def test_without_a_policy_nothing_retries(self) -> None:
+        calls: list[int] = []
+
+        async def flaky(ctx: TaskContext, payload: Any) -> Any:
+            calls.append(1)
+            raise TransientError("single attempt")
+
+        runner = self.make_runner(_definition(fn=flaky))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.FAILED)
+        self.assertEqual(outcome.attempts, 1)
+        self.assertEqual(len(calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

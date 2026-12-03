@@ -1,0 +1,769 @@
+"""TaskRunner — the one central execution authority (phase D).
+
+Plugins register definitions (phase B) and submit requests; the
+runner resolves, validates, admits, dispatches, runs, and terminates
+every execution. There is no second execution path: the services
+facade (a later phase) delegates here, and the runner sits ABOVE the
+paced pipeline — a callable's Discord actions still pace through the
+scheduler through its context services, never through the runner.
+
+Design contract: docs/plans/task-runner-design-contract.md (sections
+3, 7, 8, 11, 12, 14, 15).
+
+Shape (section 3.1 — centralized does not mean sequential):
+
+* ONE dispatch worker sleeps on an :class:`asyncio.PriorityQueue`;
+  there is no per-plugin loop, no per-task scheduler, no busy-wait
+  (15.1). Dispatch order is the definition's priority hint, higher
+  first, FIFO among equals (8.3's predictable fairness).
+* Bounded execution: the worker acquires EVERY applicable scope
+  permit before spawning one asyncio task per execution, so the
+  running set is bounded by construction (15.1 — no unbounded
+  ``create_task``). Scope bounds combine by ALL applying (the
+  section 18 concurrency answer): the definition's policy bound in
+  its declared scope, the runner's plugin and account bounds, and
+  the global bound. A scope that fills parks the dispatch — the
+  submission stays QUEUED; admission never rejects (8.3).
+* The runner owns every state transition (11.2) through the phase-C
+  ``LEGAL_TRANSITIONS`` law; terminal history stays append-only.
+* Cancellation is cooperative (12): ``cancel()`` transitions and
+  signals the token; the callable observes it through its context
+  and raises ``TaskCancelledError`` at a checkpoint.
+* Lifecycle events ride the existing bus through the phase-C
+  ``TaskExecution*`` family via ``publish_nowait`` (14 — the house
+  emit pattern). The family defines no Rejected or CancelRequested
+  events: the rejection verdict rides the submission response (7.3)
+  and CANCEL_REQUESTED is a checkpoint observable via
+  ``get_status``.
+* Shutdown is bounded (12.3): submissions close, the worker is
+  cancelled (its in-hand entry lands CANCELLED with the rest of the
+  queue), active executions are signalled through their tokens,
+  drained within the budget, and whatever survives is marked
+  INTERRUPTED and hard cancelled.
+
+Deliberate phase boundaries: the context services facade, bootstrap
+wiring, persistence, and Overseer integration are later phases; the
+queue itself is unbounded (queue-depth policy belongs with the
+persistence/recovery phase, which owns what happens to parked work);
+retries are an explicit per-submission opt-in (13 — never automatic).
+The runner is not reentrant: a callable that submits a nested
+execution and awaits its outcome shares the SAME admission bounds —
+a saturated scope parks the nested dispatch behind the callable's
+own permit, so such tasks must declare a timeout policy (the stall
+bound) or restructure the fan-out at the workspace layer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol
+
+from .context import CancellationToken, TaskCancelledError, TaskContext
+from .events import (
+    TaskExecutionCancelled,
+    TaskExecutionFailed,
+    TaskExecutionInterrupted,
+    TaskExecutionQueued,
+    TaskExecutionStarted,
+    TaskExecutionSubmitted,
+    TaskExecutionSucceeded,
+    TaskExecutionTimedOut,
+)
+from .execution import (
+    _ERROR_BEARING_STATES,
+    LEGAL_TRANSITIONS,
+    TaskExecutionState,
+    TaskOutcome,
+    TaskRequest,
+    TaskSubmission,
+)
+from .registry import TaskRegistry, TaskRegistryError
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from typing import Any, TypedDict
+
+    from .definitions import TaskDefinition
+    from .events import Event
+    from .retry import RetryPolicy
+
+    class _EventIdentity(TypedDict):
+        """The identity kwargs every TaskExecution* event constructor takes
+        (the base Event's account/ts fields stay defaulted)."""
+
+        execution_id: str
+        plugin_id: str
+        task_id: str
+        account_id: str
+        correlation_id: str
+
+
+__all__ = ["TaskRunner"]
+
+LOG = logging.getLogger("libzent.tasks")
+
+#: how long ``stop()`` reaps hard-cancelled execution tasks before
+#: abandoning them: a callable that swallows ``CancelledError`` must
+#: not hold the shutdown hostage (12.3 — stop never hangs).
+_REAP_BUDGET_S = 0.5
+
+
+class _EventPublisher(Protocol):
+    """The bus seam the runner consumes (14): fire-and-forget publish.
+
+    The concrete ``EventBus`` satisfies this structurally; tests
+    record events with a plain fake. ``publish_nowait`` is the house
+    emit pattern — a slow subscriber never stalls a state transition,
+    including the synchronous ones (``cancel``).
+    """
+
+    def publish_nowait(self, event: Event) -> asyncio.Task[None] | None: ...
+
+
+@dataclass
+class _Execution:
+    """The runner's private record of one execution — all mutable state.
+
+    The public contract types stay frozen; the runner's bookkeeping
+    lives exactly here: the live state, the token, the attempt count,
+    the outcome once terminal, and the scope permits the dispatch
+    acquired (released by the execution task's ``finally``).
+    """
+
+    execution_id: str
+    request: TaskRequest
+
+    #: resolved at admission; None only for records rejected before
+    #: resolution (unknown task, missing account, stopping runner)
+    definition: TaskDefinition | None = None
+
+    #: the explicit per-submission retry declaration (13), if any
+    retry: RetryPolicy | None = None
+
+    token: CancellationToken = field(default_factory=CancellationToken)
+    state: TaskExecutionState = TaskExecutionState.SUBMITTED
+
+    #: attempts that have started — the outcome's ``attempts`` (13.1)
+    attempts: int = 0
+
+    #: when dispatch moved the execution to RUNNING (duration_ms)
+    started_monotonic: float | None = None
+
+    #: published once, at the terminal transition — never rewritten
+    outcome: TaskOutcome | None = None
+
+    #: set together with the outcome — ``wait()`` parks on it
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+    #: the execution task once dispatched
+    task: asyncio.Task[None] | None = None
+
+    #: scope permits held for this execution: acquired by the dispatch
+    #: worker before the spawn, released by the execution task
+    permits: list[asyncio.Semaphore] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class _QueueEntry:
+    """One admission-parked execution awaiting dispatch.
+
+    Ordering: the definition's priority hint first (higher
+    dispatches earlier — a hint, never a bypass), then the submission
+    sequence (FIFO among equals, 8.3's predictable fairness).
+    """
+
+    priority: int
+    seq: int
+    record: _Execution
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, _QueueEntry):
+            return NotImplemented
+        return (-self.priority, self.seq) < (-other.priority, other.seq)
+
+
+def _error_text(exc: Exception) -> str:
+    """The outcome's failure explanation: class and message, a stable
+    string for events and persisted records (14 — exception objects
+    never ride events)."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _policy_scope_key(scope: str, record: _Execution) -> tuple[str, str | tuple[str, str]]:
+    """The resource key a definition's ``max_concurrency`` bounds (8.1).
+
+    The scope name rides the key so a plugin-scoped bound and a
+    definition-scoped bound on the same resource stay distinct
+    buckets. An account-scoped bound over an account-less execution
+    falls back to the empty-account bucket: no account is one scope,
+    not an unbounded one.
+    """
+    if scope == "definition":
+        return ("definition", (record.request.plugin_id, record.request.task_id))
+    if scope == "plugin":
+        return ("plugin", record.request.plugin_id)
+    if scope == "account":
+        return ("account", record.request.account_id or "")
+    return ("plugin_account", (record.request.plugin_id, record.request.account_id or ""))
+
+
+class TaskRunner:
+    """The one central task execution authority (section 3).
+
+    Takes the definition registry, the event bus, and the runner-owned
+    concurrency configuration: a global bound on concurrently RUNNING
+    executions plus optional plugin and account bounds. Definition
+    bounds come from each definition's execution policy. Every bound
+    applies simultaneously — strictest wins by construction, because
+    each scope's semaphore must grant before dispatch.
+    """
+
+    def __init__(
+        self,
+        registry: TaskRegistry,
+        bus: _EventPublisher,
+        *,
+        max_running: int = 8,
+        max_per_plugin: int | None = None,
+        max_per_account: int | None = None,
+    ) -> None:
+        if int(max_running) < 1:
+            raise ValueError(f"max_running must be >= 1, got {max_running!r}")
+        if max_per_plugin is not None and int(max_per_plugin) < 1:
+            raise ValueError(f"max_per_plugin must be >= 1 or None, got {max_per_plugin!r}")
+        if max_per_account is not None and int(max_per_account) < 1:
+            raise ValueError(f"max_per_account must be >= 1 or None, got {max_per_account!r}")
+        self._registry = registry
+        self._bus = bus
+        self._max_per_plugin = max_per_plugin
+        self._max_per_account = max_per_account
+        self._global_slots = asyncio.Semaphore(max_running)
+        self._plugin_slots: dict[str, asyncio.Semaphore] = {}
+        self._account_slots: dict[str, asyncio.Semaphore] = {}
+        self._policy_slots: dict[tuple[str, str | tuple[str, str]], asyncio.Semaphore] = {}
+        self._records: dict[str, _Execution] = {}
+        self._queue: asyncio.PriorityQueue[_QueueEntry] = asyncio.PriorityQueue()
+        self._seq = itertools.count()
+        self._worker: asyncio.Task[None] | None = None
+        self._stopping = False
+        self._stop_task: asyncio.Task[None] | None = None
+
+    async def submit(
+        self,
+        plugin_id: str,
+        task_id: str,
+        account_id: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        requested_by: str | None = None,
+        correlation_id: str | None = None,
+        idempotency_key: str | None = None,
+        retry_policy: RetryPolicy | None = None,
+    ) -> TaskSubmission:
+        """Submit one request; the answer is ADMISSION, never the output (7.4).
+
+        Malformed input — a non-Mapping payload, a whitespace id — is a
+        programmer error and raises at request construction (the
+        phase-C distinction). Domain refusals — unknown task, missing
+        required account, stopping runner — come back as
+        ``status=REJECTED`` submissions, not exceptions: the caller
+        checks the status (7.3). An accepted request is QUEUED and
+        fire-and-forget; the caller awaits the outcome separately
+        through :meth:`wait`.
+        """
+        request = TaskRequest(
+            plugin_id=plugin_id,
+            task_id=task_id,
+            account_id=account_id,
+            # a shallow snapshot: later caller mutation cannot drift the
+            # execution's view; nested values stay shared (the steps.py
+            # freeze-mapping precedent)
+            payload=dict(payload) if payload else {},
+            requested_by=requested_by,
+            correlation_id=correlation_id,
+            idempotency_key=idempotency_key,
+        )
+        record = _Execution(
+            execution_id=uuid.uuid4().hex,
+            request=request,
+            retry=retry_policy,
+        )
+        self._records[record.execution_id] = record
+        self._publish_state_event(record, TaskExecutionState.SUBMITTED)
+        if self._stopping:
+            return self._reject(record, "the runner is stopping")
+        try:
+            definition = self._registry.resolve(request.plugin_id, request.task_id)
+        except TaskRegistryError as exc:
+            # ownership is structural: the registry is keyed by
+            # (plugin_id, task_id), so guessing another plugin's task
+            # id fails to resolve (5.2) — fail closed
+            return self._reject(record, str(exc))
+        if definition.execution_policy.requires_account and request.account_id is None:
+            return self._reject(
+                record,
+                f"task {request.task_id!r} requires an account scope (requires_account=True)",
+            )
+        record.definition = definition
+        entry = _QueueEntry(
+            priority=definition.execution_policy.priority,
+            seq=next(self._seq),
+            record=record,
+        )
+        self._apply_state(record, TaskExecutionState.QUEUED)
+        self._queue.put_nowait(entry)
+        self._ensure_worker()
+        return TaskSubmission(
+            execution_id=record.execution_id,
+            status=TaskExecutionState.QUEUED,
+        )
+
+    def get_status(self, execution_id: str) -> TaskExecutionState:
+        """The execution's current state (17.3 inspection).
+
+        Raises ``KeyError`` for an unknown id — inspecting a reference
+        the runner never issued is a caller bug, not a domain outcome.
+        """
+        record = self._records.get(execution_id)
+        if record is None:
+            raise KeyError(f"unknown task execution {execution_id!r}")
+        return record.state
+
+    def cancel(self, execution_id: str) -> bool:
+        """Request cancellation of one execution (12); True when accepted.
+
+        QUEUED work transitions to CANCELLED immediately — it never
+        dispatches. RUNNING work transitions to CANCEL_REQUESTED and
+        the token is signalled; the callable cooperates through its
+        context and the terminal CANCELLED lands when it does. Returns
+        False for an unknown or already-terminal execution — there is
+        nothing left to cancel.
+        """
+        record = self._records.get(execution_id)
+        if record is None:
+            return False
+        state = record.state
+        if state is TaskExecutionState.QUEUED:
+            # queued work is wholly runner-owned: transition, then
+            # signal (12's order) — the dispatch drops terminal entries
+            self._apply_state(record, TaskExecutionState.CANCELLED)
+            record.token.request()
+            return True
+        if state is TaskExecutionState.RUNNING:
+            self._apply_state(record, TaskExecutionState.CANCEL_REQUESTED)
+            record.token.request()
+            return True
+        if state is TaskExecutionState.CANCEL_REQUESTED:
+            record.token.request()
+            return True
+        return False
+
+    async def wait(self, execution_id: str, timeout: float | None = None) -> TaskOutcome:
+        """Await the execution's terminal outcome (7.4).
+
+        Terminal executions return immediately; in-flight ones park on
+        the execution's completion event — no polling. ``timeout``
+        bounds the wait itself and raises ``TimeoutError``; it is an
+        await deadline, unrelated to the policy's execution timeout.
+        Unknown ids raise ``KeyError``.
+        """
+        record = self._records.get(execution_id)
+        if record is None:
+            raise KeyError(f"unknown task execution {execution_id!r}")
+        if timeout is None:
+            await record.done.wait()
+        else:
+            if float(timeout) <= 0:
+                raise ValueError(f"wait timeout must be > 0 seconds or None, got {timeout!r}")
+            async with asyncio.timeout(float(timeout)):
+                await record.done.wait()
+        outcome = record.outcome
+        if outcome is None:  # unreachable: done is set only with an outcome
+            raise RuntimeError(f"execution {execution_id!r} completed without an outcome")
+        return outcome
+
+    async def stop(self, timeout: float = 10.0) -> None:
+        """Bounded shutdown (12.3); idempotent and single-flight.
+
+        Submissions close; dispatching stops (the worker is cancelled —
+        its in-hand entry lands CANCELLED with the rest of the queue);
+        active executions are signalled through their tokens and
+        drained within ``timeout``; whatever survives is marked
+        INTERRUPTED and hard cancelled. A second call joins the
+        in-flight teardown instead of running a second one, and
+        cancelling a caller never cancels the shared teardown.
+        """
+        if self._stop_task is not None:
+            await asyncio.shield(self._stop_task)
+            return
+        self._stopping = True
+        self._stop_task = asyncio.get_running_loop().create_task(
+            self._teardown(timeout), name="task-runner-stop"
+        )
+        await asyncio.shield(self._stop_task)
+
+    # ------------------------------------------------------------- internals
+
+    async def _teardown(self, timeout: float) -> None:
+        """The bounded shutdown steps (12.3), in order."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+
+        # 1. stop dispatching: the worker's cancellation abandons the
+        # entry in hand as CANCELLED (it never dispatched)
+        worker, self._worker = self._worker, None
+        if worker is not None and not worker.done():
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass  # the expected exit: the worker's cleanup already ran
+            except Exception:
+                LOG.exception("task dispatch worker failed during shutdown")
+
+        # 2. queued work never dispatches now: every entry lands CANCELLED
+        while True:
+            try:
+                entry = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not entry.record.state.is_terminal:
+                self._apply_state(entry.record, TaskExecutionState.CANCELLED)
+
+        # 3. signal active executions (12's order: transition, then token)
+        active = [
+            record
+            for record in self._records.values()
+            if record.state in (TaskExecutionState.RUNNING, TaskExecutionState.CANCEL_REQUESTED)
+        ]
+        for record in active:
+            if record.state is TaskExecutionState.RUNNING:
+                self._apply_state(record, TaskExecutionState.CANCEL_REQUESTED)
+            record.token.request()
+
+        # 4. bounded graceful drain: cooperative callables finish inside
+        # the budget and keep the outcome they earned
+        pending = [
+            record.task for record in active if record.task is not None and not record.task.done()
+        ]
+        if pending and deadline > time.monotonic():
+            await asyncio.wait(pending, timeout=deadline - time.monotonic())
+
+        # 5. survivors are unrecoverable: INTERRUPTED, then hard cancelled
+        survivors = [record for record in active if not record.state.is_terminal]
+        for record in survivors:
+            self._apply_state(record, TaskExecutionState.INTERRUPTED)
+        stranded = [
+            record.task
+            for record in survivors
+            if record.task is not None and not record.task.done()
+        ]
+        for task in stranded:
+            task.cancel()
+        if stranded:
+            await asyncio.wait(stranded, timeout=_REAP_BUDGET_S)
+            for task in stranded:
+                if not task.done():
+                    LOG.error(
+                        "execution task ignored shutdown cancellation; abandoned: %s",
+                        task.get_name(),
+                    )
+
+    def _ensure_worker(self) -> None:
+        """Lazily spawn the single dispatch worker — the scheduler's
+        lazy-lane precedent: no background task exists until the first
+        submission, and a worker that died to a bug is replaced by the
+        next one."""
+        if self._stopping:
+            return
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.get_running_loop().create_task(
+                self._dispatch_loop(), name="task-runner-dispatch"
+            )
+
+    async def _dispatch_loop(self) -> None:
+        """The single dispatch worker: pop one entry, admit it, spawn it.
+
+        The worker sleeps on the queue — never busy-waits (15.1). A
+        cancellation from :meth:`stop` abandons the entry in hand as
+        CANCELLED and propagates.
+        """
+        entry: _QueueEntry | None = None
+        try:
+            while True:
+                entry = await self._queue.get()
+                await self._dispatch_one(entry)
+                entry = None
+        except asyncio.CancelledError:
+            if entry is not None:
+                self._abandon_entry(entry)
+            raise
+
+    def _abandon_entry(self, entry: _QueueEntry) -> None:
+        """Stop cancelled the worker with this entry in hand: it never
+        dispatched, so it lands CANCELLED like every other queued
+        entry, with any partially-acquired permits returned."""
+        record = entry.record
+        self._release_permits(record)
+        if not record.state.is_terminal:
+            self._apply_state(record, TaskExecutionState.CANCELLED)
+
+    async def _dispatch_one(self, entry: _QueueEntry) -> None:
+        """Admit and dispatch one dequeued entry.
+
+        Never raises for domain reasons: an unexpected dispatch error
+        rejects the entry (QUEUED -> REJECTED is the legal path)
+        instead of stranding a waiter. ``CancelledError`` propagates —
+        it is stop's signal, handled by the loop.
+        """
+        record = entry.record
+        if record.state.is_terminal:
+            return  # cancelled while queued: terminal work never dispatches
+        definition = record.definition
+        if definition is None:  # unreachable: only accepted records enqueue
+            self._apply_state(record, TaskExecutionState.REJECTED)
+            return
+        try:
+            await self._acquire_permits(record)
+            if record.state.is_terminal:
+                # cancelled while parked on admission
+                self._release_permits(record)
+                return
+            record.started_monotonic = time.monotonic()
+            if not self._apply_state(record, TaskExecutionState.RUNNING):
+                self._release_permits(record)
+                return
+            record.task = asyncio.get_running_loop().create_task(
+                self._run_execution(record, definition),
+                name=f"task-execution-{record.execution_id}",
+            )
+        except Exception:
+            self._release_permits(record)
+            if not record.state.is_terminal:
+                self._apply_state(record, TaskExecutionState.REJECTED)
+            LOG.exception("dispatch failed for execution %s", record.execution_id)
+
+    async def _acquire_permits(self, record: _Execution) -> None:
+        """Take every applicable scope permit, in a fixed order.
+
+        The dispatch worker is the ONLY permit acquirer, so the fixed
+        order cannot deadlock: permits are released only by completing
+        executions, and one waiter at a time means no circular waits
+        between entries. Acquired permits are tracked on the record so
+        a cancellation mid-acquisition returns exactly what was taken.
+        """
+        for semaphore in self._semaphores_for(record):
+            await semaphore.acquire()
+            record.permits.append(semaphore)
+
+    def _release_permits(self, record: _Execution) -> None:
+        """Return every permit this record still holds (idempotent)."""
+        permits, record.permits = record.permits, []
+        for semaphore in permits:
+            semaphore.release()
+
+    def _semaphores_for(self, record: _Execution) -> list[asyncio.Semaphore]:
+        """Every scope bound applying to this execution, in fixed order.
+
+        Section 8.1's combination rule: each scope's bound applies
+        independently — the policy's ``max_concurrency`` in its
+        DECLARED scope, the runner's plugin and account bounds, and
+        the global bound. Account-scoped bounds apply only to
+        executions that carry an account: no account means no account
+        scope to bound, not an unbounded one.
+        """
+        definition = record.definition
+        if definition is None:  # unreachable: only accepted records dispatch
+            return []
+        policy = definition.execution_policy
+        semaphores: list[asyncio.Semaphore] = []
+        if policy.max_concurrency is not None:
+            key = _policy_scope_key(policy.concurrency_scope, record)
+            bound = policy.max_concurrency
+            semaphores.append(self._policy_slots.setdefault(key, asyncio.Semaphore(bound)))
+        if self._max_per_plugin is not None:
+            semaphores.append(
+                self._plugin_slots.setdefault(
+                    definition.plugin_id, asyncio.Semaphore(self._max_per_plugin)
+                )
+            )
+        account_id = record.request.account_id
+        if self._max_per_account is not None and account_id is not None:
+            semaphores.append(
+                self._account_slots.setdefault(account_id, asyncio.Semaphore(self._max_per_account))
+            )
+        semaphores.append(self._global_slots)
+        return semaphores
+
+    async def _run_execution(self, record: _Execution, definition: TaskDefinition) -> None:
+        """Run the callable to a terminal outcome, owning every state
+        transition (11.2: plugins return results or raise — they never
+        mark their own executions).
+
+        One asyncio task per execution; attempts are the retry loop's
+        iterations (13.1). The dispatch's permits are released here —
+        the execution owns them for its whole life.
+        """
+        policy = definition.execution_policy
+        retry = record.retry
+        context = TaskContext(
+            execution_id=record.execution_id,
+            plugin_id=definition.plugin_id,
+            task_id=definition.id,
+            cancellation=record.token,
+            account_id=record.request.account_id,
+            correlation_id=record.request.correlation_id,
+        )
+        try:
+            while True:
+                record.attempts += 1
+                try:
+                    if policy.timeout is None:
+                        result = await definition.callable(context, record.request.payload)
+                    else:
+                        async with asyncio.timeout(policy.timeout):
+                            result = await definition.callable(context, record.request.payload)
+                except TaskCancelledError:
+                    if retry is not None and self._retryable_cancel(record, retry):
+                        await asyncio.sleep(retry.delay_for_attempt(record.attempts))
+                        continue
+                    self._apply_state(record, TaskExecutionState.CANCELLED)
+                    return
+                except TimeoutError:
+                    if retry is not None and self._retryable_timeout(record, retry):
+                        await asyncio.sleep(retry.delay_for_attempt(record.attempts))
+                        continue
+                    self._apply_state(
+                        record,
+                        TaskExecutionState.TIMED_OUT,
+                        error=f"execution exceeded its {policy.timeout}s deadline",
+                    )
+                    return
+                except asyncio.CancelledError:
+                    # stop's hard cancel after the drain budget: the
+                    # INTERRUPTED outcome was already published by the
+                    # teardown — never swallow a cancellation
+                    raise
+                except Exception as exc:
+                    if retry is not None and self._retryable_failure(exc, record, retry):
+                        await asyncio.sleep(retry.delay_for_attempt(record.attempts))
+                        continue
+                    self._apply_state(record, TaskExecutionState.FAILED, error=_error_text(exc))
+                    return
+                self._apply_state(record, TaskExecutionState.SUCCEEDED, result=result)
+                return
+        finally:
+            self._release_permits(record)
+
+    def _retryable_cancel(self, record: _Execution, retry: RetryPolicy) -> bool:
+        """A cancelled attempt is worth another only when the policy
+        says so (13: an operator decision is not a transient fault by
+        default) and an attempt is left."""
+        return retry.cancellation_retryable and record.attempts < retry.max_attempts
+
+    def _retryable_timeout(self, record: _Execution, retry: RetryPolicy) -> bool:
+        """A timed-out attempt is worth another only when the policy
+        says so and an attempt is left."""
+        return retry.timeout_retryable and record.attempts < retry.max_attempts
+
+    def _retryable_failure(self, exc: Exception, record: _Execution, retry: RetryPolicy) -> bool:
+        """A raised failure is worth another attempt only when its class
+        is declared retryable (13: never automatic) and an attempt is
+        left."""
+        if record.attempts >= retry.max_attempts:
+            return False
+        return any(isinstance(exc, exc_type) for exc_type in retry.retry_on)
+
+    def _reject(self, record: _Execution, reason: str) -> TaskSubmission:
+        """Record a rejection and build its response (7.3: the verdict
+        rides the submission, never an exception)."""
+        self._apply_state(record, TaskExecutionState.REJECTED)
+        LOG.info("task submission rejected: %s (%s)", reason, record.execution_id)
+        return TaskSubmission(
+            execution_id=record.execution_id,
+            status=TaskExecutionState.REJECTED,
+        )
+
+    def _apply_state(
+        self,
+        record: _Execution,
+        to_state: TaskExecutionState,
+        *,
+        result: Any = None,
+        error: str = "",
+    ) -> bool:
+        """One legal state transition (11.2 — the runner is the only
+        transitioner), emitting the state's event and, for terminal
+        states, publishing the immutable outcome and waking waiters.
+
+        Returns False — without transitioning — when the move is
+        illegal: that is the late-completion case (a task outliving
+        its INTERRUPTED publication), and terminal history is
+        append-only (11.1), so the stale completion is dropped with a
+        log instead of rewriting the record.
+        """
+        if to_state not in LEGAL_TRANSITIONS[record.state]:
+            LOG.warning(
+                "illegal task execution transition %s -> %s dropped for %s",
+                record.state.value,
+                to_state.value,
+                record.execution_id,
+            )
+            return False
+        record.state = to_state
+        self._publish_state_event(record, to_state, error=error)
+        if to_state.is_terminal:
+            record.outcome = TaskOutcome(
+                execution_id=record.execution_id,
+                state=to_state,
+                result=result if to_state is TaskExecutionState.SUCCEEDED else None,
+                error=error if to_state in _ERROR_BEARING_STATES else "",
+                attempts=record.attempts,
+            )
+            record.done.set()
+        return True
+
+    def _publish_state_event(
+        self, record: _Execution, state: TaskExecutionState, *, error: str = ""
+    ) -> None:
+        """Emit the state's TaskExecution* event on the bus (14).
+
+        The family defines no Rejected or CancelRequested events: the
+        rejection verdict rides the submission response (7.3), and
+        CANCEL_REQUESTED is a checkpoint on the way to the terminal
+        event, observable via :meth:`get_status`. Events carry the
+        execution's identity fields — never payloads or credentials.
+        """
+        ids: _EventIdentity = {
+            "execution_id": record.execution_id,
+            "plugin_id": record.request.plugin_id,
+            "task_id": record.request.task_id,
+            "account_id": record.request.account_id or "",
+            "correlation_id": record.request.correlation_id or "",
+        }
+        event: Event | None = None
+        if state is TaskExecutionState.SUBMITTED:
+            event = TaskExecutionSubmitted(**ids)
+        elif state is TaskExecutionState.QUEUED:
+            event = TaskExecutionQueued(**ids)
+        elif state is TaskExecutionState.RUNNING:
+            event = TaskExecutionStarted(**ids)
+        elif state is TaskExecutionState.SUCCEEDED:
+            duration_ms = 0.0
+            if record.started_monotonic is not None:
+                duration_ms = (time.monotonic() - record.started_monotonic) * 1000.0
+            event = TaskExecutionSucceeded(**ids, duration_ms=duration_ms)
+        elif state is TaskExecutionState.FAILED:
+            event = TaskExecutionFailed(**ids, error=error)
+        elif state is TaskExecutionState.CANCELLED:
+            event = TaskExecutionCancelled(**ids)
+        elif state is TaskExecutionState.TIMED_OUT:
+            event = TaskExecutionTimedOut(**ids)
+        elif state is TaskExecutionState.INTERRUPTED:
+            event = TaskExecutionInterrupted(**ids)
+        if event is not None:
+            self._bus.publish_nowait(event)
