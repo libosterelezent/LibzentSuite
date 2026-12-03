@@ -152,8 +152,14 @@ class Overseer:
             # visibly instead of dropping them silently
             self._telemetry.count_unwritten()
             return
-        self._telemetry_started = False
         await self._telemetry.stop()
+        # the flag flips ONLY on return. While the drain is pending the
+        # pipeline still counts as armed, so a second call waits its
+        # turn behind the drain (the flush lock) instead of taking the
+        # never-armed branch and clearing the critical queue under the
+        # drain that still holds a batch from it. A cancelled or failed
+        # drain leaves the flag set: a later call retries the teardown.
+        self._telemetry_started = False
 
     async def aclose(self) -> None:
         """Full teardown (the build-rollback cleanups entry): worker,

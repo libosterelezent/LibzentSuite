@@ -43,6 +43,36 @@ class FakeTelemetryRepo:
         return len(entries)
 
 
+
+class _ParkedWriteRepo:
+    """Writes of one marked kind sit on a gate the test controls (the
+    write that outlives any budget); every other write lands. ``parked``
+    says a write is on the gate."""
+
+    def __init__(self, parked_kind: str) -> None:
+        self._parked_kind = parked_kind
+        self.parked = asyncio.Event()
+        self.gate = asyncio.Event()
+        self.fail_batch = False
+        self.rows: list[dict[str, Any]] = []
+
+    async def add(self, entry: dict[str, Any]) -> None:
+        if entry.get("kind") == self._parked_kind:
+            self.parked.set()
+            await self.gate.wait()
+        self.rows.append(dict(entry))
+
+    async def add_many(self, entries: list[dict[str, Any]]) -> int:
+        if self.fail_batch:
+            raise RuntimeError("batch write failed")
+        if any(entry.get("kind") == self._parked_kind for entry in entries):
+            self.parked.set()
+            await self.gate.wait()
+        for entry in entries:
+            self.rows.append(dict(entry))
+        return len(entries)
+
+
 class RecordPathTests(unittest.IsolatedAsyncioTestCase):
     async def test_critical_records_persist_through_flush(self) -> None:
         repo = FakeTelemetryRepo()
@@ -214,6 +244,50 @@ class ReviewRoundTests(unittest.IsolatedAsyncioTestCase):
         telemetry.count_unwritten()  # the boot-rolled-back-before-start path
         stats = telemetry.stats()
         self.assertEqual(stats["critical_lost"], 1)
+        self.assertEqual(stats["critical_queued"], 0)
+
+
+class TeardownOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    """The second CodeRabbit round: teardown owns its lanes. A stop()
+    cancelled during the critical drain still stops the ordinary worker
+    (the database closes right after), and a fallback row that landed
+    leaves the lane at once, so a later row's timeout never counts it
+    as lost."""
+
+    async def test_a_cancelled_stop_still_stops_the_ordinary_worker(self) -> None:
+        repo = _ParkedWriteRepo("evidence")
+        telemetry = OverseerTelemetry()
+        telemetry.record({"kind": "ordinary note"})
+        telemetry.record_critical({"kind": "evidence"})
+        await telemetry.start(repo)
+        ordinary = telemetry._ordinary
+        self.assertTrue(ordinary.active)
+        stop = asyncio.create_task(telemetry.stop(timeout=5.0))
+        await repo.parked.wait()  # the critical write is in flight
+        stop.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stop
+        self.assertFalse(ordinary.active)  # stopped BEFORE the cancellation propagated
+        stats = telemetry.stats()
+        self.assertEqual(stats["critical_queued"], 1)  # neither written...
+        self.assertEqual(stats["critical_lost"], 0)  # ...nor counted lost: kept for a retry
+        repo.gate.set()
+        await telemetry.stop(timeout=2.0)  # the retry drains it
+        self.assertEqual(telemetry.stats()["critical_written"], 1)
+        self.assertEqual([r["kind"] for r in repo.rows], ["ordinary note", "evidence"])
+
+    async def test_a_fallback_row_that_landed_is_not_counted_lost(self) -> None:
+        repo = _ParkedWriteRepo("slow evidence")
+        repo.fail_batch = True  # add_many fails: the per-item fallback runs
+        telemetry = OverseerTelemetry()
+        telemetry.record_critical({"kind": "landed"})
+        telemetry.record_critical({"kind": "slow evidence"})
+        await telemetry.start(repo)
+        await telemetry.stop(timeout=0.3)  # the second row outlives the budget
+        stats = telemetry.stats()
+        self.assertEqual([r["kind"] for r in repo.rows], ["landed"])
+        self.assertEqual(stats["critical_written"], 1)
+        self.assertEqual(stats["critical_lost"], 1)  # only the row that never landed
         self.assertEqual(stats["critical_queued"], 0)
 
 

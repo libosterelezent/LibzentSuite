@@ -178,7 +178,13 @@ class OverseerTelemetry:
         join). Critical records that cannot be written within the budget
         are counted ``critical_lost`` and reported on raw stderr —
         visible loss, never silent (raising here would abort the
-        caller's remaining shutdown steps, the PersistQueue contract)."""
+        caller's remaining shutdown steps, the PersistQueue contract).
+
+        An OUTER cancellation propagates — but never before the ordinary
+        lane is stopped: the database closes right after this step, and
+        its PersistQueue must not outlive it. The critical lane keeps
+        its unwritten entries queued (at-least-once): a later
+        ``stop()`` finds them."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, float(timeout))
         worker, self._worker = self._worker, None
@@ -199,9 +205,13 @@ class OverseerTelemetry:
                 self._count_critical_loss()
             else:
                 await self._flush_critical(deadline)
-            await self._ordinary.stop(timeout=max(0.0, deadline - loop.time()))
         finally:
-            self._stopping = False
+            # every exit that got this far stops the ordinary lane too —
+            # a cancellation of the critical drain included
+            try:
+                await self._ordinary.stop(timeout=max(0.0, deadline - loop.time()))
+            finally:
+                self._stopping = False
 
     async def flush(self) -> None:
         """Drain the critical lane NOW (tests + evaluation boundaries).
@@ -243,7 +253,8 @@ class OverseerTelemetry:
         """Flush the critical lane until empty or the deadline passes.
 
         Entries are removed ONLY after their write returned (cancellation
-        mid-write leaves them queued — at-least-once, the outbox rule).
+        mid-write leaves them queued — at-least-once, the outbox rule);
+        the per-item fallback releases each row the moment it lands.
         One drain owner at a time (the lock): the worker and ``stop()``
         both reach this. The deadline binds the WRITE too — a write that
         outlives the remaining budget is abandoned and what remains
@@ -271,8 +282,8 @@ class OverseerTelemetry:
                     if outer_cancel_pending(unknown=True):
                         raise
                     return
-                for _ in batch:
-                    self._critical.popleft()
+                for entry in batch:
+                    self._release(entry)
                 await asyncio.sleep(0)  # yield between batches (big drains)
 
     async def _write_critical(self, batch: list[dict[str, Any]]) -> None:
@@ -290,16 +301,29 @@ class OverseerTelemetry:
 
     async def _write_each(self, repo: Any, batch: list[dict[str, Any]], cause: Exception) -> None:
         """Per-item fallback: a failure isolates to its row; a lost
-        critical record is counted and said aloud (never silent)."""
+        critical record is counted and said aloud (never silent). A row
+        that lands leaves the lane at once, so a later row's failure or
+        timeout never counts it as lost."""
         for entry in batch:
             try:
                 await repo.add(entry)
                 self._critical_written += 1
+                self._release(entry)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 self._critical_lost += 1
                 self._notify(cause if self._critical_lost == 1 else None)
+
+    def _release(self, entry: dict[str, Any]) -> None:
+        """Drop ``entry`` from the head of the lane: its write returned.
+
+        Released only by identity and only at the head — a row the
+        fallback already released is not popped again when the flush
+        loop sweeps the rest of its batch.
+        """
+        if self._critical and self._critical[0] is entry:
+            self._critical.popleft()
 
     def _count_critical_loss(self) -> None:
         """Budget exhausted (or no writer) with critical records queued:

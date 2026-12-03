@@ -16,6 +16,7 @@ test_bootstrap_fixes.py pattern — quiet build, temp dir, NEVER the real
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -240,6 +241,20 @@ class _FakeTelemetrySink:
         self.batches += 1
 
 
+class _ParkedSink(_FakeTelemetrySink):
+    """A drain whose batch write sits on a gate the test controls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parked = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def add_many(self, entries: list[dict[str, Any]]) -> int:
+        self.parked.set()
+        await self.gate.wait()
+        return await super().add_many(entries)
+
+
 class _FakeDatabase:
     def __init__(self) -> None:
         self.incidents = _FakeIncidentCounts()
@@ -292,6 +307,26 @@ class ServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("health", line)
         database.incidents.fail_counts = False
         self.assertEqual((await overseer.health_line())["incidents_open"], 3)
+
+    async def test_a_teardown_call_racing_the_drain_waits_its_turn(self) -> None:
+        overseer, database, _ = self._overseer()
+        sink = _ParkedSink()
+        database.overseer_telemetry = sink
+        overseer.telemetry.record_critical({"kind": "boot evidence"})
+        overseer.telemetry.record_critical({"kind": "auth failure"})
+        await overseer.start_persistence()
+        first = asyncio.create_task(overseer.stop_telemetry())
+        await sink.parked.wait()  # the first drain holds a batch from the critical lane
+        second = asyncio.create_task(overseer.stop_telemetry())  # races the first
+        await asyncio.sleep(0)  # the second call runs up to its own await
+        sink.gate.set()
+        await asyncio.gather(first, second)  # neither raises
+        stats = overseer.telemetry.stats()
+        self.assertEqual(stats["critical_written"], 2)  # each landed exactly once
+        self.assertEqual(stats["critical_lost"], 0)
+        self.assertEqual(sink.batches, 1)
+        self.assertFalse(overseer.telemetry.active)
+        self.assertFalse(overseer._telemetry_started)  # flipped once the drain RETURNED
 
 
 if __name__ == "__main__":
