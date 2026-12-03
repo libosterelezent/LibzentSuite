@@ -61,6 +61,8 @@ reviews:
     enabled: true
     drafts: false
     pause_after_reviewed_commits: 0 # rounds are owner-managed, never auto-paused
+    labels:
+      - "!wip" # work in progress: hold the review rounds until the label comes off
     base_branches:
       - ".*"
   output:
@@ -102,6 +104,12 @@ reviews:
               UI work that changes or adds component states, keyboard
               and focus behavior, responsive behavior, or accessible
               names (AGENTS.md §6).
+          - label: wip
+            instructions: >-
+              Work in progress: the PR is still accumulating its wave
+              and is not ready for review rounds or merge. Apply while
+              the wave is in flight; remove when the wave is complete
+              and ready for review.
       reviewers:
         mode: off # solo-owner repository: nothing to suggest
     walkthrough:

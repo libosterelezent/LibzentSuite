@@ -155,6 +155,9 @@ nothing can ship until that hold is lifted; see
   instructions), AGENTS.md and the architecture contracts are read as
   code guidelines, the PR summary is shaped to the wave format, and
   auto-pause is off — review rounds are owner-managed.
+- A `wip` label joins the set: work-in-progress PRs (the wave still
+  accumulating) take it, and while it is on, the automated review
+  rounds are held — CodeRabbit's documented `!wip` exclusion.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
   1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
   with platformdirs and cyclonedx-python-lib riding along in the dev
