@@ -415,15 +415,20 @@ class HealthEvaluator:
 
     def _defer(self, incidents: list[Incident]) -> None:
         """Hand unfinished incident writes to the next pass, oldest
-        first, BOUNDED (``_RETRY_CAP``) — overflow is counted, never
-        silent. Failures in this pass and what a cancellation left in
-        flight queue here; the pass's OWN incidents join the queue
-        uncapped instead (see ``evaluate``): each is attempted before
-        any bound applies.
+        first, BOUNDED (``_RETRY_CAP``). Failures in this pass and what
+        a cancellation left in flight queue here; the pass's OWN
+        incidents join the queue uncapped instead (see ``evaluate``):
+        each is attempted before any bound applies. Overflow is
+        RECORDED AS IT HAPPENS — a cancellation jumps the pass report,
+        and the shutdown loss report counts only what the queue still
+        holds, so neither can be the durable record for the drop.
         """
         room = max(0, _RETRY_CAP - len(self._retry))
         self._retry.extend(incidents[:room])
-        self._retry_dropped += len(incidents[room:])
+        dropped = incidents[room:]
+        if dropped:
+            self._retry_dropped += len(dropped)
+            self._report_incident_loss(dropped, f"retry queue overflow (cap {_RETRY_CAP})")
 
     def _detect_stalls(
         self, assessments: dict[str, Assessment], report: dict[str, Any], opened: list[Incident]
@@ -598,11 +603,19 @@ class HealthEvaluator:
         said aloud — the queue's never-silent contract, kept at the
         very end of the process."""
         self._retry_dropped += len(incidents)
+        self._report_incident_loss(incidents, why)
+
+    def _report_incident_loss(self, incidents: list[Incident], why: str) -> None:
+        """One durable loss record: a warning line plus an
+        ``incident_retry_dropped`` telemetry entry (count, why, up to
+        five titles). Made WHERE the loss is decided — the defer-time
+        cap overflow and the shutdown abandon both come here — so the
+        record survives whatever happens to the next pass or drain."""
         titles = [incident.title for incident in incidents[:5]]
         LOG.warning(
-            "overseer deferred incidents dropped at shutdown: %d unwritten (%s): %s%s",
-            len(incidents),
+            "overseer incident loss (%s): %d dropped: %s%s",
             why,
+            len(incidents),
             ", ".join(titles),
             " ..." if len(incidents) > len(titles) else "",
         )

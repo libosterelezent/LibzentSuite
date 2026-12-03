@@ -616,6 +616,31 @@ class ShutdownDrainTests(EvaluatorCase):
         await evaluator.stop()  # no worker was started; stop() is the drain's only chance
         self.assertEqual([e["title"] for e in incidents.entries], ["account_manager is degraded"])
 
+    async def test_cap_overflow_is_recorded_when_it_happens(self) -> None:
+        """The reviewer's durability gap: a pass cancelled under its
+        write with a full queue increments _retry_dropped, but the
+        cancellation jumps the pass report and the shutdown loss report
+        counts only what the queue still holds — the dropped incident
+        could vanish without any durable record. The overflow is now
+        recorded AT DEFER TIME."""
+        evaluator, incidents, telemetry = self._evaluator()
+        evaluator._retry[:] = [
+            Incident(severity=IncidentSeverity.LOW, category="health", title=f"deferred {n}")
+            for n in range(_RETRY_CAP)
+        ]  # a full backlog: everything re-queued from earlier failures
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        incidents.script = ["block"]  # the new incident's write hangs
+        task = asyncio.create_task(evaluator.evaluate())
+        await incidents.blocked.wait()
+        task.cancel()  # the pass is cancelled under its write
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        dropped = [e for e in telemetry.ordinary if e["kind"] == "incident_retry_dropped"]
+        self.assertEqual(len(dropped), 1)  # recorded at the moment of the drop
+        self.assertEqual(dropped[0]["payload"]["dropped"], 1)
+        self.assertIn("account_manager is degraded", dropped[0]["payload"]["titles"])
+        self.assertIn("overflow", dropped[0]["payload"]["why"])
+
     async def test_stop_reports_deferred_incidents_the_store_will_not_take(self) -> None:
         evaluator, incidents, telemetry = self._evaluator()
         evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
