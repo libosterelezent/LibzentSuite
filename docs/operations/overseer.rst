@@ -32,6 +32,12 @@ account); any account failure, scheduler queue pressure at CRITICAL,
 dangerous rate-policy configurations, event-bus losses, or database
 write failures degrade the owning component.
 
+Counters are delta-assessed against the previous pass's snapshot: the
+FIRST bus and database assessment of a process establishes the baseline
+and reports healthy, so losses or write failures recorded before that
+pass do not degrade health unless a new one occurs afterward — the
+baseline is the floor, never a verdict.
+
 Incidents
 ---------
 
@@ -95,11 +101,13 @@ internals):
   mutations, audit-attributed to the calling surface
   (``mgmt:overseer-incident-*`` rows).
 - ``status()`` — the overview carries one suite-health line
-  (``health``/``components``/``incidents_open``; ``None`` marks stacks
-  built without monitoring).
+  (``health``/``components``/``incidents_open``, which reads ``None``
+  when the tally could not be read; the line itself is ``None`` on
+  stacks built without monitoring).
 
-On stacks constructed without an Overseer every verb raises
-``RuntimeError("overseer is not configured on this api")``.
+On stacks constructed without an Overseer the Overseer-specific verbs
+above raise ``RuntimeError("overseer is not configured on this
+api")``; ``status()`` still answers, with ``None`` as its health line.
 
 Shutdown order
 --------------

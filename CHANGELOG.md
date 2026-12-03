@@ -16,8 +16,6 @@ nothing can ship until that hold is lifted; see
 
 ## [Unreleased]
 
-## [Unreleased]
-
 ### Added
 - The Overseer — the suite's monitoring infrastructure
   (`docs/plans/overseer-future-planned-lifecycle-upgrade.md`, phase 1-4
@@ -217,6 +215,38 @@ nothing can ship until that hold is lifted; see
   caught the first pass's verdict frozen for the whole run — "0 accounts
   up" and "baseline pass" while later passes computed real verdicts the
   registry discarded.
+- The Overseer's second review round (PR #43, 16 findings): the
+  evaluation pass commits or leaves nothing — incidents move to the
+  retry queue's ownership before the pass's next await (a cancellation
+  during the security review or during a later write no longer
+  discards them), counter baselines advance only with the recording,
+  a failed account observation skips the plugin pass instead of
+  assessing zero plugins into a fake recovery, a failed observation
+  keeps its stall conditions (no clear-and-reopen flap), and the
+  retry queue's overflow is reported (``incidents_deferred_dropped``)
+  instead of counted where nothing read it; the telemetry teardown
+  owns its lanes (the armed flag flips only once the drain returns —
+  a racing second call cleared the critical queue under the drain and
+  raised IndexError out of shutdown; a cancelled stop still stops the
+  ordinary lane; a landed fallback row leaves the critical lane, so a
+  later row's timeout never counts it lost); an unreadable incident
+  tally reads ``None`` instead of a measured-looking zero; a master
+  key that cannot decrypt stored credentials reaches the incident
+  store as the high ``security.keys`` finding (the probe used to
+  swallow its own failure, leaving the audit's branch dead); incident
+  mutations audit only after they succeed; ``telemetry_keep=0``
+  disables pruning instead of wiping the whole trail on every write;
+  and the incident store's database-assigned id contract is stated
+  honestly (a carried "id" was promised preserved, with collision
+  errors that never existed).
+- The CLI reference's command list is restored and pinned: a
+  glued-list repair had dropped the ``credentials`` subcommands and
+  the ``cooldowns`` and ``plugins`` groups behind the line it fixed;
+  the list now also names ``profiles`` and ``workspaces`` (routed
+  groups the paragraph never listed), and a test pins the paragraph
+  to the dispatcher's own ``HELP`` registry so an edit to either side
+  that forgets the other fails. A duplicated empty ``## [Unreleased]``
+  heading (introduced with the Overseer entry) is removed.
 - Two timing flakes the first Windows CI run of the portability branch
   exposed: the quiet-sender collector raced its own 0.05 s idle timeout
   against a 0.02 s staging sleep (now 0.5 s vs 0.1 s — 5x margin), and

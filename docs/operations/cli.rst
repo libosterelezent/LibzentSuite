@@ -15,9 +15,13 @@ errors, never values.
 Groups: ``status`` · ``accounts
 list|add|plugins|plugin-add|plugin-remove|remove|info|credential|enable|
 start|stop|estop`` · ``credentials
-list|state|enable|disable|settings|set|clear`` · ``ratelimit
-show|stats|set|clear|effective|warnings|floor|lane`` · ``tasks list|cancel|history|cancel-matching`` ·
-``simulation list|run`` · ``log <account> [n] [severity] [--live]`` ·
+status|import-env`` · ``cooldowns [account]|clear`` · ``plugins
+list|state|enable|disable|settings|set|clear`` · ``profiles
+list|show|active|set-active|clear-active|delete`` · ``ratelimit
+show|stats|set|clear|effective|warnings|floor|lane`` · ``workspaces
+list|show|create|delete|add-member|remove-member|pause|resume|tasks`` ·
+``tasks list|cancel|history|cancel-matching`` · ``simulation
+list|run`` · ``log <account> [n] [severity] [--live]`` ·
 ``global-log [n] [severity] [--live]`` · ``audit`` ·
 ``estop [resume]`` · ``help`` · ``quit``. Bare ``cooldowns [account]``
 lists every account's active persistent cooldowns (soonest first).
