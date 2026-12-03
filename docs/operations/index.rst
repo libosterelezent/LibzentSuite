@@ -6,4 +6,5 @@ Operations
 
    configuration
    cli
+   overseer
    testing

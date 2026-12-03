@@ -659,6 +659,7 @@ class TaskScheduler:
         timeout: float | None = None,
         retries: int = 0,
         profile: str = "",
+        correlation_id: str = "",
     ) -> Task:
         """Validate, queue and publish one task; returns the live Task.
 
@@ -729,6 +730,7 @@ class TaskScheduler:
             timeout_s=timeout_s,
             max_retries=retries,
             profile=profile if isinstance(profile, str) else "",
+            correlation_id=correlation_id if isinstance(correlation_id, str) else "",
         )
         try:
             self._ensure_lane(task.account)  # validates a running loop FIRST:
@@ -1663,6 +1665,7 @@ class TaskScheduler:
                         summary=summary or "",
                         plugin=task.plugin,  # W4: the chain trigger's key
                         action=task.action,  # the trigger's second key
+                        correlation_id=task.correlation_id,
                     )
                 )
             elif status in (STATUS_FAILED, STATUS_TIMED_OUT):
@@ -1674,10 +1677,17 @@ class TaskScheduler:
                         error_kind=self._error_kind(error or ""),
                         plugin=task.plugin,  # W4: the chain trigger's key
                         action=task.action,  # the trigger's second key
+                        correlation_id=task.correlation_id,
                     )
                 )
             elif status == STATUS_CANCELLED:
-                self._emit(TaskCancelled(account=task.account, task_id=task.id))
+                self._emit(
+                    TaskCancelled(
+                        account=task.account,
+                        task_id=task.id,
+                        correlation_id=task.correlation_id,
+                    )
+                )
         finally:
             self._inflight_tails -= 1
 

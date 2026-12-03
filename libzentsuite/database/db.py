@@ -34,8 +34,10 @@ from .repositories.accounts import AccountsRepository
 from .repositories.cache import CacheRepository
 from .repositories.cooldowns import CooldownRepository
 from .repositories.credentials import CredentialsRepository
+from .repositories.incidents import IncidentRepository
 from .repositories.kv import KvRepository
 from .repositories.logs import AuditRepository, LogRepository
+from .repositories.overseer_telemetry import OverseerTelemetryRepository
 from .repositories.plugin_profiles import PluginProfilesRepository
 from .repositories.plugins import PluginRepository
 from .repositories.presets import PresetsRepository
@@ -85,10 +87,14 @@ class Database:
         *,
         audit_keep: int = 10_000,
         log_keep: int = 10_000,
+        incident_keep: int = 5_000,
+        telemetry_keep: int = 20_000,
     ) -> None:
         self._path = str(path)
         self._audit_keep = int(audit_keep)
         self._log_keep = int(log_keep)
+        self._incident_keep = int(incident_keep)
+        self._telemetry_keep = int(telemetry_keep)
         self.connection = DatabaseConnection(self._path)
         self._migrate_lock = asyncio.Lock()  # concurrent connect() -> one migrate
         # stateless repositories, sharing the owned connection
@@ -114,6 +120,10 @@ class Database:
         self.presets = PresetsRepository(self)
         self.account_channels = AccountChannelsRepository(self)
         self.signals = SignalsRepository(self)
+        # overseer (v18): structured incidents + the bounded telemetry
+        # trail; keep-newest retention mirrors audit/logs above
+        self.incidents = IncidentRepository(self, keep=self._incident_keep)
+        self.overseer_telemetry = OverseerTelemetryRepository(self, keep=self._telemetry_keep)
 
     @property
     def path(self) -> str:

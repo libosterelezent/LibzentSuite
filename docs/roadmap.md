@@ -39,32 +39,31 @@ landed with honest dependency extras (`[api]`, `[ui]`, `[all]`)
 
 ## Active Queue
 
-*In priority order. The engine, the data model, and every quality
-gate are done — what remains is the plugin surface, the core
-infrastructure that observes it, then the interfaces, then the
-first release.*
+*In priority order. The engine, the data model, every quality gate,
+and the plugin surface are done — what remains is the core
+infrastructure that observes it, the plugin packs the runner feeds,
+then the interfaces, then the first release.*
 
-### 1 — Client capability adoption (the plugin surface)
+### 1 — Overseer + Task Runner (core infrastructure)
 
-`docs/plans/client-capability-adoption.md`. Track A is SHIPPED in
-full (2026-11-29): the `expect` primitive (send-coupled reactive
-window, race-free by construction), the reads (`search_messages` /
-`channel_history` / `channel_pins` on their own `read` class), the
-lifecycle writes (edit/delete/reply/forward/ack/remove_reaction
-through the paced pipeline) and the social reads (profile / mutual
-friends). Parser packs can read and complete conversations on
-Discord today. Track C (the direct client connection) shipped
-earlier. Next: game-agnostic plugin packs on the new surface the
-parser design contract is available here `plans/parser-manager-design-contract.md`.
+`docs/plans/overseer-future-planned-lifecycle-upgrade.md`. The
+Overseer half has LANDED (phases 1-4, 2026-12-02): the component
+registry, health evaluation, incidents + telemetry persistence
+(migration v18), security monitoring, correlation ids, and the
+bootstrap/ControlAPI wiring — see `docs/operations/overseer.rst`.
+What remains of this item is the Task Runner — the future executor
+that registers with the Overseer (its eighth component) and replaces
+the scheduler's task dispatch with a richer, observable runtime. The
+scheduler stays until the runner proves itself.
 
-### 2 — Overseer + Task Runner (core infrastructure)
+### 2 — Game-agnostic plugin packs (the plugin surface's consumers)
 
-`docs/plans/overseer-future-planned-lifecycle-upgrade.md`. Overseer
-as a first-class monitoring service (health, security, data-flow
-observability), then the Task Runner — the future executor that
-registers with Overseer and replaces the scheduler's task dispatch
-with a richer, observable runtime. The scheduler stays until the
-runner proves itself.
+The surface is shipped (reads, lifecycle, `expect`, social reads, the
+parser rule system); the packs wait on the Task Runner's
+execution runtime (item 1) — a pack drives flows (send → expect →
+parse → act) and the Runner owns scheduled task execution. First
+pack: Mudae-style claim/roll/cooldown, per the parser design
+contract's worked example.
 
 ### 3 — The Flet UI (the real interface)
 

@@ -102,16 +102,18 @@ Keep the rules high-level. When a detail is needed, read the file that owns it (
 
 ## 10. Commits and pushing
 
-- Work on a **feature branch**. Confirm it with `git branch --show-current` before the first edit. Never commit to `master`, `main`, or `dev`.
+- Every wave of work runs on a **freshly created branch from `master`**, cut BEFORE the work begins: propose the branch name (the wave's title) and confirm it with the owner, then create the branch and its remote counterpart. Confirm with `git branch --show-current` before the first edit. Never commit to `master`, `main`, or `dev`.
 - Stop any running service that hosts the changed code before committing, so the committed state is the tested state.
 - Run `scripts/preflight.sh` before every commit (ruff + pyright, seconds), and run the **narrow tests** for every file you touched (the affected test files, not the full suite). The CI runner validates the full suite — it is the backstop, not the substitute for narrow verification.
 - Review `git diff` and `git status` before each commit. Never commit a file you can't describe.
 - One logical change per commit, in dependency order: foundation → feature → tests → docs.
 - Commit messages: `type(scope): what changed — and why it matters to users`. Name the trigger (bug report, audit finding, CI failure) when relevant.
 - Never bypass hooks with `--no-verify`. If a hook rewrites files, re-stage and commit again.
-- **Never** run `git push`, `git reset`, `git clean`, or switch branches without explicit authorization in the same request.
+- **Never** run `git push` of work, `git reset`, `git clean`, or switch branches without explicit authorization in the same request — the wave-start branch creation above is the one sanctioned push.
 - **Never** create releases or `v*` tags. The tag ruleset is locked deliberately.
 - Push only with the owner's explicit approval, and only when at least five commits are pending.
+- The five-commit bar is a floor, never lowered: bug fixes, CI repairs, and review triage accumulate to it like any other work. When CI fails, fix the root cause carefully, wait for the full green local run, and push the wave — panic pushes that land commits one at a time are not acceptable.
+- A single commit that completes the whole wave is not blocked by the five-commit bar: at most flag it to the owner — the push still needs their word in the current request.
 - Push authorization is per-request: the word must appear in the CURRENT
   message. Plans, summaries, roadmap items, and earlier approvals never
   carry over — "next: push" in any document is a plan, not permission.

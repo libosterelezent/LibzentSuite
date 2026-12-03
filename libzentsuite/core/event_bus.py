@@ -40,10 +40,19 @@ StoredHandler = Callable[[Any], Any]
 
 @dataclass
 class Event:
-    """Base event. ts defaults to wall clock; account is "" when not per-account."""
+    """Base event. ts defaults to wall clock; account is "" when not
+    per-account.
+
+    ``correlation_id`` (additive, default "") is the data-flow seam:
+    whatever emitted the event may stamp the operation it belongs to
+    so the Overseer's incidents can reference related records across
+    components. Ids ride — nothing consumes them yet beyond the
+    incident correlation references.
+    """
 
     account: str = ""
     ts: float = field(default_factory=time.time)
+    correlation_id: str = ""
 
     @property
     def name(self) -> str:
@@ -73,6 +82,11 @@ class AccountFailed(Event):
     """An account failed to start or reconnect."""
 
     error: str = ""
+    #: the manager's CLASSIFIED status at failure time (an AccountStatus
+    #: value) — the verdict rides the event, so a handler that runs after
+    #: the account recovered still sees the failure's classification
+    #: instead of re-reading a status that has moved on
+    status: str = ""
 
 
 # ---------------------------------------------------------------- plugins
@@ -240,6 +254,23 @@ class ReactionAdded(Event):
     emoji: str = ""
     dm: bool = False
     raw: Any = field(default=None, repr=False)
+
+
+# --------------------------------------------------------------- overseer
+@dataclass
+class ComponentHealthChanged(Event):
+    """A monitored component's health changed (the Overseer's registry).
+
+    Emitted by the registry's transition listener via the bus, AFTER the
+    registry recorded the change: surfaces (and the future Task Runtime)
+    observe health without polling the Overseer. ``from_state``/``to_state``
+    are HealthState values; ``reason`` is the adapter's human verdict.
+    """
+
+    component_id: str = ""
+    from_state: str = ""
+    to_state: str = ""
+    reason: str = ""
 
 
 # -------------------------------------------------------------- simulation
@@ -598,6 +629,7 @@ __all__ = [
     "AccountConnected",
     "AccountDisconnected",
     "AccountFailed",
+    "ComponentHealthChanged",
     "Event",
     "EventBus",
     "MessageDeleted",

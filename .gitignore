@@ -20,7 +20,6 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
-.mypy_cache/
 .coverage
 htmlcov/
 docs/_build/

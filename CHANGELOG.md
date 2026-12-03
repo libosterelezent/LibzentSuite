@@ -17,6 +17,26 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
+- The Overseer — the suite's monitoring infrastructure
+  (`docs/plans/overseer-future-planned-lifecycle-upgrade.md`, phase 1-4
+  landed; task execution and chain execution remain explicit
+  exclusions for the future Task Runtime): a component registry with
+  dependency-aware worst-wins health assessment, read-only adapters
+  over the existing manager surfaces, a periodic evaluation worker
+  (boot pass awaited at start; 30s cadence), structured incidents with
+  an append-only transition trail (migration v18; keep-newest
+  retention), a two-lane telemetry pipeline whose critical security
+  records are never silently dropped (ordinary drops are counted AND
+  marked), security monitoring that classifies auth failures via the
+  account manager's own verdict and flags identity drift (observation
+  only — never enforcement), correlation ids riding the Event base +
+  terminal task events, and the ControlAPI verbs
+  `overseer_status`/`overseer_components`/`overseer_incidents`/
+  `overseer_incident_ack`/`overseer_incident_resolve` with
+  `mgmt:overseer-*` audit attribution plus a suite-health line in
+  `status()`. Health transitions publish as `ComponentHealthChanged`
+  on the bus; boot security-audit findings persist as incidents.
+  See `docs/operations/overseer.rst`.
 - The project requires and pins Python 3.13, enforced by the root
   `.python-version` and provisioned by every CI job — one interpreter,
   locally and remotely, by construction. 3.10 retired the same day it
@@ -123,7 +143,47 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- CodeRabbit review configuration migrated to V3 (`version: 3`,
+  CLI-validated): the seven per-path review instructions moved to
+  `.coderabbit/instructions/*.md`, the knowledge-base scopes to the web
+  app. The stale mypy references in the health workflow, the pre-commit
+  header, and the UI type-check comments now name pyright — the type
+  checker since 2026-11-19 (mypy retired at zero).
+- The review metadata now works for the repo: labels are applied
+  automatically from the real label set (enhancement / bug /
+  documentation / ci / accessibility, each with application
+  instructions), AGENTS.md and the architecture contracts are read as
+  code guidelines, the PR summary is shaped to the wave format, and
+  auto-pause is off — review rounds are owner-managed.
+- A `wip` label joins the set: work-in-progress PRs (the wave still
+  accumulating) take it, and while it is on, the automated review
+  rounds are held — CodeRabbit's documented `!wip` exclusion.
+- AGENTS.md §10 (the commit rules) reworked per the owner's new
+  discipline: every wave starts on a freshly created branch from
+  `master` (name confirmed with the owner, remote counterpart created
+  before the work begins), the five-commit batch stays the floor —
+  bug fixes, CI repairs, and review triage accumulate to it, CI
+  failures are fixed at the root cause with a full green local run
+  before the wave ships (no panic pushes landing single commits) —
+  and a single commit that completes the whole wave is not blocked
+  (at most flagged to the owner).
+- The V3 review round's three findings, all red first: the workspace
+  reconciler stops BEFORE the scheduler drains (its final sweep
+  submitted chain runs into a scheduler that had stopped accepting —
+  rejected steps were marked FAILED and their signals acknowledged:
+  lost, not retried); the rollback path's `aclose()` stops the
+  telemetry lanes even when the worker step is cancelled
+  (try/finally); and a cancelled `PersistQueue.stop()` no longer
+  orphans its worker — it cancels and joins it before propagating,
+  which covers the log and audit sinks too.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
+- The fourth round: the V3 scopes now match the tree (the architecture
+  guidelines apply to `libzentsuite/**` via the object form; the four
+  package-relative instruction globs carry the `libzentsuite/`
+  prefix), the retry-cap overflow records its loss at the moment of
+  the drop, and an interrupted rollback abandons its deferred
+  incidents before the telemetry drains (the same treatment the
+  Framework's worker step gives them).
   1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
   with platformdirs and cyclonedx-python-lib riding along in the dev
   tree. The runtime export (requirements.txt) is unchanged — every
@@ -178,6 +238,64 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The workspace reconciler now stops on `Framework.shutdown()`. Its
+  slot in the ordered teardown list carried a comment but never the
+  step — the 30 s loop (outbox sweeps, deletion resumption, interrupted
+  run repair) outlived teardown and swept a closed database, its errors
+  eaten by the pass's own `suppress(Exception)`. Found by the repo-wide
+  integrity audit (2026-12-02), which also repaired a truncated README
+  note, a half-lost CHANGELOG entry (PR #27's review round 7, rebuilt
+  from the knowledgebase record), two glued CLI verb lists in the docs,
+  two short rst underlines, and a stale `integration.md` reference.
+- The Overseer's health verdicts stay CURRENT: a same-state
+  observation now refreshes the component's reason text (still no
+  transition, no event), and the account manager's reason counts
+  RUNNING accounts over the roster. A real-time observation run (booted
+  stack, accounts registered but never started, 100 s of live passes)
+  caught the first pass's verdict frozen for the whole run — "0 accounts
+  up" and "baseline pass" while later passes computed real verdicts the
+  registry discarded.
+- The Overseer's second review round (PR #43, 16 findings): the
+  evaluation pass commits or leaves nothing — incidents move to the
+  retry queue's ownership before the pass's next await (a cancellation
+  during the security review or during a later write no longer
+  discards them), counter baselines advance only with the recording,
+  a failed account observation skips the plugin pass instead of
+  assessing zero plugins into a fake recovery, a failed observation
+  keeps its stall conditions (no clear-and-reopen flap), and the
+  retry queue's overflow is reported (``incidents_deferred_dropped``)
+  instead of counted where nothing read it — and the bound binds
+  re-queued writes only, so a pass's own incidents are always attempted
+  (a full queue no longer swallows the newcomer once storage recovers),
+  and shutdown drains the retry queue: the worker's stop makes one
+  bounded final write attempt before the database closes — unwritten
+  incidents are counted and reported, never lost silently; a shutdown
+  interrupted mid-drain abandons the re-queued remainder with the same
+  report (teardown continues past the cancelled step — the database
+  still closes); the telemetry teardown
+  owns its lanes (the armed flag flips only once the drain returns —
+  a racing second call cleared the critical queue under the drain and
+  raised IndexError out of shutdown; a cancelled stop still stops the
+  ordinary lane; a landed fallback row leaves the critical lane, so a
+  later row's timeout never counts it lost, and a FAILED row retires
+  at once — counted, never recounted or rewritten); an unreadable incident
+  tally reads ``None`` instead of a measured-looking zero; a master
+  key that cannot decrypt stored credentials reaches the incident
+  store as the high ``security.keys`` finding (the probe used to
+  swallow its own failure, leaving the audit's branch dead); incident
+  mutations audit only after they succeed; ``telemetry_keep=0``
+  disables pruning instead of wiping the whole trail on every write;
+  and the incident store's database-assigned id contract is stated
+  honestly (a carried "id" was promised preserved, with collision
+  errors that never existed).
+- The CLI reference's command list is restored and pinned: a
+  glued-list repair had dropped the ``credentials`` subcommands and
+  the ``cooldowns`` and ``plugins`` groups behind the line it fixed;
+  the list now also names ``profiles`` and ``workspaces`` (routed
+  groups the paragraph never listed), and a test pins the paragraph
+  to the dispatcher's own ``HELP`` registry so an edit to either side
+  that forgets the other fails. A duplicated empty ``## [Unreleased]``
+  heading (introduced with the Overseer entry) is removed.
 - Two timing flakes the first Windows CI run of the portability branch
   exposed: the quiet-sender collector raced its own 0.05 s idle timeout
   against a 0.02 s staging sleep (now 0.5 s vs 0.1 s — 5x margin), and
@@ -287,7 +405,18 @@ nothing can ship until that hold is lifted; see
   the event is published, so the assertion could race.
 - PR #27 review round 7 (2026-11-18), all nine findings:
   `ControlAPI.plugins_set_enabled` now validates the account and
-
+  plugin BEFORE mutating/auditing (the facade convention — an audit row
+  could ride a no-op for an account the plugin manager knew but the
+  registry did not); `reconcile_plugin_cogs` fails closed on an unknown
+  account and rolls back a stop race; `build()` locates the side-car
+  files (`credentials.key`, `plugin-data.db`) from the passed
+  `database`, never the default path; chain definitions must carry a
+  `name` and validate before persisting; the actor/follower fixture
+  split (`ldp_worker` / `ldp_follower`); `Framework.shutdown_failures`
+  becomes the durable teardown witness; `scripts/local-ci.sh` parses
+  `--review` anywhere on the command line and scopes the venv. (The
+  list was truncated to its first clause by a bad edit; reconstructed
+  2026-12-02 from the round's knowledgebase record.)
 - Dead code removed: the `[tool.mypy]` section in `pyproject.toml`
   (mypy was retired from the dev group and the lock; the config
   described a CI step that no longer runs) and two stale `__all__`

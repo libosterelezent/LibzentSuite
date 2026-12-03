@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any, ClassVar
 
@@ -1837,3 +1838,43 @@ class LiveLogWindowTests(unittest.IsolatedAsyncioTestCase):
         recorded = called(api, "logs_tail")
         assert recorded is not None
         self.assertTrue(recorded[0][3])  # without_account: the suite's rows
+
+
+class CliReferenceTests(unittest.TestCase):
+    """The command list in docs/operations/cli.rst is pinned to the
+    dispatcher's own registry: an edit to either side that forgets the
+    other fails here. (A glued-list repair once dropped three groups
+    behind the line it fixed; a review round caught what the doc's own
+    readers could not.)"""
+
+    def _groups_paragraph(self) -> str:
+        """The ``Groups:`` paragraph, unwrapped to one line."""
+        reference = (
+            Path(__file__).resolve().parents[2] / "docs" / "operations" / "cli.rst"
+        ).read_text(encoding="utf-8")
+        start = reference.index("Groups:")
+        return reference[start : reference.index("\n\n", start)].replace("\n", " ")
+
+    def test_the_groups_paragraph_lists_every_routed_command(self) -> None:
+        # a group entry is anchored on the paragraph's own separator:
+        # "Bare ``cooldowns``" or "``plugins enable|disable``" elsewhere
+        # in the file must never satisfy the list's completeness
+        paragraph = self._groups_paragraph()
+        for name, (_sig, brief, _detail) in HELP.items():
+            if brief == "(compat alias)":
+                continue  # deliberately hidden from the overview
+            with self.subTest(command=name):
+                head = f"Groups: ``{name}" if name == "status" else f"· ``{name}"
+                self.assertIn(head, paragraph)
+
+    def test_the_restored_entries_are_pinned_verbatim(self) -> None:
+        # 2026-12-03, PR #43's review round: a glued-list repair dropped
+        # the credentials subcommands and the cooldowns and plugins
+        # groups behind the line it fixed
+        paragraph = self._groups_paragraph()
+        for entry in (
+            "status|import-env``",
+            "cooldowns [account]|clear``",
+            "list|state|enable|disable|settings|set|clear``",
+        ):
+            self.assertIn(entry, paragraph)

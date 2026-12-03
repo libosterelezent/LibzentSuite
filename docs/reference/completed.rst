@@ -1,5 +1,5 @@
 Completed Features
-=================
+==================
 
 The user-facing historical record — what shipped, when, and where its
 detail lives. The full engineering detail is in the local
@@ -160,8 +160,7 @@ Flet UI Shell (2026-11-14)
 The dashboard-replacement shell: page registry, API client, flet
 NavigationRail with Status/Accounts/Workspaces/Logs pages. Flet
 imports lazily (testable without the UI dependency). The full
-interface per the owner's design contract is the active queue's #1
-item.
+interface per the owner's design contract is a queued roadmap item.
 
 **Key files:** ``interfaces/ui/__init__.py``,
 ``docs/plans/flet_ui_design_contract.md`` (the spec)
@@ -177,3 +176,27 @@ notes), Dependabot (github-actions), native secret scanning + push
 protection, CodeQL, CODEOWNERS, SECURITY.md, branch/tag rulesets, and
 the CodeRabbit reviewer (V2-tuned: risk instructions, per-path
 contract instructions, regex base branches, ruff config).
+
+Client Capability Adoption (2026-11-28 → 2026-12-01)
+----------------------------------------------------
+
+The plugin surface, shipped in full across PRs #36, #40 and #42:
+Track B's ``expect`` window (send-coupled reactive waits, race-free
+by construction — the flaw Mudabot's ``wait_for`` taught us not to
+inherit), Track A's reads (``search_messages`` / ``channel_history``
+/ ``channel_pins`` on their own ``read`` pacing class, with read
+429s teaching the limiter), the lifecycle writes
+(edit/delete/reply/forward/ack/remove_reaction through the paced
+pipeline on id-only partial messages), the social reads (profile /
+mutual friends), and the plugin-owned parser rule system
+(``parsers.rules``: one fused match-and-extract evaluate per rule,
+all-matches with rule-level exclusivity, the rule-unaware registry).
+Two CodeRabbit rounds — 18 findings — landed with the waves. The
+game-agnostic plugin packs that consume this surface are sequenced
+behind the Task Runner (active queue, item 2).
+
+**Key files:** ``core/expect.py``,
+``core/account_manager/services.py``, ``adapters/discord/client.py``,
+``libzentsuite/parsers/rules.py``,
+``docs/plans/client-capability-adoption.md``,
+``docs/plans/parser-manager-design-contract.md``

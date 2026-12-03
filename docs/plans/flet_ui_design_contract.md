@@ -1,10 +1,10 @@
 # LibzentSuite — Flet Interface Design & Implementation Contract
 
-**Target repository:** `libosterelezent/LibzentSuite`  
-**Target branch:** `feat/pivot-core`  
-**Interface framework:** Flet  
-**API framework:** FastAPI  
-**Application facade:** `core.api.ControlAPI`  
+**Target repository:** `libosterelezent/LibzentSuite`
+**Target branch:** `feat/pivot-core`
+**Interface framework:** Flet
+**API framework:** FastAPI
+**Application facade:** `core.api.ControlAPI`
 **Contract type:** UI architecture, design, interaction, and implementation requirements
 
 ---

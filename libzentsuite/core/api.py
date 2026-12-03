@@ -89,6 +89,7 @@ if TYPE_CHECKING:  # duck-typed at runtime — no manager imports here
     from .credential_service import CredentialService, EnvImportReport
     from .credentials import Credentials
     from .logging_service import LogService
+    from .overseer.service import Overseer
     from .plugin_manager import PluginManager
     from .rate_limit_manager import RateLimitManager
     from .settings_manager import Setting, SettingsManager
@@ -177,6 +178,7 @@ class ControlAPI:
         workspaces: WorkspaceService | None = None,  # (W3)
         plugin_data: PluginDataStore | None = None,  # (PHASE 10)
         access: AccessManager | None = None,
+        overseer: Overseer | None = None,
         started_at: float = 0.0,
         reconcile_interval_s: float = 30.0,
     ) -> None:
@@ -195,6 +197,7 @@ class ControlAPI:
         self._workspaces = workspaces
         self._plugin_data = plugin_data
         self._access = access
+        self._overseer = overseer
         # NOTE: started_at is accepted (core/bootstrap passes it) but the
         # value is never read — uptime derives from _booted_at below; kept
         # for the bootstrap call-site contract.
@@ -217,13 +220,20 @@ class ControlAPI:
         ("db"|"missing"|None) and the number of active persistent
         cooldowns — both filled in ONLY when the manager snapshot lacks
         them, so a manager that already knows never gets second-guessed.
+        The one-line suite health (worst component state + open
+        incidents) rides along when the Overseer is wired; None marks
+        stacks built without monitoring.
         """
         await self._maybe_reconcile()  # FINAL-PHASE (F3): bounded staleness
+        overseer_line: dict[str, Any] | None = None
+        if self._overseer is not None:
+            overseer_line = await self._overseer.health_line()
         return {
             "accounts": await self._enrich_accounts(await self._accounts.accounts()),
             "ratelimit": self._limiter.stats(),
             "tasks": self._scheduler.stats(),
             "warnings": self._limiter.warnings(),
+            "overseer": overseer_line,
             "uptime_s": round(_time.time() - self._booted_at, 1),
         }
 
@@ -2139,6 +2149,83 @@ class ControlAPI:
         await self._scheduler.stop(drain=True)
         await self._accounts.stop_all()
         return {"shutdown": True}
+
+    # ---------------------------------------------------------------- overseer
+    # The monitoring service's operational surface (the one the CLI, API
+    # and UI all call — never the overseer's internals directly). Every
+    # verb requires the service to be wired: honest RuntimeError on
+    # stacks built without monitoring, the _require_* convention.
+    def _require_overseer(self) -> Overseer:
+        """The wired Overseer service, or an honest failure."""
+        if self._overseer is None:
+            raise RuntimeError("overseer is not configured on this api")
+        return self._overseer
+
+    async def overseer_status(self) -> dict[str, Any]:
+        """The suite health summary: worst effective state, per-state
+        component counts, the worker's pulse (running, passes, last
+        report), incident tallies, and telemetry loss counters."""
+        return await self._require_overseer().status()
+
+    async def overseer_components(self) -> list[dict[str, Any]]:
+        """Every monitored component's status (own + effective health,
+        reason, dependencies), id-sorted by the registry."""
+        return self._require_overseer().components()
+
+    async def overseer_incidents(
+        self,
+        limit: int = 100,
+        *,
+        status: str | None = None,
+        severity: str | None = None,
+        component_id: str | None = None,
+        category: str | None = None,
+        account: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """The newest ``limit`` incidents (oldest-first tail), filters
+        AND-ed (status/severity/component_id/category/account). Read is
+        id-keyed: an incident is identified by its stable id."""
+        return await self._require_overseer().incidents(
+            limit,
+            status=status,
+            severity=severity,
+            component_id=component_id,
+            category=category,
+            account=account,
+        )
+
+    async def overseer_incident_ack(
+        self, incident_id: int, *, surface: str = "api", note: str = ""
+    ) -> dict[str, Any]:
+        """Acknowledge one incident (idempotent on the acknowledged
+        state). ``surface`` rides the management audit row so the trail
+        names WHO acknowledged, not just that it happened. Audited after
+        the delegation: a refused mutation leaves no completion row (the
+        adjacent mutation verbs' convention)."""
+        out = await self._require_overseer().incident_ack(
+            incident_id, actor=surface or "api", note=note
+        )
+        self._audit_mgmt(
+            "system", "mgmt:overseer-incident-ack", surface=surface, extra=f"incident={incident_id}"
+        )
+        return out
+
+    async def overseer_incident_resolve(
+        self, incident_id: int, *, surface: str = "api", note: str = ""
+    ) -> dict[str, Any]:
+        """Resolve one incident (idempotent; ``note`` records HOW).
+        Audited with the calling surface for attribution — after the
+        delegation lands, like every mutation verb."""
+        out = await self._require_overseer().incident_resolve(
+            incident_id, actor=surface or "api", note=note
+        )
+        self._audit_mgmt(
+            "system",
+            "mgmt:overseer-incident-resolve",
+            surface=surface,
+            extra=f"incident={incident_id}",
+        )
+        return out
 
     # ------------------------------------------------------- mgmt audit trail
     def _audit_mgmt(self, account: str, action: str, surface: str = "", extra: str = "") -> None:

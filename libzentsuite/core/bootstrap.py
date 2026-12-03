@@ -381,6 +381,8 @@ class Framework:
         cooldown_resync_stop: Callable[[], Any] | None = None,
         claims_stderr: bool = False,
         chain_triggers: _TerminalTriggerNursery | None = None,
+        overseer: Any = None,
+        workspace_reconciler: Any = None,
     ) -> None:
         self.api = api
         self.bus = bus
@@ -404,6 +406,15 @@ class Framework:
         self.plugin_data = plugin_data
         #: stops the periodic cooldown-resync task (set by _assemble)
         self._cooldown_resync_stop = cooldown_resync_stop
+        #: the Overseer monitoring service (None on stacks built
+        #: without one — direct-construction tests); shutdown stops its
+        #: worker after the bus tail drain and its telemetry
+        #: persistence before the database closes
+        self.overseer = overseer
+        #: the workspace reconciler's periodic loop (None on stacks built
+        #: without one); shutdown stops it BEFORE the bus drains so its
+        #: final outbox sweep cannot race them
+        self.workspace_reconciler = workspace_reconciler
         #: owns the terminal-trigger tasks; shutdown closes it FIRST
         self.chain_triggers = chain_triggers or _TerminalTriggerNursery()
 
@@ -451,9 +462,14 @@ class Framework:
             # send through the scheduler and publish on the bus, so they
             # must be down before either drains (PR review 2026-11-18)
             ("chain triggers", self.chain_triggers.aclose),
-            ("scheduler", lambda: self.scheduler.stop(drain=True)),
             ("cooldown resync", self._stop_cooldown_resync),
-            # stop the reconciler's periodic pass BEFORE the drains so its
+            # stop the reconciler's periodic pass BEFORE the scheduler
+            # drains: its final outbox sweep (signal deliveries -> chain
+            # runs -> tasks) must submit into a LIVE scheduler — a
+            # rejected submit marks the chain step FAILED and acks its
+            # signal: lost, not retried (V3 review round, 2026-12-03)
+            ("workspace reconciler", self._stop_workspace_reconciler),
+            ("scheduler", lambda: self.scheduler.stop(drain=True)),
             ("bus drain", self.bus.drain),
             ("accounts", self.accounts.stop_all),
             # SECOND drain: stop_all emits AccountDisconnected (and plugin
@@ -461,10 +477,17 @@ class Framework:
             # left the dashboard's Logs page without its own shutdown
             # narrative and straggling subscribers mid-teardown
             ("bus drain (tail)", self.bus.drain),
+            # the overseer stops HERE: after the tail drain (its worker
+            # observed the shutdown's own events) and before log
+            # persistence (its final telemetry lines ride these sinks)
+            ("overseer worker", self._stop_overseer_worker),
             # QUEUED PERSISTENCE shutdown (agent C contract): drain the log
             # + audit queues BEFORE closing the DB — bounded, never hangs
             ("log persistence", self.logs.stop_persistence),
             ("audit persistence", self.audit.stop_persistence),
+            # the overseer's telemetry drains join the persistence block,
+            # strictly BEFORE the database closes
+            ("overseer telemetry", self._stop_overseer_telemetry),
             ("stdlib bridge", self._detach_bridge),
             ("plugin manager", self._close_plugins),
             # the store is a SECOND aiosqlite connection: leaving it open
@@ -527,23 +550,57 @@ class Framework:
         if self.plugin_data is not None:
             await self.plugin_data.close()
 
+    async def _stop_overseer_worker(self) -> None:
+        if self.overseer is not None:
+            try:
+                await self.overseer.stop_worker()
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                # the generic step loop ABSORBS the interruption and
+                # continues the teardown — the database still closes.
+                # The drain re-queued its incidents on the assumption
+                # the framework lives on; it does not: abandon them
+                # with the explicit loss report (synchronous, so this
+                # handler itself cannot be interrupted) while the
+                # telemetry lanes are still armed — the report persists.
+                self.overseer.abandon_deferred_incidents(
+                    "teardown continued after a cancelled overseer-worker step"
+                )
+                raise
+
+    async def _stop_overseer_telemetry(self) -> None:
+        if self.overseer is not None:
+            await self.overseer.stop_telemetry()
+
+    async def _stop_workspace_reconciler(self) -> None:
+        if self.workspace_reconciler is not None:
+            await self.workspace_reconciler.stop()
+
     @staticmethod
     async def _detach_bridge() -> None:
         detach_stdlib_bridge()  # then stop ingesting stdlib
         detach_stdlib_bridge("discord")  # the fork's tree mirrors with it
 
 
-async def _security_audit(database: Any, credential_service: Any, env_file: str) -> None:
-    """FINAL-PHASE (F7): boot-time setup security pass (warn-only).
+async def _security_audit(
+    database: Any, credential_service: Any, env_file: str
+) -> list[dict[str, Any]]:
+    """FINAL-PHASE (F7): boot-time setup security pass.
 
     1. Permission audit: the DB, its WAL sidecar, the credential key and
        the .env must not be group/world-readable (POSIX only — different
        platforms genuinely have different permission semantics; we warn,
        never fail boot, and never claim parity).
-    2. Key/DB mismatch canary: try to decrypt ONE stored ciphertext — a
+    2. Key/DB mismatch canary: decrypt ONE stored ciphertext — a
        wrong/restored-from-backup master key surfaces HERE as one clear
-       warning instead of per-account decrypt errors at first use.
+       warning AND the ``security.keys`` finding (queryable, not just
+       scrolled past) instead of per-account decrypt errors at first use.
+
+    Returns the FINDINGS (the overseer persists them as incidents — the
+    warn-only era ends; boot misconfiguration becomes queryable). The
+    shape is security.py's contract: severity/category/title/detail
+    plus optional component_id/account.
     """
+    findings: list[dict[str, Any]] = []
     if os.name == "posix":
         for label, path in (
             ("database", getattr(database, "_path", None)),
@@ -561,21 +618,46 @@ async def _security_audit(database: Any, credential_service: Any, env_file: str)
                         path,
                         label,
                     )
+                    findings.append(
+                        {
+                            "severity": "low",
+                            "category": "security.permissions",
+                            "title": f"insecure permissions {mode:04o} on {path}",
+                            "detail": f"{label} file is group/world-readable — "
+                            "chmod 600 recommended",
+                        }
+                    )
             except OSError:
                 continue
-    # mismatch canary: one decrypt probe over the stored accounts
+    # mismatch canary: one decrypt probe over the stored accounts. The
+    # probe logs its own warnings and REPORTS its failure (it never
+    # raises); the finding below is what makes the misconfiguration
+    # queryable — the docstring's "the warn-only era ends" promise, kept
     probe: Any = getattr(credential_service, "_probe_decrypt", None)
     if callable(probe):
+        failure: str | None
         try:
-            await probe()  # pyright: ignore[reportGeneralTypeIssues]  # duck-typed async
+            failure = await probe()  # pyright: ignore[reportGeneralTypeIssues]  # duck-typed async
         except Exception as exc:
-            # the probe handles its own expected failures; anything that
+            # the probe handles every failure it can raise; anything that
             # still escapes must be VISIBLE, not double-swallowed
             ROOT_LOGGER.warning(
                 "boot decrypt canary raised %s: %s (key misconfiguration must not be silent)",
                 type(exc).__name__,
                 exc,
             )
+            failure = f"{type(exc).__name__}: {exc} — the boot decrypt canary did not complete"
+        if failure:
+            findings.append(
+                {
+                    "severity": "high",
+                    "category": "security.keys",
+                    "title": "boot decrypt canary failed",
+                    "detail": failure,
+                    "component_id": "database",
+                }
+            )
+    return findings
 
 
 async def build(
@@ -725,6 +807,18 @@ async def _assemble(
     cleanups.append(("stdlib bridge", detach_stdlib_bridge))
     bus = EventBus()
     _wire_event_logging(bus, logs)
+    # OVERSEER: constructed here — before ANY manager exists — so its
+    # security subscription observes the full boot narrative (the map's
+    # construct-early seam). The constructor does no I/O; the telemetry
+    # drains arm immediately (records accepted now persist on start);
+    # every manager adapter late-binds as its local appears below.
+    from .overseer.service import Overseer
+
+    overseer = Overseer(database, bus)
+    await overseer.start_persistence()
+    cleanups.append(("overseer", overseer.aclose))
+    overseer.bind("bus", bus)
+    overseer.bind("database", overseer.telemetry)
 
     # DEPRECATED: the engine no longer reads the lane constructor kwargs —
     # runtime lane state comes from load_persisted()'s kv read. Warn once
@@ -747,6 +841,7 @@ async def _assemble(
         kv_repo=database.kv,
     )
     await limiter.load_persisted()  # stored policies + lane config -> memory
+    overseer.bind("limiter", limiter)
     # Config-file policies are FIRST-BOOT DEFAULTS only: they apply solely
     # when no policy exists for that (level, owner, action) in the database.
     # Once the user removes or changes a policy from either surface, the DB
@@ -807,6 +902,9 @@ async def _assemble(
     )
     await workspaces.load()
     await workspaces.sync_runtime()
+    # the workspace_service component's observation source: the signal
+    # outbox + chain-run reads live on the database (read-only adapters)
+    overseer.bind("workspace_service", database)
 
     # W4: the chain runtime (trigger intake + run engine) and the
     # dispatch guard. Terminal events flow from the bus; handler
@@ -926,6 +1024,7 @@ async def _assemble(
     # a restarted process archived none of its tasks)
     await scheduler.restore_sequence()
     cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
+    overseer.bind("scheduler", scheduler)
 
     plugins = PluginManager(
         bus,
@@ -949,6 +1048,7 @@ async def _assemble(
     # W4: the gate reader resolves chain-step gates through the live
     # settings view — bound now that the manager exists
     _workspace_gate_reader.bind_plugins(plugins)
+    overseer.bind("plugin_manager", plugins)
     # the dispatch guard needs the scheduler (and its halt state) —
     # wired here, after both sides of the seam exist
     scheduler.set_dispatch_guard(WorkspaceDispatchGuard(workspaces))
@@ -988,6 +1088,10 @@ async def _assemble(
     cleanups.append(("accounts", accounts.stop_all))
     await accounts.load()  # restore persisted accounts (attach their plugins)
     sender_box["send"] = accounts.send_hook
+    # the accounts manager feeds BOTH the evaluator's adapter and the
+    # security monitor's classification source (late-bind: the locals
+    # exist from here on)
+    overseer.bind_accounts(accounts)
 
     # boot recovery for the shared services (before any traffic)
     try:
@@ -999,7 +1103,10 @@ async def _assemble(
             type(exc).__name__,
             exc,
         )
-    await _security_audit(database, credential_service, env_file)
+    boot_findings = await _security_audit(database, credential_service, env_file)
+    # the audit's findings persist as incidents (the warn-only era ends:
+    # a boot-time misconfiguration is now queryable, not just scrolled past)
+    await overseer.record_security_findings(boot_findings)
     # lifecycle-safe restore: the account registry is the ownership
     # metadata — a write that raced an account's deletion cascade left
     # an orphan row, and it is swept here rather than resurrected
@@ -1077,6 +1184,11 @@ async def _assemble(
 
     scheduler.start()
 
+    # the overseer's evaluation worker starts AFTER the scheduler (the
+    # same slot the cooldown-resync loop occupies): every source is
+    # bound by now, and the first pass observes the booted suite.
+    await overseer.start_worker()
+
     if simulation_runner is None:
         try:
             from libzentsuite.adapters.simulator import SimulationRunner
@@ -1101,6 +1213,7 @@ async def _assemble(
         cooldowns=cooldowns,
         workspaces=workspaces,
         plugin_data=plugin_data_store,
+        overseer=overseer,
         started_at=_time.time(),
     )
 
@@ -1125,4 +1238,6 @@ async def _assemble(
         cooldown_resync_stop=_stop_cooldown_resync_task,
         claims_stderr=stderr_claimed,
         chain_triggers=chain_triggers,
+        overseer=overseer,
+        workspace_reconciler=workspace_reconciler,
     )

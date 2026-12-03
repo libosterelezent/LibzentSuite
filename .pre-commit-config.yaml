@@ -1,5 +1,5 @@
 # Local fast gate — mirrors CI (ruff lint + format) and blocks secrets
-# before they ever reach history. The heavy checks (mypy ratchet, the
+# before they ever reach history. The heavy checks (pyright ratchet, the
 # unittest suite, pip-audit, bandit) stay in CI; pre-commit stays
 # seconds-fast. Revs are commit-SHA-pinned with their tags noted;
 # refresh with `pre-commit autoupdate` then re-pin.

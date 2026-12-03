@@ -352,7 +352,10 @@ class StartStopTests(unittest.IsolatedAsyncioTestCase):
         runtime = h.manager.get("alpha").runtime
         self.assertEqual(runtime.status, AccountStatus.MISSING_CREDENTIAL)
         self.assertTrue(runtime.last_error)
-        await h.collector.wait_for(AccountFailed, 1)
+        failures = await h.collector.wait_for(AccountFailed, 1)
+        # the CLASSIFIED verdict rides the event (review round): a handler
+        # running after recovery still sees why the account failed
+        self.assertEqual(failures[0].status, "missing_credential")
 
     async def test_start_connect_failure(self) -> None:
         h = make_manager(client_kwargs={"fail_connect": True})
@@ -365,6 +368,7 @@ class StartStopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(runtime.last_error)
         failures = await h.collector.wait_for(AccountFailed, 1)
         self.assertTrue(failures[0].error)
+        self.assertEqual(failures[0].status, "failed")  # the verdict rides the event
         self.assertIsNone(runtime.supervisor)
 
     async def test_start_twice_refused(self) -> None:

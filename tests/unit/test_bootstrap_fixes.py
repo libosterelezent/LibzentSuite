@@ -10,11 +10,12 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 from libzentsuite.core.access_manager import AccessManager
-from libzentsuite.core.bootstrap import Framework, _seed_config_defaults
+from libzentsuite.core.bootstrap import Framework, _security_audit, _seed_config_defaults
 from libzentsuite.core.config import ProjectConfig
 from libzentsuite.core.cooldowns import CooldownService
 from libzentsuite.core.credential_service import CredentialService
@@ -22,6 +23,7 @@ from libzentsuite.core.credentials import Credentials, CredentialsError
 from libzentsuite.core.event_bus import EventBus
 from libzentsuite.core.logging_service import LogService, ServiceLogger
 from libzentsuite.core.rate_limit_manager import RateLimitManager
+from libzentsuite.database.db import Database
 from tests.unit.helpers import can_symlink
 
 
@@ -434,3 +436,66 @@ class PluginDataTeardownTests(unittest.IsolatedAsyncioTestCase):
             "aiosqlite connection keeps a non-daemon worker thread "
             "alive and hangs interpreter exit",
         )
+
+
+class BootSecurityAuditTests(_TmpCase):
+    """The second CodeRabbit round: a key mismatch actually reaches the
+    incident store. The decrypt probe used to swallow its own failure
+    (log + return None), so _security_audit's security.keys branch was
+    dead wiring — a wrong master key stayed a scrolled-past warning,
+    never a queryable finding."""
+
+    async def _database(self) -> Database:
+        db = Database(":memory:")
+        await db.connect()
+        self.addCleanup(db.close)
+        return db
+
+    async def _mismatched(self) -> tuple[Database, CredentialService]:
+        """A service over a store encrypted under a DIFFERENT key (the
+        restored-backup / rotated-key shape)."""
+        from cryptography.fernet import Fernet
+
+        db = await self._database()
+        good = CredentialService(db.credentials, key_path=self.dir / "good.key")
+        await good.store("alpha", "tok-under-good")
+        bad = CredentialService(db.credentials, key_path=self.dir / "bad.key")
+        (self.dir / "bad.key").write_text(Fernet.generate_key().decode())
+        await bad.refresh()
+        return db, bad
+
+    async def test_a_mismatched_key_is_reported_to_the_caller(self) -> None:
+        _db, bad = await self._mismatched()
+        failure = await bad._probe_decrypt()
+        self.assertIsNotNone(failure)  # the caller decides: log line AND finding
+        assert failure is not None
+        self.assertIn("does not decrypt the stored credentials", failure)
+
+    async def test_the_mismatch_reaches_the_audit_findings(self) -> None:
+        db, bad = await self._mismatched()
+        findings = await _security_audit(db, bad, str(self.dir / "absent.env"))
+        keys = [f for f in findings if f["category"] == "security.keys"]
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(keys[0]["severity"], "high")
+        self.assertIn("does not decrypt", keys[0]["detail"])
+
+    async def test_a_matching_key_probes_clean_and_leaves_no_finding(self) -> None:
+        db = await self._database()
+        service = CredentialService(db.credentials, key_path=self.dir / "k.key")
+        await service.store("alpha", "tok")
+        await service.refresh()
+        self.assertIsNone(await service._probe_decrypt())
+        findings = await _security_audit(db, service, str(self.dir / "absent.env"))
+        self.assertEqual([f for f in findings if f["category"] == "security.keys"], [])
+
+    async def test_a_probe_that_still_raises_becomes_a_finding(self) -> None:
+        async def raising_probe() -> None:
+            raise RuntimeError("probe exploded")
+
+        service = SimpleNamespace(_probe_decrypt=raising_probe, _key_path=str(self.dir / "k"))
+        findings = await _security_audit(
+            await self._database(), service, str(self.dir / "absent.env")
+        )
+        keys = [f for f in findings if f["category"] == "security.keys"]
+        self.assertEqual(len(keys), 1)
+        self.assertIn("probe exploded", keys[0]["detail"])

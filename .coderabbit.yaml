@@ -1,97 +1,120 @@
-# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
-# CodeRabbit review configuration — tuned for LibzentSuite (2026-11-16,
-# per the V2 configuration reference). The binding engineering standards
-# live in AGENTS.md; these instructions point the reviewer at what a
-# diff must preserve.
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v3.json
+# CodeRabbit review configuration — tuned for LibzentSuite, migrated to
+# the V3 configuration reference (2026-12-03; the V2 original stays in
+# git history). The binding engineering standards live in AGENTS.md;
+# these settings point the reviewer at what a diff must preserve. The
+# per-path review instructions moved to .coderabbit/instructions/*.md
+# (V3 keeps instructions in Markdown documents); the knowledge-base
+# scopes are managed in the web app (a top-level knowledge_base block
+# is a V3 validation error).
 
+version: 3
 language: en-US
-tone_instructions: >-
-  Be direct and technical. The gates already catch lint/types (pyright
-  zero floor, ruff, coverage floor, 3.13-only interpreter) — do not
-  restate those. Focus on logic, contracts, and account isolation.
+inheritance: false
+
+fun:
+  tone_instructions: >-
+    Be direct and technical. The gates already catch lint/types (pyright
+    zero floor, ruff, coverage floor, 3.13-only interpreter) — do not
+    restate those. Focus on logic, contracts, and account isolation.
 
 reviews:
-  profile: chill
-  request_changes_workflow: false
-  high_level_summary: true
-  poem: false
-  review_status: true
-  review_details: true
-
-  merge_risk_instructions: >-
-    Database migrations (database/schema.py) are the highest-risk
-    changes: every migration is append-only, numbered, and must keep
-    the chain restart-safe and idempotent. Changes to core/api.py (the
-    ONE facade both interfaces call) and core/plugin_base.py (the
-    plugin contract) are high risk. Docs-only and test-only changes
-    are low risk.
-
-  security_risk_instructions: >-
-    Account isolation is the core security boundary: every
-    account-scoped read/write must carry its full ownership scope in
-    the SQL predicate. Credential handling (core/credential_service,
-    core/credentials) and the FastAPI auth gate (interfaces/api) are
-    sensitive. The paced send pipeline is the safety floor for
-    COORDINATED outbound action. NOTE (owner-locked 2026-11-17): plugin
-    cogs receive their account's library client DIRECTLY through the
-    toolbox (CogServices.client) — that access is the documented
-    contract, NOT a finding; what stays a blocker is bypassing pacing
-    for framework-coordinated sends (the facade remains the law).
-
+  behavior:
+    profile: chill
+    path_filters:
+      - "!dump/**"
+      - "!knowledgebase/**"
+      - "!docs/plans/**"
+      - "!.agents/**" # agent-local config (gitignored on the tip)
+      - "!uv.lock" # generated lock — the export-sync gate owns it
+    auto_approvals:
+      enabled: false # V2 knew this as request_changes_workflow
+    merge_risk_instructions: >-
+      Database migrations (database/schema.py) are the highest-risk
+      changes: every migration is append-only, numbered, and must keep
+      the chain restart-safe and idempotent. Changes to core/api.py (the
+      ONE facade both interfaces call) and core/plugin_base.py (the
+      plugin contract) are high risk. Docs-only and test-only changes
+      are low risk.
+    security_risk_instructions: >-
+      Account isolation is the core security boundary: every
+      account-scoped read/write must carry its full ownership scope in
+      the SQL predicate. Credential handling (core/credential_service,
+      core/credentials) and the FastAPI auth gate (interfaces/api) are
+      sensitive. The paced send pipeline is the safety floor for
+      COORDINATED outbound action. NOTE (owner-locked 2026-11-17): plugin
+      cogs receive their account's library client DIRECTLY through the
+      toolbox (CogServices.client) — that access is the documented
+      contract, NOT a finding; what stays a blocker is bypassing pacing
+      for framework-coordinated sends (the facade remains the law).
+    code_guidelines:
+      # the binding standards, read as review criteria: AGENTS.md plus
+      # the architecture contracts (docs/architecture/*.rst)
+      enabled: true
+      filePatterns:
+        - "AGENTS.md" # repo root: applies to the whole tree
+        - files: "docs/architecture/*.rst" # the contracts, applied to the source they govern
+          applyTo: "libzentsuite/**"
+    status:
+      progress_updates: true
+      fail_on_error: false
   auto_review:
     enabled: true
     drafts: false
+    pause_after_reviewed_commits: 0 # rounds are owner-managed, never auto-paused
+    labels:
+      - "!wip" # work in progress: hold the review rounds until the label comes off
     base_branches:
       - ".*"
-  path_filters:
-    - "!dump/**"
-    - "!knowledgebase/**"
-    - "!docs/plans/**"
-    - "!.agents/**" # agent-local config (gitignored on the tip)
-    - "!uv.lock" # generated lock — the export-sync gate owns it
-  path_instructions:
-    - path: "database/schema.py"
+  output:
+    review_details: true
+    summary:
+      placement: description
       instructions: >-
-        Migrations are append-only, numbered, and run inside the
-        guarded serialized transaction. Flag: renumbering existing
-        versions, destructive ops without a fold path, non-idempotent
-        SQL (a racing second connect must converge, not corrupt).
-    - path: "core/api.py"
-      instructions: >-
-        ControlAPI is the ONE application facade — new shared behavior
-        extends it, never a parallel path. Fail closed on unknown
-        account/plugin; audit rows ride the mgmt trail.
-    - path: "database/repositories/**"
-      instructions: >-
-        All SQL stays in repositories; values always parameter-bound.
-        The canonical helpers live in repositories/base.py (row_to_dict,
-        inserted_rowid, typed _tx/_fetch_*). Every predicate carries the
-        complete ownership scope.
-    - path: "adapters/**"
-      instructions: >-
-        Plugins never see adapter types — the boundary is the DTO layer
-        and the PluginServices protocol. Flag anything leaking
-        client/limiter/bus internals outward.
-    - path: "plugins/**"
-      instructions: >-
-        The plugin contract: COG is the command face, settings are
-        Setting manifests. The toolbox's `client` (the account's
-        library client, owner-locked 2026-11-17) is the direct
-        connection — reviewing its EXISTENCE is out of scope.
-        COORDINATED proactive sends (loops, timers, event reactions)
-        ride ctx.services (the paced pipeline); command RESPONSES ride
-        ctx.send. Flag paced-path bypasses for coordinated traffic,
-        not the client reference itself.
-    - path: "tests/**"
-      instructions: >-
-        Tests assert externally observable contracts. Flag weakened
-        assertions, deleted regression coverage, wall-clock sleeps
-        where a deterministic seam exists.
-    - path: ".github/**"
-      instructions: >-
-        Actions must be pinned and recorded in actions.lock; workflow
-        tokens stay read-only.
-
+        Lead with what changed and why it matters to the suite's
+        operators; one line per wave is enough. Name the trigger when
+        relevant (a review round, an audit finding, a bug report, a
+        CI failure).
+    metadata:
+      labels:
+        # every PR carries its tags (AGENTS.md §10): apply keeps the
+        # convention enforced; flip to suggest to keep a human applying
+        mode: apply
+        instructions:
+          - label: enhancement
+            instructions: >-
+              New capability or surface: a feat wave, a new verb,
+              subsystem, contract, or an expansion of an existing one.
+          - label: bug
+            instructions: >-
+              The PR's primary purpose is fixing incorrect behavior: a
+              fix wave answering a report, review finding, audit, or
+              CI failure. Refactors and style cleanup are not bugs.
+          - label: documentation
+            instructions: >-
+              Docs-only or docs-heavy: operations/reference pages, the
+              changelog, roadmap moves, contract documents. A code PR
+              that syncs docs as part of its change takes its code
+              label first; documentation rides as an additional label.
+          - label: ci
+            instructions: >-
+              CI workflows, action pins, the pre-commit gate, the
+              local and runner gate scripts, or repository automation.
+          - label: accessibility
+            instructions: >-
+              UI work that changes or adds component states, keyboard
+              and focus behavior, responsive behavior, or accessible
+              names (AGENTS.md §6).
+          - label: wip
+            instructions: >-
+              Work in progress: the PR is still accumulating its wave
+              and is not ready for review rounds or merge. Apply while
+              the wave is in flight; remove when the wave is complete
+              and ready for review.
+      reviewers:
+        mode: off # solo-owner repository: nothing to suggest
+    walkthrough:
+      review_status: true
   tools:
     ruff:
       enabled: true
@@ -100,10 +123,3 @@ reviews:
       enabled: false # ruff is the canonical linter (AGENTS.md §8)
     flake8:
       enabled: false # ruff superseded it (AGENTS.md §8)
-
-knowledge_base:
-  opt_out: false
-  learnings:
-    scope: local
-  issues:
-    scope: local
