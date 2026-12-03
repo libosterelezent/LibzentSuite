@@ -143,6 +143,12 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- CodeRabbit review configuration migrated to V3 (`version: 3`,
+  CLI-validated): the seven per-path review instructions moved to
+  `.coderabbit/instructions/*.md`, the knowledge-base scopes to the web
+  app. The stale mypy references in the health workflow, the pre-commit
+  header, and the UI type-check comments now name pyright — the type
+  checker since 2026-11-19 (mypy retired at zero).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
   1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
   with platformdirs and cyclonedx-python-lib riding along in the dev

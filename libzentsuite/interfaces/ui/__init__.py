@@ -70,7 +70,7 @@ class ApiClient:
 
 #: a page builder: renders one page's flet controls into the shell. The
 #: flet param/return stay Any because flet is deliberately absent from the
-#: type-check environment (see the mypy override in pyproject.toml).
+#: type-check environment (see the pyright override in pyproject.toml).
 type PageBuilder = Callable[[Any, ApiClient], Any]
 
 
@@ -79,7 +79,7 @@ def build_app(client: ApiClient) -> Callable[[Any], None]:
 
     Returns the flet app target — ``Callable[[ft.Page], None]``; the page
     type stays Any because flet is deliberately absent from the type-check
-    environment (see the mypy override in pyproject.toml).
+    environment (see the pyright override in pyproject.toml).
     """
     import flet as ft
 
