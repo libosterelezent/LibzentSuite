@@ -317,6 +317,28 @@ class TeardownOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["critical_lost"], 1)  # only the row that never landed
         self.assertEqual(stats["critical_queued"], 0)
 
+    async def test_a_cancelled_stop_does_not_orphan_the_ordinary_worker(self) -> None:
+        """The reviewer's ownership finding: PersistQueue.stop() detached
+        _worker before the join, so a caller cancelled mid-join left the
+        worker running (a retried stop() no-ops — _worker is None). The
+        stop owns the worker until it terminates; the task itself must
+        be finished, not merely .active-False."""
+        repo = _ParkedWriteRepo("stuck ordinary")
+        telemetry = OverseerTelemetry()
+        telemetry.record({"kind": "stuck ordinary"})  # the worker picks it up and hangs
+        await telemetry.start(repo)
+        worker = telemetry._ordinary._worker
+        assert worker is not None
+        await asyncio.wait_for(repo.parked.wait(), timeout=2.0)  # the worker is mid-write
+        stop_task = asyncio.create_task(telemetry.stop(timeout=5.0))
+        await asyncio.sleep(0.1)  # inside the ordinary join (the critical lane is empty)
+        stop_task.cancel()  # the CALLER of stop() is cancelled mid-join
+        with self.assertRaises(asyncio.CancelledError):
+            await stop_task
+        self.assertTrue(worker.done())  # not orphaned: cancelled and joined
+        worker.cancel()  # cleanup no-op when done
+        await asyncio.gather(worker, return_exceptions=True)
+
 
 class TelemetryTrailRetentionTests(unittest.IsolatedAsyncioTestCase):
     """The second CodeRabbit round: the trail's retention setting is a

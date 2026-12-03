@@ -186,8 +186,17 @@ class PersistQueue:
             # itself cancelled mid-wait must still resolve ``_draining`` and
             # clear ``_stopping`` (a later stop joined a never-resolved
             # future and returned without draining; a later start() spun
-            # forever on ``while self._stopping``)
-            await asyncio.wait({worker}, timeout=min(0.5, max(0.0, float(timeout))))
+            # forever on ``while self._stopping``) — and must not ORPHAN
+            # the worker: the stop owns it until it terminates
+            try:
+                await asyncio.wait({worker}, timeout=min(0.5, max(0.0, float(timeout))))
+            except asyncio.CancelledError:
+                # asyncio.wait does not cancel the worker, and a retried
+                # stop() finds ``_worker`` cleared and no-ops — cancel,
+                # join, then propagate the caller's cancellation
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
             worker.cancel()  # no-op when it already exited gracefully
             await asyncio.gather(worker, return_exceptions=True)
             await self._drain_inline(loop, deadline)

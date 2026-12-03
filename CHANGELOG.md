@@ -167,6 +167,15 @@ nothing can ship until that hold is lifted; see
   before the wave ships (no panic pushes landing single commits) —
   and a single commit that completes the whole wave is not blocked
   (at most flagged to the owner).
+- The V3 review round's three findings, all red first: the workspace
+  reconciler stops BEFORE the scheduler drains (its final sweep
+  submitted chain runs into a scheduler that had stopped accepting —
+  rejected steps were marked FAILED and their signals acknowledged:
+  lost, not retried); the rollback path's `aclose()` stops the
+  telemetry lanes even when the worker step is cancelled
+  (try/finally); and a cancelled `PersistQueue.stop()` no longer
+  orphans its worker — it cancels and joins it before propagating,
+  which covers the log and audit sinks too.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
   1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
   with platformdirs and cyclonedx-python-lib riding along in the dev
