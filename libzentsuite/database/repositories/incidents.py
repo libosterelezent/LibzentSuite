@@ -21,7 +21,6 @@ ignored (a resolved-at-birth incident would have no trail to audit).
 from __future__ import annotations
 
 import json
-import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -79,22 +78,17 @@ class IncidentRepository(BaseRepository):
     async def add(self, entry: dict[str, Any]) -> int:
         """Open one incident; returns its stable id.
 
-        Accepts the ``Incident.as_dict()`` shape (unknown keys ignored;
-        a carried "status" is ignored — incidents are born open). An
-        entry-provided "id" is preserved (task-history pattern) so a
-        caller may keep its own sequence; collisions raise
-        DatabaseError. Raises DatabaseError for a non-dict entry, an
-        unknown severity, or an empty category/title.
+        The id is database-assigned (the AUTOINCREMENT rowid, see the
+        module docstring). Accepts the ``Incident.as_dict()`` shape:
+        unknown keys are ignored, and that includes a carried "id" (a
+        caller cannot keep its own sequence here) and a carried
+        "status" (incidents are born open). Raises DatabaseError for a
+        non-dict entry, an unknown severity, or an empty category/title.
         """
         row = self._validated(entry)
         async with self._tx("open incident") as conn:
-            try:
-                async with conn.execute(_INSERT_SQL, row) as cur:
-                    incident_id = inserted_rowid(cur)
-            except sqlite3.IntegrityError as exc:
-                raise DatabaseError(
-                    f"incident row for id {entry.get('id')!r} already exists"
-                ) from exc
+            async with conn.execute(_INSERT_SQL, row) as cur:
+                incident_id = inserted_rowid(cur)
             await self._append_transition(
                 conn, incident_id, "opened", str(entry.get("source") or "overseer"), "", row[-1]
             )
@@ -219,8 +213,7 @@ class IncidentRepository(BaseRepository):
         return out
 
     async def max_id(self) -> int:
-        """Highest stored incident id (0 when empty) — the high-water
-        mark callers restore their own sequences from."""
+        """Highest stored incident id (0 when empty)."""
         row = await self._fetch_one(
             "SELECT COALESCE(MAX(id), 0) AS m FROM overseer_incidents",
             what="read incident high-water mark",

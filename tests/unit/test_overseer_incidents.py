@@ -105,6 +105,17 @@ class IncidentRoundTripTests(_DbCase):
         self.assertIsNone(await self.db.incidents.get(999))
         self.assertEqual(await self.db.incidents.transitions(999), [])
 
+    async def test_an_entry_carried_id_is_ignored_not_preserved(self) -> None:
+        """Ids are database-assigned (the AUTOINCREMENT rowid): a carried
+        "id" is an unknown key like any other, and a repeated submission
+        opens a second incident, never a collision."""
+        first = await self.db.incidents.add(_incident(id=42))
+        second = await self.db.incidents.add(_incident(id=42))
+        self.assertNotEqual(first, 42)
+        self.assertEqual(second, first + 1)
+        self.assertIsNone(await self.db.incidents.get(42))
+        self.assertIsNotNone(await self.db.incidents.get(first))
+
 
 class IncidentTransitionTests(_DbCase):
     async def test_acknowledge_appends_auditable_transition(self) -> None:

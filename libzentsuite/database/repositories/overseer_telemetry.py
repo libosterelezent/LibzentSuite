@@ -100,7 +100,7 @@ class OverseerTelemetryRepository(BaseRepository):
         row = _row(entry)
         async with self._tx("append telemetry entry") as conn:
             await conn.execute(_INSERT_SQL, row)
-            await self._prune_newest(conn, "overseer_telemetry", self._keep)
+            await self._prune(conn)
 
     async def add_many(self, entries: list[dict[str, Any]]) -> int:
         """Append a batch in ONE transaction with ONE prune (the drain
@@ -110,7 +110,7 @@ class OverseerTelemetryRepository(BaseRepository):
             return 0
         async with self._tx("append telemetry batch") as conn:
             await conn.executemany(_INSERT_SQL, rows)
-            await self._prune_newest(conn, "overseer_telemetry", self._keep)
+            await self._prune(conn)
         return len(rows)
 
     async def recent(
@@ -139,6 +139,13 @@ class OverseerTelemetryRepository(BaseRepository):
             what="read telemetry high-water mark",
         )
         return int(row["m"]) if row is not None else 0
+
+    async def _prune(self, conn: aiosqlite.Connection) -> None:
+        """Keep-newest retention; ``keep=0`` disables it (the incidents
+        pattern). An unguarded prune at 0 selects the newest row with
+        OFFSET 0 and deletes the whole trail under it."""
+        if self._keep:
+            await self._prune_newest(conn, "overseer_telemetry", self._keep)
 
 
 def _decoded(row: aiosqlite.Row) -> dict[str, Any]:

@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
 from libzentsuite.core.errors import TelemetryOverflow
 from libzentsuite.core.overseer.telemetry import LOSS_MARKER_KIND, OverseerTelemetry
+from libzentsuite.database.db import Database
 
 
 class FakeTelemetryRepo:
@@ -289,6 +292,43 @@ class TeardownOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["critical_written"], 1)
         self.assertEqual(stats["critical_lost"], 1)  # only the row that never landed
         self.assertEqual(stats["critical_queued"], 0)
+
+
+class TelemetryTrailRetentionTests(unittest.IsolatedAsyncioTestCase):
+    """The second CodeRabbit round: the trail's retention setting is a
+    bound, and ``0`` disables it. An unguarded prune at 0 selected the
+    newest row with OFFSET 0 and deleted the whole trail under it, so
+    every write wiped the record of the writes before it (the critical
+    security records included). Over a disposable file database; never
+    the real ``state/`` directory."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="ovs-tel-")
+        self.addCleanup(tmp.cleanup)
+        self._path = str(Path(tmp.name) / "telemetry.db")
+
+    async def _database(self, keep: int) -> Database:
+        db = Database(self._path, telemetry_keep=keep)
+        await db.connect()
+        self.addCleanup(db.close)
+        return db
+
+    async def test_keep_zero_disables_pruning(self) -> None:
+        db = await self._database(keep=0)
+        for n in range(3):
+            await db.overseer_telemetry.add({"kind": f"single-{n}", "severity": "high"})
+        await db.overseer_telemetry.add_many([{"kind": f"batch-{n}"} for n in range(2)])
+        kinds = [row["kind"] for row in await db.overseer_telemetry.recent(50)]
+        self.assertEqual(
+            kinds, [f"single-{n}" for n in range(3)] + [f"batch-{n}" for n in range(2)]
+        )
+
+    async def test_a_positive_keep_bounds_the_trail(self) -> None:
+        db = await self._database(keep=2)
+        for n in range(4):
+            await db.overseer_telemetry.add({"kind": f"row-{n}"})
+        kinds = [row["kind"] for row in await db.overseer_telemetry.recent(50)]
+        self.assertEqual(kinds, ["row-2", "row-3"])  # the newest two, oldest-first tail
 
 
 class PayloadCapTests(unittest.TestCase):
