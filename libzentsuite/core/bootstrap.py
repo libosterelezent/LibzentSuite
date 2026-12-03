@@ -575,9 +575,10 @@ async def _security_audit(
        the .env must not be group/world-readable (POSIX only — different
        platforms genuinely have different permission semantics; we warn,
        never fail boot, and never claim parity).
-    2. Key/DB mismatch canary: try to decrypt ONE stored ciphertext — a
+    2. Key/DB mismatch canary: decrypt ONE stored ciphertext — a
        wrong/restored-from-backup master key surfaces HERE as one clear
-       warning instead of per-account decrypt errors at first use.
+       warning AND the ``security.keys`` finding (queryable, not just
+       scrolled past) instead of per-account decrypt errors at first use.
 
     Returns the FINDINGS (the overseer persists them as incidents — the
     warn-only era ends; boot misconfiguration becomes queryable). The
@@ -613,27 +614,31 @@ async def _security_audit(
                     )
             except OSError:
                 continue
-    # mismatch canary: one decrypt probe over the stored accounts
+    # mismatch canary: one decrypt probe over the stored accounts. The
+    # probe logs its own warnings and REPORTS its failure (it never
+    # raises); the finding below is what makes the misconfiguration
+    # queryable — the docstring's "the warn-only era ends" promise, kept
     probe: Any = getattr(credential_service, "_probe_decrypt", None)
     if callable(probe):
+        failure: str | None
         try:
-            await probe()  # pyright: ignore[reportGeneralTypeIssues]  # duck-typed async
+            failure = await probe()  # pyright: ignore[reportGeneralTypeIssues]  # duck-typed async
         except Exception as exc:
-            # the probe handles its own expected failures; anything that
+            # the probe handles every failure it can raise; anything that
             # still escapes must be VISIBLE, not double-swallowed
             ROOT_LOGGER.warning(
                 "boot decrypt canary raised %s: %s (key misconfiguration must not be silent)",
                 type(exc).__name__,
                 exc,
             )
+            failure = f"{type(exc).__name__}: {exc} — the boot decrypt canary did not complete"
+        if failure:
             findings.append(
                 {
                     "severity": "high",
                     "category": "security.keys",
                     "title": "boot decrypt canary failed",
-                    "detail": f"{type(exc).__name__}: {exc} — the master key does "
-                    "not decrypt the stored credentials (restored backup or "
-                    "rotated key?)",
+                    "detail": failure,
                     "component_id": "database",
                 }
             )

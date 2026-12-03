@@ -190,41 +190,51 @@ class CredentialService:
             pass  # stat raced a delete: the read above already succeeded
         return text.encode() if text else None
 
-    async def _probe_decrypt(self) -> None:
+    async def _probe_decrypt(self) -> str | None:
         """FINAL-PHASE (F7): boot canary — decrypt ONE stored ciphertext.
 
         Converts the silent-at-boot / late-per-account failure mode (key
         lost/replaced, every account failing at first resolve) into one
         explicit boot warning. Never raises; touches nothing on success.
+        Returns None when nothing is wrong (or there is nothing to
+        probe); otherwise the one-line failure — the boot security audit
+        turns it into a queryable finding, the log line stays the
+        boot-time signal.
         """
         if self._repo is None or not self._db_accounts:
-            return
+            return None
         try:
             account = sorted(self._db_accounts)[0]
             ciphertext = await self._repo.load(account)
             if ciphertext is None:
-                return
+                return None
             self.fernet.decrypt(ciphertext)  # raises InvalidToken on mismatch
         except CredentialsError as exc:
             # master-key LOAD failure (invalid LZ_MASTER_KEY / corrupt key
             # file — the fernet property raises before any decrypt): key
             # misconfiguration must be VISIBLE at boot, not silent
-            LOG.warning(
-                "credential master key could not be loaded (%s: %s) — "
-                "every stored credential will fail to decrypt until the "
-                "key is fixed",
-                type(exc).__name__,
-                exc,
+            return self._canary_warning(
+                f"credential master key could not be loaded ({type(exc).__name__}: {exc}) — "
+                "every stored credential will fail to decrypt until the key is fixed"
             )
         except InvalidToken:
-            LOG.warning(
-                "master key does not decrypt the stored credentials "
-                "(%d account(s)) — they were stored under a different "
-                "key; re-enter them via the dashboard/CLI",
-                len(self._db_accounts),
+            return self._canary_warning(
+                f"master key does not decrypt the stored credentials "
+                f"({len(self._db_accounts)} account(s)) — they were stored "
+                f"under a different key; re-enter them via the dashboard/CLI"
             )
         except Exception as exc:
-            LOG.warning("boot decrypt canary failed unexpectedly (%s: %s)", type(exc).__name__, exc)
+            return self._canary_warning(
+                f"boot decrypt canary failed unexpectedly ({type(exc).__name__}: {exc})"
+            )
+        return None
+
+    def _canary_warning(self, sentence: str) -> str:
+        """Log and return the probe's one-line failure: the log line is
+        the boot-time signal, the return value is what the boot security
+        audit persists as a finding."""
+        LOG.warning("%s", sentence)
+        return sentence
 
     @property
     def fernet(self) -> Fernet:
