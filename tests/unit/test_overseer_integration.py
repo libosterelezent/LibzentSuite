@@ -28,6 +28,7 @@ from libzentsuite.core.errors import DatabaseError
 from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
 from libzentsuite.core.overseer.service import Overseer
 from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS
+from libzentsuite.core.overseer.incidents import Incident, IncidentSeverity
 from libzentsuite.core.overseer.states import HealthState
 from libzentsuite.database.db import Database
 
@@ -365,13 +366,16 @@ class _FakeTelemetrySink:
 
     def __init__(self) -> None:
         self.batches = 0
+        self.entries: list[dict[str, Any]] = []  # what actually landed, by kind
 
     async def add_many(self, entries: list[dict[str, Any]]) -> int:
         self.batches += 1
+        self.entries.extend(dict(entry) for entry in entries)
         return len(entries)
 
     async def add(self, entry: dict[str, Any]) -> None:
         self.batches += 1
+        self.entries.append(dict(entry))
 
 
 class _ParkedSink(_FakeTelemetrySink):
@@ -486,6 +490,42 @@ class ServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertFalse(overseer.telemetry.active)  # the lanes stopped anyway
         self.assertFalse(overseer._telemetry_started)
+
+    async def test_aclose_reports_deferred_incidents_when_the_rollback_is_cancelled(self) -> None:
+        """The reviewer's refinement: the finally-teardown drains the
+        lanes but never REPORTS the re-queued incidents — an interrupted
+        rollback continues to database close in the caller's cleanup
+        loop, so the re-queue would be a silent loss. aclose() now
+        abandons them first, while the lanes are still armed."""
+        overseer, database, _ = self._overseer()
+        await overseer.start_persistence()
+        overseer.evaluator._retry[:] = [
+            Incident(
+                severity=IncidentSeverity.MEDIUM,
+                category="health",
+                title="database is degraded",
+            )
+        ]
+        entered = asyncio.Event()
+
+        async def hung_worker_stop() -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        with mock.patch.object(overseer, "stop_worker", hung_worker_stop):
+            task = asyncio.create_task(overseer.aclose())
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            task.cancel()  # the rollback task itself is cancelled
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(overseer.telemetry.active)  # the lanes stopped — and drained
+        self.assertEqual(overseer.evaluator._retry, [])  # abandoned: never re-dropped silently
+        dropped = [
+            e for e in database.overseer_telemetry.entries if e.get("kind") == "incident_retry_dropped"
+        ]
+        self.assertEqual(len(dropped), 1)  # the loss record outlived the rollback
+        self.assertEqual(dropped[0]["payload"]["dropped"], 1)
+        self.assertIn("database is degraded", dropped[0]["payload"]["titles"])
 
 
 if __name__ == "__main__":

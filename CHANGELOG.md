@@ -177,6 +177,13 @@ nothing can ship until that hold is lifted; see
   orphans its worker — it cancels and joins it before propagating,
   which covers the log and audit sinks too.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
+- The fourth round: the V3 scopes now match the tree (the architecture
+  guidelines apply to `libzentsuite/**` via the object form; the four
+  package-relative instruction globs carry the `libzentsuite/`
+  prefix), the retry-cap overflow records its loss at the moment of
+  the drop, and an interrupted rollback abandons its deferred
+  incidents before the telemetry drains (the same treatment the
+  Framework's worker step gives them).
   1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
   with platformdirs and cyclonedx-python-lib riding along in the dev
   tree. The runtime export (requirements.txt) is unchanged — every

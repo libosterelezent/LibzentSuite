@@ -172,12 +172,18 @@ class Overseer:
 
     async def aclose(self) -> None:
         """Full teardown (the build-rollback cleanups entry): worker,
-        bus consumption, then telemetry — bounded, idempotent. The
-        telemetry teardown runs even when the worker step is
-        interrupted: a cancelled rollback must not leave the lanes
-        armed under a closing database (V3 review round, 2026-12-03)."""
+        bus consumption, then telemetry — bounded, idempotent. An
+        interrupted worker step ABANDONS the deferred incidents first
+        (the caller's cleanup loop continues to database close, and a
+        re-queue there would be a silent loss — the same treatment the
+        Framework's worker step gives them), and the telemetry teardown
+        runs even then, so the loss record rides the still-armed
+        lanes before the database closes."""
         try:
             await self.stop_worker()
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            self.abandon_deferred_incidents("rollback continued after a cancelled worker step")
+            raise
         finally:
             await self.stop_telemetry()
 
