@@ -173,6 +173,35 @@ class BootWiringTests(_BootedCase):
         self.assertEqual(dropped[0]["payload"]["dropped"], 1)
         self.assertIn("database is degraded", dropped[0]["payload"]["titles"])
 
+    async def test_shutdown_stops_the_reconciler_before_the_scheduler(self) -> None:
+        """The reviewer's ordering finding: the reconciler stopped AFTER
+        the scheduler, so its final outbox sweep could submit chain runs
+        into a stopped scheduler — rejected submits mark the step FAILED
+        and ack the signal: lost, not retried. The reconciler's sweep
+        must submit into a LIVE scheduler; the drain then waits for it."""
+        fw = await self._framework()
+        order: list[str] = []
+        real_reconciler = fw._stop_workspace_reconciler
+        real_scheduler = fw.scheduler.stop
+
+        async def recorder_reconciler() -> None:
+            order.append("reconciler")
+            await real_reconciler()
+
+        async def recorder_scheduler(drain: bool = True) -> Any:
+            order.append("scheduler")
+            return await real_scheduler(drain=drain)
+
+        try:
+            with (
+                mock.patch.object(fw, "_stop_workspace_reconciler", recorder_reconciler),
+                mock.patch.object(fw.scheduler, "stop", recorder_scheduler),
+            ):
+                await fw.shutdown()
+        finally:
+            await fw.shutdown()  # idempotent, in case the assert below fails
+        self.assertEqual(order, ["reconciler", "scheduler"])
+
 
 class ControlAPIAccessTests(_BootedCase):
     async def test_overseer_verbs_over_the_wired_api(self) -> None:

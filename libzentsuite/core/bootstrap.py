@@ -462,12 +462,14 @@ class Framework:
             # send through the scheduler and publish on the bus, so they
             # must be down before either drains (PR review 2026-11-18)
             ("chain triggers", self.chain_triggers.aclose),
-            ("scheduler", lambda: self.scheduler.stop(drain=True)),
             ("cooldown resync", self._stop_cooldown_resync),
-            # stop the reconciler's periodic pass BEFORE the drains so its
-            # final outbox sweep (signal deliveries -> chain runs -> tasks)
-            # cannot race the scheduler drain or the bus teardown
+            # stop the reconciler's periodic pass BEFORE the scheduler
+            # drains: its final outbox sweep (signal deliveries -> chain
+            # runs -> tasks) must submit into a LIVE scheduler — a
+            # rejected submit marks the chain step FAILED and acks its
+            # signal: lost, not retried (V3 review round, 2026-12-03)
             ("workspace reconciler", self._stop_workspace_reconciler),
+            ("scheduler", lambda: self.scheduler.stop(drain=True)),
             ("bus drain", self.bus.drain),
             ("accounts", self.accounts.stop_all),
             # SECOND drain: stop_all emits AccountDisconnected (and plugin
