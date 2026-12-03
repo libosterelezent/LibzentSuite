@@ -136,8 +136,10 @@ class Overseer:
         await self._evaluator.start()
 
     async def stop_worker(self) -> None:
-        """Stop the evaluation worker + the monitor's bus consumption
-        (the Framework's post-tail-drain step). Idempotent."""
+        """Stop the evaluation worker + the monitor's bus consumption,
+        then drain the deferred incidents (the Framework's post-tail-
+        drain step — before log/audit persistence and database close:
+        the drain is the last writer a queued incident ever sees)."""
         unsubscribe, self._unsubscribe = self._unsubscribe, None
         if unsubscribe is not None:
             unsubscribe()

@@ -226,7 +226,10 @@ nothing can ship until that hold is lifted; see
   retry queue's overflow is reported (``incidents_deferred_dropped``)
   instead of counted where nothing read it — and the bound binds
   re-queued writes only, so a pass's own incidents are always attempted
-  (a full queue no longer swallows the newcomer once storage recovers);
+  (a full queue no longer swallows the newcomer once storage recovers),
+  and shutdown drains the retry queue: the worker's stop makes one
+  bounded final write attempt before the database closes — unwritten
+  incidents are counted and reported, never lost silently;
   the telemetry teardown
   owns its lanes (the armed flag flips only once the drain returns —
   a racing second call cleared the critical queue under the drain and

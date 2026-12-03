@@ -22,6 +22,11 @@ stalled operations. Deliberately simple, deliberately isolated:
   opened incident nor a window of counters. Every incident is
   ATTEMPTED in the pass that opens it; the retry bound trims only
   unwritable backlog (see ``_RETRY_CAP``).
+* SHUTDOWN DRAINS THE RETRY QUEUE: the worker's stop() makes one final
+  bounded attempt to persist every deferred incident (the database
+  closes after it — a queued transition is the only durable record of
+  the failure it observed). What cannot be written is counted and
+  reported: visible loss, never silent.
 * THE REPORT VIEW is built AFTER every recording of the pass, from
   the registry — so a component's ``effective`` (dependency-aware)
   health reflects the whole pass, not the moment it happened to be
@@ -89,6 +94,9 @@ LOG = logging.getLogger("libzent.overseer")
 #: cancellation recovery), and overflow is counted (the pass report's
 #: ``incidents_deferred_dropped``), never silent
 _RETRY_CAP = 200
+#: bounded budget for the shutdown drain of deferred incidents — the
+#: last writer they see before the database closes
+_DRAIN_BUDGET_S = 2.0
 
 #: the monitored roster: (component_id, kind, dependencies). Boot order
 #: is not dependency order (the registry allows forward references);
@@ -496,26 +504,92 @@ class HealthEvaluator:
         return self._task
 
     async def stop(self, timeout: float = 5.0) -> None:
-        """Bounded teardown: signal, cancel, join. Idempotent; never
-        raises for the worker's own outcome (``asyncio.wait`` reports it
-        without re-raising a cancellation into this caller — the
-        framework's remaining shutdown steps must still run; only the
-        CALLER's own cancellation propagates, naturally, at the join)."""
+        """Bounded teardown: signal, cancel, join — then ONE last
+        bounded attempt to persist the deferred incidents (the
+        database closes after this step, so it is the last writer they
+        will ever see). Idempotent; never raises for the worker's own
+        outcome (``asyncio.wait`` reports it without re-raising a
+        cancellation into this caller — the framework's remaining
+        shutdown steps must still run; only the CALLER's own
+        cancellation propagates, naturally, at the join or the drain,
+        where the rest rejoin the queue)."""
         self._running = False
         task, self._task = self._task, None
-        if task is None:
+        if task is not None:
+            if self._stop_evt is not None:
+                self._stop_evt.set()
+            task.cancel()
+            _done, pending = await asyncio.wait({task}, timeout=max(0.0, float(timeout)))
+            if pending:
+                LOG.warning("overseer evaluator stop join timed out after %.1fs", timeout)
+            elif not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    LOG.warning("overseer evaluator worker failed: %s: %s", type(exc).__name__, exc)
+        await self._drain_deferred()
+
+    async def _drain_deferred(self) -> None:
+        """The final bounded attempt to persist the deferred incidents.
+
+        Runs at shutdown, after the worker joined: every incident gets
+        its write attempt, the budget binds each write. What cannot be
+        written — the store failing, or the budget expiring — is
+        counted (``_retry_dropped``: the queue's overflow counter) and
+        reported (one warning line + one telemetry record — visible
+        loss, never silent). A cancellation of the caller's own
+        shutdown RE-QUEUES the rest instead: the framework stays up,
+        and the next pass retries them (at-least-once).
+        """
+        pending, self._retry = self._retry, []
+        if not pending:
             return
-        if self._stop_evt is not None:
-            self._stop_evt.set()
-        task.cancel()
-        _done, pending = await asyncio.wait({task}, timeout=max(0.0, float(timeout)))
-        if pending:
-            LOG.warning("overseer evaluator stop join timed out after %.1fs", timeout)
-            return
-        if not task.cancelled():
-            exc = task.exception()
-            if exc is not None:
-                LOG.warning("overseer evaluator worker failed: %s: %s", type(exc).__name__, exc)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _DRAIN_BUDGET_S
+        written = 0
+        for index, incident in enumerate(pending):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                self._report_shutdown_loss(pending[index:], "shutdown drain budget expired")
+                return
+            try:
+                entry_dict = incident.as_dict()
+                entry_dict["ts"] = self._clock()
+                await asyncio.wait_for(self._incidents.add(entry_dict), timeout=remaining)
+                written += 1
+            except asyncio.CancelledError:
+                # the CALLER's shutdown was cancelled: the framework
+                # stays up, so the rest rejoin the bounded queue
+                # (at-least-once) and the cancellation propagates
+                self._defer(pending[index:])
+                raise
+            except Exception as exc:
+                # the incident store is failing as it closes: the rest
+                # will not fare better — count them and say so
+                self._report_shutdown_loss(pending[index:], f"{type(exc).__name__}: {exc}")
+                return
+        if written:
+            LOG.info("overseer persisted %d deferred incident(s) at shutdown", written)
+
+    def _report_shutdown_loss(self, incidents: list[Incident], why: str) -> None:
+        """Deferred incidents that will never be written: counted and
+        said aloud — the queue's never-silent contract, kept at the
+        very end of the process."""
+        self._retry_dropped += len(incidents)
+        titles = [incident.title for incident in incidents[:5]]
+        LOG.warning(
+            "overseer deferred incidents dropped at shutdown: %d unwritten (%s): %s%s",
+            len(incidents),
+            why,
+            ", ".join(titles),
+            " ..." if len(incidents) > len(titles) else "",
+        )
+        self._telemetry.record(
+            {
+                "source": "overseer:evaluator",
+                "kind": "incident_retry_dropped",
+                "payload": {"dropped": len(incidents), "why": why, "titles": titles},
+            }
+        )
 
     async def _run(self) -> None:
         """The periodic loop (cooldown-resync shape: bounded wait on the

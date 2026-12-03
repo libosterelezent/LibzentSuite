@@ -114,5 +114,8 @@ Shutdown order
 
 ``Framework.shutdown()`` stops the evaluation worker AFTER the bus tail
 drain (the worker observes the shutdown's own events) and BEFORE log
-persistence; the telemetry drains stop in the persistence block,
-strictly BEFORE the database closes. Every stop is bounded.
+persistence — the worker's stop first makes one bounded attempt to
+persist the deferred incidents (the retry queue's last writer: what
+cannot be written is counted and reported); the telemetry drains stop
+in the persistence block, strictly BEFORE the database closes. Every
+stop is bounded.

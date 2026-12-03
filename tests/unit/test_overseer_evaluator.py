@@ -595,5 +595,62 @@ class FailedObservationTests(EvaluatorCase):
         await evaluator.evaluate()  # observed again, still stalled
         self.assertEqual(len(incidents.entries), 1)  # no clear/re-open flap, no second incident
 
+
+class ShutdownDrainTests(EvaluatorCase):
+    """The reviewer's shutdown case: the retry queue only helps if
+    another evaluation runs — at shutdown none does, and the database
+    closes after the worker stops. stop() makes one final bounded
+    attempt to persist the deferred incidents, and reports whatever it
+    cannot write."""
+
+    async def test_stop_drains_incidents_deferred_by_a_cancelled_pass(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        incidents.script = ["block"]  # the write hangs; the pass is cancelled under it
+        task = asyncio.create_task(evaluator.evaluate())
+        await incidents.blocked.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(incidents.entries, [])  # queued, not written
+        await evaluator.stop()  # no worker was started; stop() is the drain's only chance
+        self.assertEqual([e["title"] for e in incidents.entries], ["account_manager is degraded"])
+
+    async def test_stop_reports_deferred_incidents_the_store_will_not_take(self) -> None:
+        evaluator, incidents, telemetry = self._evaluator()
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        incidents.fail = True  # the outage outlives the framework
+        report = await evaluator.evaluate()
+        self.assertEqual(report["incidents_deferred"], 1)
+        await evaluator.stop()
+        self.assertEqual(incidents.entries, [])  # nothing persisted
+        dropped = [e for e in telemetry.ordinary if e["kind"] == "incident_retry_dropped"]
+        self.assertEqual(len(dropped), 1)  # counted and reported, never silent
+        self.assertEqual(dropped[0]["payload"]["dropped"], 1)
+        self.assertIn("account_manager is degraded", dropped[0]["payload"]["titles"])
+
+    async def test_a_cancelled_drain_requeues_instead_of_losing(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        incidents.script = ["block", "block"]  # the pass's write and the drain's both hang
+        task = asyncio.create_task(evaluator.evaluate())
+        await incidents.blocked.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        incidents.blocked.clear()  # wait for the DRAIN's write, not the pass's
+        stop_task = asyncio.create_task(evaluator.stop())
+        try:
+            await asyncio.wait_for(incidents.blocked.wait(), timeout=2.0)
+        except TimeoutError:
+            self.fail("the shutdown drain never reached its write")
+        stop_task.cancel()  # the CALLER's own shutdown is cancelled
+        with self.assertRaises(asyncio.CancelledError):
+            await stop_task
+        self.assertEqual(incidents.entries, [])
+        self.assertEqual(len(evaluator._retry), 1)  # requeued: the framework lives on
+        await evaluator.evaluate()  # the next pass retries the write
+        self.assertEqual([e["title"] for e in incidents.entries], ["account_manager is degraded"])
+
 if __name__ == "__main__":
     unittest.main()

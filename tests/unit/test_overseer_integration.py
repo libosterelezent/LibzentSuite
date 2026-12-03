@@ -29,6 +29,7 @@ from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
 from libzentsuite.core.overseer.service import Overseer
 from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS
 from libzentsuite.core.overseer.states import HealthState
+from libzentsuite.database.db import Database
 
 
 class _BootedCase(unittest.IsolatedAsyncioTestCase):
@@ -99,6 +100,28 @@ class BootWiringTests(_BootedCase):
         # did — the loop outlived teardown and swept a closed database)
         self.assertIsNone(reconciler._task)
         await fw.shutdown()  # idempotent
+
+    async def test_shutdown_persists_incidents_the_pass_could_not_write(self) -> None:
+        fw = await self._framework()
+        try:
+            async def store_down(entry: dict[str, Any]) -> int:
+                raise RuntimeError("incident store down")
+
+            with (
+                mock.patch.object(fw.overseer.telemetry, "stats", lambda: {"critical_lost": 5}),
+                mock.patch.object(fw.database.incidents, "add", store_down),
+            ):
+                report = await fw.overseer.evaluator.evaluate()
+            self.assertEqual(report["incidents_deferred"], 1)  # queued, not written
+        finally:
+            await fw.shutdown()  # closes the database — the drain must beat it
+        db = Database(str(self.root / "state" / "libzent.db"))
+        await db.connect()
+        try:
+            titles = [row["title"] for row in await db.incidents.recent(10)]
+        finally:
+            await db.close()
+        self.assertIn("database is degraded", titles)
 
 
 class ControlAPIAccessTests(_BootedCase):
