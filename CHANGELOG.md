@@ -158,6 +158,15 @@ nothing can ship until that hold is lifted; see
 - A `wip` label joins the set: work-in-progress PRs (the wave still
   accumulating) take it, and while it is on, the automated review
   rounds are held — CodeRabbit's documented `!wip` exclusion.
+- AGENTS.md §10 (the commit rules) reworked per the owner's new
+  discipline: every wave starts on a freshly created branch from
+  `master` (name confirmed with the owner, remote counterpart created
+  before the work begins), the five-commit batch stays the floor —
+  bug fixes, CI repairs, and review triage accumulate to it, CI
+  failures are fixed at the root cause with a full green local run
+  before the wave ships (no panic pushes landing single commits) —
+  and a single commit that completes the whole wave is not blocked
+  (at most flagged to the owner).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
   1.1.3 -> 1.1.4, httpx 0.28.1 -> 0.29.0, uvicorn 0.54.0 -> 0.55.0,
   with platformdirs and cyclonedx-python-lib riding along in the dev
