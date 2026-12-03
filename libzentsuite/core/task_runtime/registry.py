@@ -1,0 +1,161 @@
+"""TaskRegistry — the core-owned index of plugin task definitions.
+
+The ParserManager precedent (register / duplicate-reject / controlled
+replacement / catalog / resolve), keyed by ``(plugin_id, task_id)``
+like the services pair-keying:
+
+* ownership is STRUCTURAL: a registration names its plugin, and one
+  plugin can never overwrite another's entry (section 5.2);
+* definitions are immutable once registered — replacing means a
+  strictly-higher version under the same key (section 5.4), never a
+  mutation underneath an active execution;
+* plugin unload DEACTIVATES the plugin's entries: resolution fails
+  closed while the entries stay for the reload (section 12.1);
+* resolution with an explicit version succeeds when the registered
+  version is at least the referenced one (the definition evolved
+  forward); a reference NEWER than the registry is a version
+  mismatch the caller must surface, never a silent substitution.
+
+Registration reaches plugins through the services facade
+(``ctx.services.tasks``, phase D); this registry is the core-side
+owner the facade delegates to.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .definitions import TaskDefinition, TaskReference
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+__all__ = ["TaskRegistry", "TaskRegistryError", "VersionMismatch"]
+
+
+class TaskRegistryError(Exception):
+    """A registration or resolution violated the registry contract."""
+
+
+class VersionMismatch(TaskRegistryError):
+    """A reference names a version the registry does not have.
+
+    Raised when the referenced version is NEWER than the registered
+    definition — the caller (persistence recovery, workspace steps)
+    must surface it, not silently run an older contract.
+    """
+
+
+class TaskRegistry:
+    """The ``(plugin_id, task_id)`` index of registered definitions."""
+
+    def __init__(self) -> None:
+        self._definitions: dict[tuple[str, str], TaskDefinition] = {}
+        #: plugins whose entries fail closed (unloaded). The entries
+        #: stay: a reload re-registers over them.
+        self._inactive: set[str] = set()
+
+    def register(self, definition: TaskDefinition) -> None:
+        """Register one definition under its key.
+
+        A duplicate id within the plugin is rejected — ids are
+        forever, names drift. Replacing a definition is
+        :meth:`replace` (a strictly-higher version). Registering for
+        a deactivated plugin re-activates it (the reload path).
+        """
+        if not isinstance(definition, TaskDefinition):
+            raise TaskRegistryError(
+                f"register expects a TaskDefinition, got {type(definition).__name__}"
+            )
+        key = (definition.plugin_id, definition.id)
+        existing = self._definitions.get(key)
+        if existing is not None and definition.plugin_id not in self._inactive:
+            raise TaskRegistryError(
+                f"task {definition.id!r} is already registered for plugin"
+                f" {definition.plugin_id!r} (version {existing.version});"
+                " replacing requires a strictly-higher version"
+            )
+        self._definitions[key] = definition
+        self._inactive.discard(definition.plugin_id)
+
+    def replace(self, definition: TaskDefinition) -> TaskDefinition:
+        """Controlled replacement (section 5.4): the new version must
+        be strictly higher; returns the retired definition."""
+        if not isinstance(definition, TaskDefinition):
+            raise TaskRegistryError(
+                f"replace expects a TaskDefinition, got {type(definition).__name__}"
+            )
+        key = (definition.plugin_id, definition.id)
+        existing = self._definitions.get(key)
+        if existing is None:
+            raise TaskRegistryError(
+                f"cannot replace {definition.id!r} for plugin {definition.plugin_id!r}:"
+                " not registered"
+            )
+        if definition.version <= existing.version:
+            raise TaskRegistryError(
+                f"replacement version must be strictly higher than"
+                f" {existing.version}, got {definition.version}"
+            )
+        self._definitions[key] = definition
+        return existing
+
+    def resolve(
+        self, plugin_id: str, task_id: str, *, version: int | None = None
+    ) -> TaskDefinition:
+        """Resolve the definition for a key; fail closed when unknown
+        or deactivated. An explicit ``version`` (a persisted reference)
+        resolves to the current definition when it is at least that
+        version; a newer reference raises :class:`VersionMismatch`."""
+        key = (plugin_id, task_id)
+        definition = self._definitions.get(key)
+        if definition is None:
+            raise TaskRegistryError(f"no task definition for {plugin_id!r}/{task_id!r}")
+        if plugin_id in self._inactive:
+            raise TaskRegistryError(
+                f"plugin {plugin_id!r} is unloaded: task {task_id!r} resolves closed"
+            )
+        if version is not None and version > definition.version:
+            raise VersionMismatch(
+                f"reference {plugin_id!r}/{task_id!r} v{version} is newer than the"
+                f" registered definition (v{definition.version})"
+            )
+        return definition
+
+    def resolve_reference(self, reference: TaskReference) -> TaskDefinition:
+        """Resolve a :class:`TaskReference` (the persisted shape)."""
+        return self.resolve(reference.plugin_id, reference.task_id, version=reference.version)
+
+    def unregister(self, plugin_id: str, task_id: str) -> TaskDefinition:
+        """Remove one definition outright (retiring a task). Fails
+        closed when absent; deactivated entries can be unregistered."""
+        key = (plugin_id, task_id)
+        definition = self._definitions.pop(key, None)
+        if definition is None:
+            raise TaskRegistryError(f"no task definition for {plugin_id!r}/{task_id!r}")
+        return definition
+
+    def deactivate_plugin(self, plugin_id: str) -> tuple[TaskDefinition, ...]:
+        """Unload path (section 12.1): the plugin's entries stay but
+        resolve closed until the plugin registers again."""
+        retired = tuple(d for d in self._definitions.values() if d.plugin_id == plugin_id)
+        if retired:
+            self._inactive.add(plugin_id)
+        return retired
+
+    def list(self, plugin_id: str | None = None) -> tuple[TaskDefinition, ...]:
+        """Active definitions, id-sorted; per plugin when given."""
+        entries = [
+            d
+            for d in self._definitions.values()
+            if d.plugin_id not in self._inactive and (plugin_id is None or d.plugin_id == plugin_id)
+        ]
+        return tuple(sorted(entries, key=lambda d: (d.plugin_id, d.id)))
+
+    def __len__(self) -> int:
+        """Active definition count."""
+        return len(self.list())
+
+    def __iter__(self) -> Iterator[TaskDefinition]:
+        """Iterate the active definitions (id-sorted)."""
+        return iter(self.list())

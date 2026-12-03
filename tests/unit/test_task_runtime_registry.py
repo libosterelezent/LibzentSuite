@@ -1,0 +1,236 @@
+"""Task Runtime phase-B tests: the definition contract and the registry.
+
+Deterministic and offline — plain fakes for callables, no real
+plugins, no database, no event loop beyond what unittest needs. The
+§19 registry plan from the design contract: register, resolve,
+duplicate rejection, cross-plugin ownership, replacement and version
+transitions, unload deactivation, fail-closed resolution.
+"""
+
+from __future__ import annotations
+
+import unittest
+from typing import Any
+
+from libzentsuite.core.task_runtime.definitions import (
+    TaskDefinition,
+    TaskExecutionPolicy,
+    TaskReference,
+)
+from libzentsuite.core.task_runtime.registry import (
+    TaskRegistry,
+    TaskRegistryError,
+    VersionMismatch,
+)
+
+
+async def _collect(_ctx: Any, _payload: Any) -> Any:
+    """A stand-in plugin callable."""
+    return None
+
+
+def _definition(
+    plugin_id: str = "example_plugin",
+    task_id: str = "collect_data",
+    version: int = 1,
+    **overrides: Any,
+) -> TaskDefinition:
+    """The canonical write-side entry."""
+    return TaskDefinition(
+        id=task_id,
+        name=overrides.pop("name", "Collect Data"),
+        callable=overrides.pop("callable", _collect),
+        plugin_id=plugin_id,
+        version=version,
+        **overrides,
+    )
+
+
+class TaskDefinitionTests(unittest.TestCase):
+    """The dataclass validates its own contract at construction."""
+
+    def test_the_canonical_shape_round_trips(self) -> None:
+        d = _definition()
+        self.assertEqual((d.plugin_id, d.id), ("example_plugin", "collect_data"))
+        self.assertEqual(d.version, 1)
+        self.assertIs(d.callable, _collect)
+        self.assertEqual(
+            d.reference,
+            TaskReference(plugin_id="example_plugin", task_id="collect_data", version=1),
+        )
+
+    def test_reference_key_is_the_resolvable_identity(self) -> None:
+        self.assertEqual(
+            TaskReference(plugin_id="p", task_id="t", version=3).key,
+            ("p", "t"),
+        )
+
+    def test_ids_reject_whitespace_and_emptiness(self) -> None:
+        for bad in ("", "  ", "has space", "tab\tid"):
+            with self.subTest(id=bad):
+                with self.assertRaises(ValueError):
+                    _definition(task_id=bad)
+                with self.assertRaises(ValueError):
+                    _definition(plugin_id=bad)
+
+    def test_name_must_be_a_non_empty_display_string(self) -> None:
+        with self.assertRaises(ValueError):
+            _definition(name="   ")
+
+    def test_version_must_be_positive(self) -> None:
+        with self.assertRaises(ValueError):
+            _definition(version=0)
+
+    def test_the_callable_must_be_callable(self) -> None:
+        with self.assertRaises(ValueError):
+            _definition(callable="not callable")  # type: ignore[arg-type]
+
+
+class TaskPolicyTests(unittest.TestCase):
+    """TaskExecutionPolicy validates its declared constraints."""
+
+    def test_defaults_are_the_contract_defaults(self) -> None:
+        p = TaskExecutionPolicy()
+        self.assertEqual(
+            (p.priority, p.max_concurrency, p.concurrency_scope, p.timeout, p.requires_account),
+            (0, None, "definition", None, True),
+        )
+
+    def test_concurrency_bounds_validate(self) -> None:
+        with self.assertRaises(ValueError):
+            TaskExecutionPolicy(max_concurrency=0)
+        with self.assertRaises(ValueError):
+            TaskExecutionPolicy(concurrency_scope="global")
+        with self.assertRaises(ValueError):
+            TaskExecutionPolicy(timeout=0)
+
+    def test_valid_bounds_construct(self) -> None:
+        p = TaskExecutionPolicy(max_concurrency=3, concurrency_scope="account", timeout=30.0)
+        self.assertEqual((p.max_concurrency, p.concurrency_scope, p.timeout), (3, "account", 30.0))
+
+
+class RegistryRegistrationTests(unittest.TestCase):
+    def _registry(self, *definitions: TaskDefinition) -> TaskRegistry:
+        registry = TaskRegistry()
+        for d in definitions:
+            registry.register(d)
+        return registry
+
+    def test_register_and_resolve_round_trip(self) -> None:
+        d = _definition()
+        registry = self._registry(d)
+        self.assertIs(registry.resolve("example_plugin", "collect_data"), d)
+        self.assertEqual(len(registry), 1)
+
+    def test_duplicate_id_within_one_plugin_is_rejected(self) -> None:
+        registry = self._registry(_definition())
+        with self.assertRaises(TaskRegistryError) as ctx:
+            registry.register(_definition(name="A Second Collect"))
+        self.assertIn("already registered", str(ctx.exception))
+
+    def test_the_same_task_id_in_different_plugins_coexists(self) -> None:
+        a = _definition(plugin_id="plugin_a")
+        b = _definition(plugin_id="plugin_b")
+        registry = self._registry(a, b)
+        self.assertIs(registry.resolve("plugin_a", "collect_data"), a)
+        self.assertIs(registry.resolve("plugin_b", "collect_data"), b)
+
+    def test_registering_the_wrong_type_is_rejected(self) -> None:
+        registry = TaskRegistry()
+        with self.assertRaises(TaskRegistryError):
+            registry.register("not a definition")  # type: ignore[arg-type]
+
+    def test_unknown_resolution_fails_closed(self) -> None:
+        registry = TaskRegistry()
+        with self.assertRaises(TaskRegistryError):
+            registry.resolve("example_plugin", "collect_data")
+
+    def test_unregister_removes_and_returns(self) -> None:
+        d = _definition()
+        registry = self._registry(d)
+        retired = registry.unregister("example_plugin", "collect_data")
+        self.assertIs(retired, d)
+        with self.assertRaises(TaskRegistryError):
+            registry.resolve("example_plugin", "collect_data")
+
+
+class RegistryReplacementTests(unittest.TestCase):
+    def test_replacement_requires_a_strictly_higher_version(self) -> None:
+        registry = TaskRegistry()
+        registry.register(_definition())
+        with self.assertRaises(TaskRegistryError):
+            registry.register(_definition(name="Replaced", version=1))  # same version
+        with self.assertRaises(TaskRegistryError) as ctx:
+            registry.replace(_definition(name="Replaced", version=1))  # same version
+        self.assertIn("strictly higher", str(ctx.exception))
+
+    def test_replacement_returns_the_retired_definition(self) -> None:
+        v1 = _definition()
+        registry = TaskRegistry()
+        registry.register(v1)
+        v2 = _definition(version=2, callable=lambda ctx, payload: None)  # type: ignore[arg-type,return-value]
+        retired = registry.replace(v2)
+        self.assertIs(retired, v1)
+        self.assertIs(registry.resolve("example_plugin", "collect_data"), v2)
+
+    def test_replacing_an_unregistered_definition_is_rejected(self) -> None:
+        registry = TaskRegistry()
+        with self.assertRaises(TaskRegistryError):
+            registry.replace(_definition())
+
+
+class RegistryResolutionTests(unittest.TestCase):
+    def test_a_persisted_reference_resolves_to_the_current_definition(self) -> None:
+        v2 = _definition(version=2)
+        registry = TaskRegistry()
+        registry.register(_definition())  # v1
+        registry.replace(v2)
+        stored = TaskReference(plugin_id="example_plugin", task_id="collect_data", version=1)
+        self.assertIs(registry.resolve_reference(stored), v2)
+
+    def test_a_reference_newer_than_the_registry_is_a_mismatch(self) -> None:
+        registry = TaskRegistry()
+        registry.register(_definition())
+        stored = TaskReference(plugin_id="example_plugin", task_id="collect_data", version=2)
+        with self.assertRaises(VersionMismatch):
+            registry.resolve_reference(stored)
+
+
+class RegistryLifecycleTests(unittest.TestCase):
+    def test_deactivated_plugin_resolves_closed(self) -> None:
+        registry = TaskRegistry()
+        registry.register(_definition())
+        registry.deactivate_plugin("example_plugin")
+        with self.assertRaises(TaskRegistryError) as ctx:
+            registry.resolve("example_plugin", "collect_data")
+        self.assertIn("unloaded", str(ctx.exception))
+        self.assertEqual(len(registry), 0)  # not listed while inactive
+        self.assertEqual(registry.list("example_plugin"), ())
+
+    def test_reregistering_reactivates_the_plugin(self) -> None:
+        registry = TaskRegistry()
+        registry.register(_definition())
+        registry.deactivate_plugin("example_plugin")
+        reloaded = _definition(name="Reloaded")  # the reload path
+        registry.register(reloaded)  # overwrites the stale entry, reactivates
+        self.assertIs(registry.resolve("example_plugin", "collect_data"), reloaded)
+
+    def test_deactivation_keeps_entries_for_the_return_value(self) -> None:
+        d = _definition()
+        registry = TaskRegistry()
+        registry.register(d)
+        retired = registry.deactivate_plugin("example_plugin")
+        self.assertEqual(retired, (d,))
+
+    def test_list_is_id_sorted_across_plugins(self) -> None:
+        a = _definition(plugin_id="plugin_b", task_id="b_task")
+        b = _definition(plugin_id="plugin_a", task_id="a_task")
+        registry = TaskRegistry()
+        registry.register(a)
+        registry.register(b)
+        self.assertEqual(registry.list(), (b, a))  # (plugin_a, a_task) sorts first
+        self.assertEqual(registry.list("plugin_b"), (a,))
+
+
+if __name__ == "__main__":
+    unittest.main()
