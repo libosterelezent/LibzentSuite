@@ -461,6 +461,32 @@ class ServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(overseer.telemetry.active)
         self.assertFalse(overseer._telemetry_started)  # flipped once the drain RETURNED
 
+    async def test_aclose_stops_telemetry_even_when_the_worker_step_is_cancelled(self) -> None:
+        """The reviewer's rollback finding: aclose() ran stop_telemetry()
+        only after stop_worker() returned normally — a cancellation at
+        the drain propagated past the telemetry teardown, leaving the
+        lanes armed under a closing database."""
+        overseer, _database, _ = self._overseer()
+        await overseer.start_persistence()
+        self.assertTrue(overseer._telemetry_started)
+        entered = asyncio.Event()
+
+        async def hung_worker_stop() -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        with mock.patch.object(overseer, "stop_worker", hung_worker_stop):
+            task = asyncio.create_task(overseer.aclose())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+            except TimeoutError:
+                self.fail("aclose never reached the worker step")
+            task.cancel()  # the rollback task itself is cancelled
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertFalse(overseer.telemetry.active)  # the lanes stopped anyway
+        self.assertFalse(overseer._telemetry_started)
+
 
 if __name__ == "__main__":
     unittest.main()

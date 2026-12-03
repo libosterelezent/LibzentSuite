@@ -172,9 +172,14 @@ class Overseer:
 
     async def aclose(self) -> None:
         """Full teardown (the build-rollback cleanups entry): worker,
-        bus consumption, then telemetry — bounded, idempotent."""
-        await self.stop_worker()
-        await self.stop_telemetry()
+        bus consumption, then telemetry — bounded, idempotent. The
+        telemetry teardown runs even when the worker step is
+        interrupted: a cancelled rollback must not leave the lanes
+        armed under a closing database (V3 review round, 2026-12-03)."""
+        try:
+            await self.stop_worker()
+        finally:
+            await self.stop_telemetry()
 
     # ----------------------------------------------------------- surfaces
     async def status(self) -> dict[str, Any]:
