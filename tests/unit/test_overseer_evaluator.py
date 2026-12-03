@@ -517,20 +517,37 @@ class ReviewRoundTwoTests(EvaluatorCase):
         self.assertEqual(third["components"]["bus"]["health"], "degraded")
         self.assertIn("bus is degraded", [e["title"] for e in incidents.entries])
 
-    async def test_retry_overflow_is_counted_in_the_report(self) -> None:
+    async def test_a_full_queue_still_attempts_the_pass_own_incidents(self) -> None:
+        """The follow-up round: storage recovers with the retry queue
+        full — the pass's OWN incidents still get their write attempt;
+        the cap binds the re-queue, never the entry side."""
         evaluator, incidents, _ = self._evaluator()
         evaluator._retry[:] = [
             Incident(severity=IncidentSeverity.LOW, category="health", title=f"deferred {n}")
             for n in range(_RETRY_CAP)
-        ]  # a full queue: earlier passes' write failures
+        ]
         evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
         report = await evaluator.evaluate()
-        # the queue was full when this pass's incident arrived: the older
-        # entries keep their place (and land), the newcomer is dropped
-        self.assertEqual(len(incidents.entries), _RETRY_CAP)
-        self.assertNotIn("account_manager is degraded", [e["title"] for e in incidents.entries])
-        self.assertEqual(report["incidents_deferred"], 0)
-        self.assertEqual(report["incidents_deferred_dropped"], 1)  # counted, never silent
+        self.assertEqual(len(incidents.entries), _RETRY_CAP + 1)  # the backlog AND the newcomer
+        self.assertIn("account_manager is degraded", [e["title"] for e in incidents.entries])
+        self.assertEqual(report["incidents_deferred_dropped"], 0)  # nothing dropped unattempted
+
+    async def test_the_cap_binds_the_requeued_writes(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator._retry[:] = [
+            Incident(severity=IncidentSeverity.LOW, category="health", title=f"deferred {n}")
+            for n in range(_RETRY_CAP)
+        ]
+        evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
+        incidents.fail = True  # the outage continues: every write fails
+        report = await evaluator.evaluate()
+        # every pending write was ATTEMPTED, the newcomer included...
+        self.assertEqual(report["incidents_deferred"], _RETRY_CAP + 1)
+        # ...then the bound trims the re-queue: the oldest keep their
+        # place, the NEWEST (this pass's) is dropped and counted
+        self.assertEqual(report["incidents_deferred_dropped"], 1)
+        self.assertEqual(len(evaluator._retry), _RETRY_CAP)
+        self.assertEqual(incidents.entries, [])
 
 
 class FailedObservationTests(EvaluatorCase):

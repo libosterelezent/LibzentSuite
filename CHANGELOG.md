@@ -224,7 +224,10 @@ nothing can ship until that hold is lifted; see
   assessing zero plugins into a fake recovery, a failed observation
   keeps its stall conditions (no clear-and-reopen flap), and the
   retry queue's overflow is reported (``incidents_deferred_dropped``)
-  instead of counted where nothing read it; the telemetry teardown
+  instead of counted where nothing read it — and the bound binds
+  re-queued writes only, so a pass's own incidents are always attempted
+  (a full queue no longer swallows the newcomer once storage recovers);
+  the telemetry teardown
   owns its lanes (the armed flag flips only once the drain returns —
   a racing second call cleared the critical queue under the drain and
   raised IndexError out of shutdown; a cancelled stop still stops the

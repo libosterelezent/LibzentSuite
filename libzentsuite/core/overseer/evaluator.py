@@ -19,7 +19,9 @@ stalled operations. Deliberately simple, deliberately isolated:
   queue's ownership before the pass's next await, and counter
   baselines advance only with the recording — a cancelled pass
   (shutdown mid-review, a cancelled boot pass) costs neither an
-  opened incident nor a window of counters.
+  opened incident nor a window of counters. Every incident is
+  ATTEMPTED in the pass that opens it; the retry bound trims only
+  unwritable backlog (see ``_RETRY_CAP``).
 * THE REPORT VIEW is built AFTER every recording of the pass, from
   the registry — so a component's ``effective`` (dependency-aware)
   health reflects the whole pass, not the moment it happened to be
@@ -80,10 +82,12 @@ __all__ = ["MONITORED_COMPONENTS", "HealthEvaluator"]
 
 LOG = logging.getLogger("libzent.overseer")
 
-#: bound on deferred incidents awaiting a persistence retry — a long
-#: storage outage must not grow the queue without limit; overflow is
-#: counted (the pass report's ``incidents_deferred_dropped``), never
-#: silent
+#: bound on re-queued incident writes — a long storage outage must not
+#: grow the queue without limit. A pass's OWN incidents join uncapped
+#: (each is attempted at once, and a pass opens at most one incident
+#: per component); the bound trims the re-queue (failed writes,
+#: cancellation recovery), and overflow is counted (the pass report's
+#: ``incidents_deferred_dropped``), never silent
 _RETRY_CAP = 200
 
 #: the monitored roster: (component_id, kind, dependencies). Boot order
@@ -256,8 +260,10 @@ class HealthEvaluator:
         # ownership passes to the retry queue BEFORE the pass's next
         # await (the security review): the registry already transitioned,
         # so a same-state observation never re-opens these — the queue is
-        # the only place a cancelled pass can still find them
-        self._defer(opened)
+        # the only place a cancelled pass can still find them. UNCAPPED
+        # on the way in: every incident gets its write attempt in the
+        # loop below — the bound trims what could not be written
+        self._retry.extend(opened)
         if self._security_review is not None:
             try:
                 report["security_findings"] = await self._security_review()
@@ -397,12 +403,12 @@ class HealthEvaluator:
             )
 
     def _defer(self, incidents: list[Incident]) -> None:
-        """Hand unpersisted incidents to the next pass, oldest first.
-
-        The ONE owner of everything not yet written: a pass's own
-        incidents, the writes that failed in it, and what a
-        cancellation left in flight all queue here. Bounded by
-        ``_RETRY_CAP`` — overflow is counted, never silent.
+        """Hand unfinished incident writes to the next pass, oldest
+        first, BOUNDED (``_RETRY_CAP``) — overflow is counted, never
+        silent. Failures in this pass and what a cancellation left in
+        flight queue here; the pass's OWN incidents join the queue
+        uncapped instead (see ``evaluate``): each is attempted before
+        any bound applies.
         """
         room = max(0, _RETRY_CAP - len(self._retry))
         self._retry.extend(incidents[:room])
