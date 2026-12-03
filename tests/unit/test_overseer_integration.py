@@ -24,6 +24,7 @@ from typing import Any
 from unittest import mock
 
 from libzentsuite.core.bootstrap import Framework, build
+from libzentsuite.core.errors import DatabaseError
 from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
 from libzentsuite.core.overseer.service import Overseer
 from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS
@@ -203,6 +204,23 @@ class ControlAPIAccessTests(_BootedCase):
                 line = (await fw.api.status())["overseer"]
             self.assertIsNone(line["incidents_open"])  # unknown, never a measured-looking 0
             self.assertIn(line["health"], {"healthy", "degraded"})  # the rest of the line holds
+        finally:
+            await fw.shutdown()
+
+    async def test_a_refused_incident_mutation_leaves_no_completion_audit_row(self) -> None:
+        fw = await self._framework()
+        try:
+            with self.assertRaises(DatabaseError):
+                await fw.api.overseer_incident_ack(999999, surface="cli")  # unknown id
+            with mock.patch.object(fw.api, "_overseer", None):
+                with self.assertRaises(RuntimeError):
+                    await fw.api.overseer_incident_resolve(1, surface="cli")  # unwired
+            await fw.audit.stop_persistence()  # flush the queued audit rows
+            actions = {r.get("action") for r in await fw.api.audit_tail(50)}
+            # audited AFTER the delegation: a refused mutation leaves no
+            # completion row (the adjacent mutation verbs' convention)
+            self.assertNotIn("mgmt:overseer-incident-ack", actions)
+            self.assertNotIn("mgmt:overseer-incident-resolve", actions)
         finally:
             await fw.shutdown()
 

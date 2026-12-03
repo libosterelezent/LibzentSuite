@@ -2199,28 +2199,33 @@ class ControlAPI:
     ) -> dict[str, Any]:
         """Acknowledge one incident (idempotent on the acknowledged
         state). ``surface`` rides the management audit row so the trail
-        names WHO acknowledged, not just that it happened."""
+        names WHO acknowledged, not just that it happened. Audited after
+        the delegation: a refused mutation leaves no completion row (the
+        adjacent mutation verbs' convention)."""
+        out = await self._require_overseer().incident_ack(
+            incident_id, actor=surface or "api", note=note
+        )
         self._audit_mgmt(
             "system", "mgmt:overseer-incident-ack", surface=surface, extra=f"incident={incident_id}"
         )
-        return await self._require_overseer().incident_ack(
-            incident_id, actor=surface or "api", note=note
-        )
+        return out
 
     async def overseer_incident_resolve(
         self, incident_id: int, *, surface: str = "api", note: str = ""
     ) -> dict[str, Any]:
         """Resolve one incident (idempotent; ``note`` records HOW).
-        Audited with the calling surface for attribution."""
+        Audited with the calling surface for attribution — after the
+        delegation lands, like every mutation verb."""
+        out = await self._require_overseer().incident_resolve(
+            incident_id, actor=surface or "api", note=note
+        )
         self._audit_mgmt(
             "system",
             "mgmt:overseer-incident-resolve",
             surface=surface,
             extra=f"incident={incident_id}",
         )
-        return await self._require_overseer().incident_resolve(
-            incident_id, actor=surface or "api", note=note
-        )
+        return out
 
     # ------------------------------------------------------- mgmt audit trail
     def _audit_mgmt(self, account: str, action: str, surface: str = "", extra: str = "") -> None:
