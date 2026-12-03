@@ -1,7 +1,7 @@
 ---
 id: control-api-facade
 paths:
-  - "core/api.py"
+  - "libzentsuite/core/api.py"
 ---
 
 ControlAPI is the ONE application facade — new shared behavior extends

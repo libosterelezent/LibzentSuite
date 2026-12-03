@@ -1,7 +1,7 @@
 ---
 id: repositories-sql
 paths:
-  - "database/repositories/**"
+  - "libzentsuite/database/repositories/**"
 ---
 
 All SQL stays in repositories; values always parameter-bound. The

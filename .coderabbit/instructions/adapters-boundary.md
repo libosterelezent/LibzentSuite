@@ -1,7 +1,7 @@
 ---
 id: adapters-boundary
 paths:
-  - "adapters/**"
+  - "libzentsuite/adapters/**"
 ---
 
 Plugins never see adapter types — the boundary is the DTO layer and the

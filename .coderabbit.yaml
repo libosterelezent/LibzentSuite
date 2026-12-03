@@ -52,8 +52,9 @@ reviews:
       # the architecture contracts (docs/architecture/*.rst)
       enabled: true
       filePatterns:
-        - "AGENTS.md"
-        - "docs/architecture/*.rst"
+        - "AGENTS.md" # repo root: applies to the whole tree
+        - files: "docs/architecture/*.rst" # the contracts, applied to the source they govern
+          applyTo: "libzentsuite/**"
     status:
       progress_updates: true
       fail_on_error: false

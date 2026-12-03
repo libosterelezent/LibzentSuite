@@ -1,7 +1,7 @@
 ---
 id: schema-migrations
 paths:
-  - "database/schema.py"
+  - "libzentsuite/database/schema.py"
 ---
 
 Migrations are append-only, numbered, and run inside the guarded
