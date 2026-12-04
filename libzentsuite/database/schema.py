@@ -1017,6 +1017,67 @@ MIGRATIONS: list[tuple[int, str, str]] = [
             ON task_executions(state, created_at DESC, id DESC);
         """,
     ),
+    (
+        21,
+        "task schedules: the recurrence state and the occurrence identity",
+        """
+        -- TASK RUNNER SCHEDULES (docs/plans/
+        -- task-runner-integration-addendum.md §9.1): execution rows
+        -- record what happened; schedule rows describe what is
+        -- INTENDED next — whether a schedule is paused or cancelled,
+        -- its next run time, its mode, its failure policy, and
+        -- whether a rejection retry is pending. The recurrence,
+        -- payload, and retry policy ride bounded JSON (the v19 trail
+        -- discipline). ALL datetimes are UTC ISO-8601 strings (§3.2:
+        -- UTC for persisted schedule state — monotonic time never
+        -- persists), comparing correctly lexicographically in the
+        -- uniform format the runtime's one writer keeps.
+        -- REVISION: every persisted write carries it (optimistic
+        -- concurrency, §9.4) — the WHERE matches only the expected
+        -- revision and a stale write refuses instead of clobbering.
+        CREATE TABLE IF NOT EXISTS task_schedules (
+            schedule_id            TEXT PRIMARY KEY,
+            plugin_id              TEXT NOT NULL,
+            task_id                TEXT NOT NULL,
+            definition_version     INTEGER NOT NULL,
+            account_id             TEXT,
+            payload_json           TEXT NOT NULL,
+            recurrence_json        TEXT NOT NULL,
+            retry_policy_json      TEXT,
+            state                  TEXT NOT NULL,
+            created_at             TEXT NOT NULL,
+            updated_at             TEXT NOT NULL,
+            next_run_at            TEXT,
+            last_scheduled_at      TEXT,
+            last_dispatched_at     TEXT,
+            occurrence_count       INTEGER NOT NULL DEFAULT 0,
+            consecutive_rejections INTEGER NOT NULL DEFAULT 0,
+            last_execution_id      TEXT,
+            last_outcome_state     TEXT,
+            last_rejection_reason  TEXT,
+            last_error             TEXT,
+            revision               INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_schedules_due
+            ON task_schedules(state, next_run_at);
+        CREATE INDEX IF NOT EXISTS idx_task_schedules_plugin
+            ON task_schedules(plugin_id, state);
+        CREATE INDEX IF NOT EXISTS idx_task_schedules_account
+            ON task_schedules(account_id, state);
+        -- The occurrence identity on the execution trail: each
+        -- dispatched occurrence records which schedule and which
+        -- occurrence number it is. The UNIQUE index is the
+        -- DUPLICATE-DISPATCH GUARD (§9.4: at-least-once dispatch with
+        -- duplicate prevention at the runtime boundary) — recovery
+        -- cannot create a second execution for one occurrence.
+        -- Existing rows carry NULLs, which never collide in a SQLite
+        -- unique index.
+        ALTER TABLE task_executions ADD COLUMN schedule_id TEXT;
+        ALTER TABLE task_executions ADD COLUMN occurrence_number INTEGER;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_task_executions_occurrence
+            ON task_executions(schedule_id, occurrence_number);
+        """,
+    ),
 ]
 
 
