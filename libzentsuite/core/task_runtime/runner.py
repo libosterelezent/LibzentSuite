@@ -66,6 +66,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
 from .context import CancellationToken, TaskCancelledError, TaskContext
+from .definitions import TaskReference
 from .events import (
     TaskExecutionCancelled,
     TaskExecutionFailed,
@@ -86,6 +87,14 @@ from .execution import (
 )
 from .persistence import ExecutionPersistenceCommand
 from .registry import TaskRegistry, TaskRegistryError
+from .schedules import (
+    Recurrence,
+    ScheduleOperationResult,
+    ScheduleSubmission,
+    TaskSchedule,
+    TaskScheduleState,
+)
+from .scheduling import TaskScheduler
 
 if TYPE_CHECKING:
     from typing import Any, TypedDict
@@ -266,6 +275,7 @@ class TaskRunner:
         max_per_plugin: int | None = None,
         max_per_account: int | None = None,
         persistence: TaskExecutionPersistence | None = None,
+        schedule_repository: Any = None,
     ) -> None:
         if int(max_running) < 1:
             raise ValueError(f"max_running must be >= 1, got {max_running!r}")
@@ -293,6 +303,11 @@ class TaskRunner:
         # — a reverted declaration must wake its parked entries
         # without waiting for a dispatch to notice)
         self._registry.observe(self._reconcile_buckets)
+        #: the recurrence engine (sections 3-8): a TIMING authority
+        #: feeding this runner — never a second execution authority.
+        #: With no schedule repository it runs in memory (unwired
+        #: stacks and deterministic tests stay light).
+        self._scheduler = TaskScheduler(self, registry, repository=schedule_repository)
 
     async def submit(
         self,
@@ -305,6 +320,8 @@ class TaskRunner:
         correlation_id: str | None = None,
         idempotency_key: str | None = None,
         retry_policy: RetryPolicy | None = None,
+        schedule_id: str | None = None,
+        occurrence_number: int | None = None,
     ) -> TaskSubmission:
         """Submit one request; the answer is ADMISSION, never the output (7.4).
 
@@ -368,7 +385,14 @@ class TaskRunner:
             if not self._persistence.healthy:
                 return self._reject(record, "persistence is unhealthy: submissions are fail-closed")
             try:
-                await self._persistence.create(self._trail_entry(record, definition))
+                await self._persistence.create(
+                    self._trail_entry(
+                        record,
+                        definition,
+                        schedule_id=schedule_id,
+                        occurrence_number=occurrence_number,
+                    )
+                )
             except Exception as exc:
                 LOG.exception("durable acceptance failed for %s", record.execution_id)
                 return self._reject(record, f"persistence refused the execution: {exc}")
@@ -385,9 +409,19 @@ class TaskRunner:
             status=TaskExecutionState.QUEUED,
         )
 
-    def _trail_entry(self, record: _Execution, definition: TaskDefinition) -> dict[str, Any]:
+    def _trail_entry(
+        self,
+        record: _Execution,
+        definition: TaskDefinition,
+        *,
+        schedule_id: str | None = None,
+        occurrence_number: int | None = None,
+    ) -> dict[str, Any]:
         """The repository's create() entry for one accepted execution
-        (the durable acceptance write, 13.2's shape)."""
+        (the durable acceptance write, 13.2's shape). The occurrence
+        identity rides the schedule's dispatches: NULL for manual
+        submissions, the (schedule_id, occurrence_number) pair for
+        scheduled ones — the duplicate-dispatch guard (9.5)."""
         return {
             "id": record.execution_id,
             "plugin_id": record.request.plugin_id,
@@ -401,6 +435,8 @@ class TaskRunner:
             "requested_by": record.request.requested_by,
             "idempotency_key": record.request.idempotency_key,
             "created_at": time.time(),
+            "schedule_id": schedule_id,
+            "occurrence_number": occurrence_number,
         }
 
     def get_status(self, execution_id: str) -> TaskExecutionState:
@@ -467,6 +503,87 @@ class TaskRunner:
             raise RuntimeError(f"execution {execution_id!r} completed without an outcome")
         return outcome
 
+    def schedule(
+        self,
+        plugin_id: str,
+        task_id: str,
+        *,
+        payload: Mapping[str, Any],
+        recurrence: Recurrence,
+        account_id: str | None = None,
+        retry_policy: RetryPolicy | None = None,
+        schedule_id: str | None = None,
+    ) -> ScheduleSubmission:
+        """Create one recurring schedule (the addendum's section 4).
+
+        The definition resolves NOW and the reference pins its
+        version (3.1): a later replacement never silently changes a
+        live schedule's behavior (8.2 — the mismatch BLOCKS). The
+        definition must declare ``recurrence_allowed`` (2.2:
+        scheduling is a capability, off by default). Rejections ride
+        the ScheduleSubmission response, the TaskSubmission pattern.
+        """
+        try:
+            definition = self._registry.resolve(plugin_id, task_id)
+        except TaskRegistryError as exc:
+            return ScheduleSubmission(
+                accepted=False,
+                schedule_id=None,
+                state=None,
+                next_run_at=None,
+                rejection_reason=str(exc),
+            )
+        if not definition.recurrence_allowed:
+            return ScheduleSubmission(
+                accepted=False,
+                schedule_id=None,
+                state=None,
+                next_run_at=None,
+                rejection_reason=(
+                    f"task {task_id!r} does not permit recurrence (recurrence_allowed=False)"
+                ),
+            )
+        reference = TaskReference(plugin_id=plugin_id, task_id=task_id, version=definition.version)
+        return self._scheduler.schedule(
+            reference,
+            payload=dict(payload),
+            recurrence=recurrence,
+            retry_policy=retry_policy,
+            schedule_id=schedule_id,
+            account_id=account_id,
+        )
+
+    def cancel_schedule(
+        self, schedule_id: str, *, cancel_running: bool = False
+    ) -> ScheduleOperationResult:
+        """Cancel one schedule (section 6.3); delegates to the engine."""
+        return self._scheduler.cancel_schedule(schedule_id, cancel_running=cancel_running)
+
+    def pause_schedule(self, schedule_id: str) -> ScheduleOperationResult:
+        """Pause one schedule; delegates to the engine."""
+        return self._scheduler.pause_schedule(schedule_id)
+
+    def resume_schedule(self, schedule_id: str) -> ScheduleOperationResult:
+        """Resume one schedule (PAUSED or BLOCKED — 6.3's explicit
+        operator action, the rejection counter resets)."""
+        return self._scheduler.resume_schedule(schedule_id)
+
+    def get_schedule(self, schedule_id: str) -> TaskSchedule | None:
+        """One schedule's frozen snapshot, or None."""
+        return self._scheduler.get_schedule(schedule_id)
+
+    def list_schedules(
+        self,
+        *,
+        plugin_id: str | None = None,
+        account_id: str | None = None,
+        state: TaskScheduleState | None = None,
+    ) -> tuple[TaskSchedule, ...]:
+        """The live schedules' snapshots, filtered."""
+        return self._scheduler.list_schedules(
+            plugin_id=plugin_id, account_id=account_id, state=state
+        )
+
     async def stop(self, timeout: float = 10.0) -> None:
         """Bounded shutdown (12.3); idempotent and single-flight.
 
@@ -492,6 +609,11 @@ class TaskRunner:
     async def _teardown(self, timeout: float) -> None:
         """The bounded shutdown steps (12.3), in order."""
         deadline = time.monotonic() + max(0.0, float(timeout))
+
+        # 0. stop the recurrence timers FIRST (13.2's order: no new
+        # occurrences may be created once stopping begins); the
+        # persisted schedule state stands — a restart recovers (9.3)
+        await self._scheduler.stop(timeout=max(0.0, timeout * 0.5))
 
         # 1. stop dispatching: the worker's cancellation abandons the
         # entry in hand as CANCELLED (it never dispatched)

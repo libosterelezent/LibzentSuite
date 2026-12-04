@@ -82,6 +82,7 @@ from .schedules import (
     TaskSchedule,
     TaskScheduleState,
 )
+from .scheduling import TaskScheduler
 from .steps import (
     StepExpansion,
     StepFailurePolicy,
@@ -149,6 +150,7 @@ __all__ = [
     "TaskSchedulePaused",
     "TaskScheduleResumed",
     "TaskScheduleState",
+    "TaskScheduler",
     "TaskSubmission",
     "VersionMismatch",
     "WorkspaceTaskStep",

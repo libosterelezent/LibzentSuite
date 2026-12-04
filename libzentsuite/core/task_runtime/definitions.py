@@ -137,6 +137,12 @@ class TaskDefinition:
     #: a plain callable cannot resume mid-instruction
     resumable: bool = False
 
+    #: a persistent schedule may reference this definition (addendum
+    #: 2.2: recurrence is a CAPABILITY, like workspace_compatible —
+    #: scheduling a one-shot task indefinitely is a plugin-author
+    #: decision, off by default)
+    recurrence_allowed: bool = False
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", require_id(self.id, "id"))
         object.__setattr__(self, "plugin_id", require_id(self.plugin_id, "plugin_id"))

@@ -32,8 +32,8 @@ _INSERT_SQL = """INSERT INTO task_executions
     (id, plugin_id, task_id, definition_version, account_id, state,
      payload_json, result_json, error, correlation_id,
      workspace_execution_id, requested_by, idempotency_key,
-     attempt_count, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'null', '', ?, ?, ?, ?, 1, ?)"""
+     attempt_count, created_at, schedule_id, occurrence_number)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'null', '', ?, ?, ?, ?, 1, ?, ?, ?)"""
 
 # Terminal states mirror core/task_runtime/execution.py's TERMINAL_STATES
 # (succeeded/failed/timed_out/cancelled/interrupted/rejected) as SQL
@@ -126,6 +126,12 @@ class TaskExecutionRepository(BaseRepository):
                     str(entry.get("requested_by") or ""),
                     str(entry.get("idempotency_key") or ""),
                     float(entry.get("created_at") or time.time()),
+                    # the occurrence identity (v21): NULL for manual
+                    # submissions; the schedule's id + occurrence
+                    # number for scheduled ones — the UNIQUE index on
+                    # the pair is the duplicate-dispatch guard
+                    entry.get("schedule_id"),
+                    entry.get("occurrence_number"),
                 ),
             )
 

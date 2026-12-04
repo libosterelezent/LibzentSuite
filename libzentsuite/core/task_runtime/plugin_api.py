@@ -25,11 +25,14 @@ difference is contract, not convenience:
   task id comes back as ``status=REJECTED`` on the shipped
   ``TaskSubmission`` shape, unchanged.
 
-Deliberately absent: ``schedule`` (Stage 3, addendum section 19) and
-any caller-supplied ``plugin_id`` — the facade pins ownership at
-construction, so submitting as another plugin is unrepresentable
-(the registry would fail the resolution closed anyway; the facade
-removes the attempt from the surface entirely).
+Any caller-supplied ``plugin_id`` is absent — the facade pins
+ownership at construction, so submitting as another plugin is
+unrepresentable (the registry would fail the resolution closed
+anyway; the facade removes the attempt from the surface entirely).
+``schedule`` (Stage 3, section 11) creates a recurring schedule for
+a recurrence-capable task: the reference pins the CURRENT version at
+creation (3.1) and the schedule id is caller-optional (the engine
+mints one).
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ if TYPE_CHECKING:
 
     from .retry import RetryPolicy
     from .runner import TaskRunner
+    from .schedules import Recurrence, ScheduleSubmission
 
 __all__ = ["PluginTaskService", "RunnerTaskFacade"]
 
@@ -199,3 +203,48 @@ class RunnerTaskFacade:
         cancel: unknown, or already terminal.
         """
         return self._runner.cancel(execution_id)
+        return self._runner.cancel(execution_id)
+
+    def schedule(
+        self,
+        task_id: str,
+        *,
+        payload: Mapping[str, Any],
+        recurrence: Recurrence,
+        retry_policy: RetryPolicy | None = None,
+        schedule_id: str | None = None,
+    ) -> ScheduleSubmission:
+        """Create one recurring schedule (section 11.2's last surface).
+
+        The account defaults to this facade's scope (a call may name
+        another); the plugin identity is pinned, never supplied. The
+        reference pins the CURRENT definition version at creation
+        (3.1) — a later replacement never silently changes a live
+        schedule. Rejection rides the response: an unknown task, one
+        that does not declare ``recurrence_allowed``, or a schedule
+        id already in use.
+        """
+        return self._runner.schedule(
+            self._plugin_id,
+            task_id,
+            payload=payload,
+            recurrence=recurrence,
+            account_id=self._account_id,
+            retry_policy=retry_policy,
+            schedule_id=schedule_id,
+        )
+
+    def cancel_schedule(self, schedule_id: str, *, cancel_running: bool = False) -> Any:
+        """Cancel one schedule (section 6.3): no new occurrences; a
+        running execution is left to finish unless ``cancel_running``
+        routes the cooperative cancellation."""
+        return self._runner.cancel_schedule(schedule_id, cancel_running=cancel_running)
+
+    def pause_schedule(self, schedule_id: str) -> Any:
+        """Pause one schedule — the timer stops dispatching it."""
+        return self._runner.pause_schedule(schedule_id)
+
+    def resume_schedule(self, schedule_id: str) -> Any:
+        """Resume a paused or blocked schedule (the operator action,
+        6.3 — the rejection counter resets)."""
+        return self._runner.resume_schedule(schedule_id)
