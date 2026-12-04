@@ -56,10 +56,12 @@ bound) or restructure the fan-out at the workspace layer.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import logging
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
@@ -85,7 +87,6 @@ from .execution import (
 from .registry import TaskRegistry, TaskRegistryError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from typing import Any, TypedDict
 
     from libzentsuite.core.event_bus import Event
@@ -287,14 +288,23 @@ class TaskRunner:
         fire-and-forget; the caller awaits the outcome separately
         through :meth:`wait`.
         """
+        if payload is None:
+            payload_snapshot: Mapping[str, Any] = {}
+        elif isinstance(payload, Mapping):
+            # a shallow snapshot: later caller mutation cannot drift
+            # the execution's view; nested values stay shared (the
+            # steps.py freeze-mapping precedent)
+            payload_snapshot = dict(payload)
+        else:
+            # a list of pairs is not a payload and an empty list is
+            # not an empty mapping: the boundary rejects it here as
+            # the programmer error it is (review round 2, 2026-12-04)
+            raise TypeError(f"payload must be a Mapping or None, got {type(payload).__name__}")
         request = TaskRequest(
             plugin_id=plugin_id,
             task_id=task_id,
             account_id=account_id,
-            # a shallow snapshot: later caller mutation cannot drift the
-            # execution's view; nested values stay shared (the steps.py
-            # freeze-mapping precedent)
-            payload=dict(payload) if payload else {},
+            payload=payload_snapshot,
             requested_by=requested_by,
             correlation_id=correlation_id,
             idempotency_key=idempotency_key,
@@ -719,10 +729,10 @@ class TaskRunner:
                         if not await self._attempt_backoff(record, retry):
                             # cancellation landed mid-backoff: CANCELLED
                             # outranks the retry the policy promised
-                            self._apply_state(record, TaskExecutionState.CANCELLED)
+                            self._land_cancelled(record)
                             return
                         continue
-                    self._apply_state(record, TaskExecutionState.CANCELLED)
+                    self._land_cancelled(record)
                     return
                 except TimeoutError as exc:
                     if deadline.expired():
@@ -749,9 +759,16 @@ class TaskRunner:
                     self._apply_state(record, TaskExecutionState.FAILED, error=_error_text(exc))
                     return
                 except asyncio.CancelledError:
-                    # stop's hard cancel after the drain budget: the
-                    # INTERRUPTED outcome was already published by the
-                    # teardown — never swallow a cancellation
+                    # never swallow a cancellation. Teardown's hard
+                    # cancel lands here AFTER its drain already
+                    # published INTERRUPTED, so the record is terminal
+                    # and stays untouched. A ROGUE cancellation (no
+                    # shutdown in flight) must still complete the
+                    # record — INTERRUPTED is the honest terminal —
+                    # or wait() would hang on a RUNNING ghost
+                    # (review round 2, 2026-12-04)
+                    if not record.state.is_terminal:
+                        self._apply_state(record, TaskExecutionState.INTERRUPTED)
                     raise
                 except Exception as exc:
                     if retry is not None and self._retryable_failure(exc, record, retry):
@@ -774,13 +791,32 @@ class TaskRunner:
         lands the CANCELLED outcome, so an operator's stop is never
         outlived by backoff (review 2026-12-04).
         """
-        try:
+        # suppress: the full delay elapsing without the token firing is
+        # the normal outcome, not an error
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(
                 record.token.wait(), timeout=retry.delay_for_attempt(record.attempts)
             )
-        except TimeoutError:
-            return True  # the full delay elapsed, no request landed
+        # whether the wait expired or the token fired, the record's
+        # state decides: only RUNNING may attempt again — a request
+        # recorded while the deadline itself was firing ends the
+        # execution too (review round 2's TLA+ finding: cancel can
+        # land between expiry and resume)
         return record.state is TaskExecutionState.RUNNING
+
+    def _land_cancelled(self, record: _Execution) -> None:
+        """Land the CANCELLED outcome on the only legal path.
+
+        RUNNING -> CANCELLED is not in the transition table: a
+        spontaneous TaskCancelledError (the callable cancelled itself
+        without an operator request) hops through CANCEL_REQUESTED
+        first — the same shape the operator path takes — so the
+        record always reaches a terminal state and wait() always
+        returns (review round 2, 2026-12-04).
+        """
+        if record.state is TaskExecutionState.RUNNING:
+            self._apply_state(record, TaskExecutionState.CANCEL_REQUESTED)
+        self._apply_state(record, TaskExecutionState.CANCELLED)
 
     def _retryable_cancel(self, record: _Execution, retry: RetryPolicy) -> bool:
         """A cancelled attempt is worth another only when the policy
