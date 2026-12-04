@@ -49,8 +49,12 @@ class RetryPolicy:
     #: a TIMED_OUT attempt may be retried under this policy
     timeout_retryable: bool = False
 
-    #: a cancelled execution may be retried under this policy — off
-    #: by default: cancellation is an operator decision, not a fault
+    #: a SPONTANEOUSLY cancelled attempt (the callable raised
+    #: TaskCancelledError without any operator request) may be
+    #: retried under this policy — off by default. An OPERATOR-
+    #: requested cancellation is final whatever this flag says: the
+    #: runner treats a requested cancel as never retry fuel
+    #: (review round 2, 2026-12-04)
     cancellation_retryable: bool = False
 
     #: the ceiling for any single backoff wait: a geometric sequence

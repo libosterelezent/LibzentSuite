@@ -87,7 +87,15 @@ class TaskRegistry:
 
     def replace(self, definition: TaskDefinition) -> TaskDefinition:
         """Controlled replacement (section 5.4): the new version must
-        be strictly higher; returns the retired definition."""
+        be strictly higher; returns the retired definition.
+
+        The replacement may not change the definition's concurrency
+        declaration (``concurrency_scope`` or ``max_concurrency``):
+        the runner's scope buckets are built from the first bound
+        they served, and a live bucket cannot shrink underneath
+        running executions. A task that needs different bounds is a
+        NEW task id with its own fresh bucket (review round 2,
+        2026-12-04)."""
         if not isinstance(definition, TaskDefinition):
             raise TaskRegistryError(
                 f"replace expects a TaskDefinition, got {type(definition).__name__}"
@@ -103,6 +111,18 @@ class TaskRegistry:
             raise TaskRegistryError(
                 f"replacement version must be strictly higher than"
                 f" {existing.version}, got {definition.version}"
+            )
+        old_policy = existing.execution_policy
+        new_policy = definition.execution_policy
+        if (old_policy.concurrency_scope, old_policy.max_concurrency) != (
+            new_policy.concurrency_scope,
+            new_policy.max_concurrency,
+        ):
+            raise TaskRegistryError(
+                f"cannot replace {definition.id!r} for plugin"
+                f" {definition.plugin_id!r}: concurrency declarations are"
+                " immutable per task id — register a new task for"
+                " different bounds"
             )
         self._definitions[key] = definition
         return existing

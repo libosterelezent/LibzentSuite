@@ -254,5 +254,33 @@ class PartialReloadTests(unittest.TestCase):
         self.assertEqual(len(registry), 2)
 
 
+class ReplacementImmutabilityTests(unittest.TestCase):
+    """Review round 2: a replacement may not change the concurrency
+    declaration — the runner's scope buckets cannot shrink underneath
+    live executions, so different bounds are a NEW task id."""
+
+    def test_a_replacement_may_not_change_its_concurrency_declaration(self) -> None:
+        registry = TaskRegistry()
+        registry.register(
+            _definition(
+                execution_policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin")
+            )
+        )
+        stricter = _definition(
+            version=2,
+            execution_policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        with self.assertRaises(TaskRegistryError):
+            registry.replace(stricter)
+
+    def test_a_replacement_with_the_same_declaration_succeeds(self) -> None:
+        policy = TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin")
+        registry = TaskRegistry()
+        registry.register(_definition(execution_policy=policy))
+        retired = registry.replace(_definition(version=2, execution_policy=policy))
+        self.assertEqual(retired.version, 1)
+        self.assertEqual(registry.resolve("example_plugin", "collect_data").version, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
