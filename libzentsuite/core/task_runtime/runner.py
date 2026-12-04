@@ -220,8 +220,12 @@ class TaskRunner:
     concurrency configuration: a global bound on concurrently RUNNING
     executions plus optional plugin and account bounds. Definition
     bounds come from each definition's execution policy. Every bound
-    applies simultaneously — strictest wins by construction, because
-    each scope's semaphore must grant before dispatch.
+    applies simultaneously — strictest wins, because each scope's
+    semaphore must grant before dispatch and a shared bucket carries
+    the strictest bound any active definition declares for it. A full
+    scope parks only its own entry (the worker never blocks on
+    admission): unrelated accounts and plugins keep dispatching
+    (review 2026-12-04, the head-of-line fix).
     """
 
     def __init__(
@@ -249,6 +253,12 @@ class TaskRunner:
         self._policy_slots: dict[tuple[str, str | tuple[str, str]], asyncio.Semaphore] = {}
         self._records: dict[str, _Execution] = {}
         self._queue: asyncio.PriorityQueue[_QueueEntry] = asyncio.PriorityQueue()
+        #: entries parked on a full scope's semaphore, keyed by the
+        #: semaphore object: freed capacity re-offers its list. A full
+        #: scope parks its own entry, never the worker (review
+        #: 2026-12-04: one parked scope must not delay unrelated
+        #: accounts or plugins).
+        self._parked: dict[asyncio.Semaphore, list[_QueueEntry]] = {}
         self._seq = itertools.count()
         self._worker: asyncio.Task[None] | None = None
         self._stopping = False
@@ -434,6 +444,12 @@ class TaskRunner:
                 break
             if not entry.record.state.is_terminal:
                 self._apply_state(entry.record, TaskExecutionState.CANCELLED)
+        # 2b. parked work too: it never dispatched either
+        for parked in self._parked.values():
+            for entry in parked:
+                if not entry.record.state.is_terminal:
+                    self._apply_state(entry.record, TaskExecutionState.CANCELLED)
+        self._parked.clear()
 
         # 3. signal active executions (12's order: transition, then token)
         active = [
@@ -529,9 +545,14 @@ class TaskRunner:
             self._apply_state(record, TaskExecutionState.REJECTED)
             return
         try:
-            await self._acquire_permits(record)
+            full_scope = await self._try_acquire_permits(record)
+            if full_scope is not None:
+                # a full scope parks THIS entry (8.3) — never the
+                # worker: unrelated scopes keep dispatching
+                self._parked.setdefault(full_scope, []).append(entry)
+                return
             if record.state.is_terminal:
-                # cancelled while parked on admission
+                # cancelled between admission and start
                 self._release_permits(record)
                 return
             record.started_monotonic = time.monotonic()
@@ -548,24 +569,42 @@ class TaskRunner:
                 self._apply_state(record, TaskExecutionState.REJECTED)
             LOG.exception("dispatch failed for execution %s", record.execution_id)
 
-    async def _acquire_permits(self, record: _Execution) -> None:
-        """Take every applicable scope permit, in a fixed order.
+    async def _try_acquire_permits(self, record: _Execution) -> asyncio.Semaphore | None:
+        """Take every applicable scope permit without ever blocking.
 
-        The dispatch worker is the ONLY permit acquirer, so the fixed
-        order cannot deadlock: permits are released only by completing
-        executions, and one waiter at a time means no circular waits
-        between entries. Acquired permits are tracked on the record so
-        a cancellation mid-acquisition returns exactly what was taken.
+        The dispatch worker is the ONLY permit acquirer, so a miss is
+        a fact, not a race: what is full stays full until a completing
+        execution releases it. On a miss everything already taken is
+        returned and the full semaphore comes back — the caller parks
+        the entry on it, and the scope's release re-offers it.
+        Awaiting acquire on the not-locked fast path never yields, so
+        the take is atomic on the event loop.
         """
+        full: asyncio.Semaphore | None = None
         for semaphore in self._semaphores_for(record):
+            if semaphore.locked():
+                full = semaphore
+                break
             await semaphore.acquire()
             record.permits.append(semaphore)
+        if full is not None:
+            self._release_permits(record)
+        return full
 
     def _release_permits(self, record: _Execution) -> None:
-        """Return every permit this record still holds (idempotent)."""
+        """Return every permit this record still holds (idempotent),
+        then re-offer the entries parked on the freed scopes:
+        released capacity is what wakes parked work."""
         permits, record.permits = record.permits, []
+        reoffer: list[_QueueEntry] = []
         for semaphore in permits:
             semaphore.release()
+            parked = self._parked.pop(semaphore, None)
+            if parked:
+                reoffer.extend(parked)
+        for entry in reoffer:
+            if not entry.record.state.is_terminal:
+                self._queue.put_nowait(entry)
 
     def _semaphores_for(self, record: _Execution) -> list[asyncio.Semaphore]:
         """Every scope bound applying to this execution, in fixed order.
@@ -576,6 +615,13 @@ class TaskRunner:
         the global bound. Account-scoped bounds apply only to
         executions that carry an account: no account means no account
         scope to bound, not an unbounded one.
+
+        A shared scope bucket's capacity is the STRICTEST bound any
+        active definition declares for that key (review 2026-12-04 —
+        first-seen must not silently win over a stricter declaration),
+        computed when the bucket is first used. A definition
+        registered later cannot shrink a live bucket; the wiring
+        wave's registration validation closes that edge.
         """
         definition = record.definition
         if definition is None:  # unreachable: only accepted records dispatch
@@ -584,21 +630,54 @@ class TaskRunner:
         semaphores: list[asyncio.Semaphore] = []
         if policy.max_concurrency is not None:
             key = _policy_scope_key(policy.concurrency_scope, record)
-            bound = policy.max_concurrency
-            semaphores.append(self._policy_slots.setdefault(key, asyncio.Semaphore(bound)))
+            semaphore = self._policy_slots.get(key)
+            if semaphore is None:
+                semaphore = asyncio.Semaphore(self._strictest_bound(definition, record))
+                self._policy_slots[key] = semaphore
+            semaphores.append(semaphore)
         if self._max_per_plugin is not None:
-            semaphores.append(
-                self._plugin_slots.setdefault(
-                    definition.plugin_id, asyncio.Semaphore(self._max_per_plugin)
-                )
-            )
+            semaphore = self._plugin_slots.get(definition.plugin_id)
+            if semaphore is None:
+                semaphore = asyncio.Semaphore(self._max_per_plugin)
+                self._plugin_slots[definition.plugin_id] = semaphore
+            semaphores.append(semaphore)
         account_id = record.request.account_id
         if self._max_per_account is not None and account_id is not None:
-            semaphores.append(
-                self._account_slots.setdefault(account_id, asyncio.Semaphore(self._max_per_account))
-            )
+            semaphore = self._account_slots.get(account_id)
+            if semaphore is None:
+                semaphore = asyncio.Semaphore(self._max_per_account)
+                self._account_slots[account_id] = semaphore
+            semaphores.append(semaphore)
         semaphores.append(self._global_slots)
         return semaphores
+
+    def _strictest_bound(self, definition: TaskDefinition, record: _Execution) -> int:
+        """The minimum ``max_concurrency`` declared by any ACTIVE
+        definition that can enter this execution's policy scope bucket.
+
+        The definition-scope bucket is private (one live version per
+        key), so its own bound stands; the shared plugin,
+        plugin_account, and account buckets take the strictest
+        declaration among every active definition that can join them
+        (an account bucket can host ANY account-scoped definition,
+        whichever account the submission names).
+        """
+        policy = definition.execution_policy
+        scope = policy.concurrency_scope
+        strictest = int(policy.max_concurrency or 1)
+        plugin_id = record.request.plugin_id
+        for other in self._registry.list():
+            other_policy = other.execution_policy
+            bound = other_policy.max_concurrency
+            if bound is None or other_policy.concurrency_scope != scope:
+                continue
+            if scope == "definition":
+                if other.plugin_id != plugin_id or other.id != record.request.task_id:
+                    continue
+            elif scope in ("plugin", "plugin_account") and other.plugin_id != plugin_id:
+                continue
+            strictest = min(strictest, int(bound))
+        return strictest
 
     async def _run_execution(self, record: _Execution, definition: TaskDefinition) -> None:
         """Run the callable to a terminal outcome, owning every state
@@ -607,7 +686,12 @@ class TaskRunner:
 
         One asyncio task per execution; attempts are the retry loop's
         iterations (13.1). The dispatch's permits are released here —
-        the execution owns them for its whole life.
+        the execution owns them for its whole life. Backoff between
+        attempts is a cancellation checkpoint (12): a request landing
+        mid-wait ends the execution instead of feeding the callable an
+        attempt the operator asked to stop, and one deadline context
+        keeps the policy's timeout distinguishable from a TimeoutError
+        the callable itself raised (review 2026-12-04).
         """
         policy = definition.execution_policy
         retry = record.retry
@@ -622,27 +706,47 @@ class TaskRunner:
         try:
             while True:
                 record.attempts += 1
+                # one deadline context per attempt: None means no
+                # policy deadline, and its expired() is the only
+                # policy-timeout truth — a TimeoutError the callable
+                # itself raised stays an ordinary failure
+                deadline = asyncio.timeout(policy.timeout)
                 try:
-                    if policy.timeout is None:
+                    async with deadline:
                         result = await definition.callable(context, record.request.payload)
-                    else:
-                        async with asyncio.timeout(policy.timeout):
-                            result = await definition.callable(context, record.request.payload)
                 except TaskCancelledError:
                     if retry is not None and self._retryable_cancel(record, retry):
-                        await asyncio.sleep(retry.delay_for_attempt(record.attempts))
+                        if not await self._attempt_backoff(record, retry):
+                            # cancellation landed mid-backoff: CANCELLED
+                            # outranks the retry the policy promised
+                            self._apply_state(record, TaskExecutionState.CANCELLED)
+                            return
                         continue
                     self._apply_state(record, TaskExecutionState.CANCELLED)
                     return
-                except TimeoutError:
-                    if retry is not None and self._retryable_timeout(record, retry):
-                        await asyncio.sleep(retry.delay_for_attempt(record.attempts))
+                except TimeoutError as exc:
+                    if deadline.expired():
+                        # the POLICY deadline fired
+                        if retry is not None and self._retryable_timeout(record, retry):
+                            if not await self._attempt_backoff(record, retry):
+                                self._apply_state(record, TaskExecutionState.CANCELLED)
+                                return
+                            continue
+                        self._apply_state(
+                            record,
+                            TaskExecutionState.TIMED_OUT,
+                            error=f"execution exceeded its {policy.timeout}s deadline",
+                        )
+                        return
+                    # the callable's OWN TimeoutError: an ordinary
+                    # failure — retry_on decides, and FAILED is the
+                    # honest outcome, never TIMED_OUT
+                    if retry is not None and self._retryable_failure(exc, record, retry):
+                        if not await self._attempt_backoff(record, retry):
+                            self._apply_state(record, TaskExecutionState.CANCELLED)
+                            return
                         continue
-                    self._apply_state(
-                        record,
-                        TaskExecutionState.TIMED_OUT,
-                        error=f"execution exceeded its {policy.timeout}s deadline",
-                    )
+                    self._apply_state(record, TaskExecutionState.FAILED, error=_error_text(exc))
                     return
                 except asyncio.CancelledError:
                     # stop's hard cancel after the drain budget: the
@@ -651,7 +755,9 @@ class TaskRunner:
                     raise
                 except Exception as exc:
                     if retry is not None and self._retryable_failure(exc, record, retry):
-                        await asyncio.sleep(retry.delay_for_attempt(record.attempts))
+                        if not await self._attempt_backoff(record, retry):
+                            self._apply_state(record, TaskExecutionState.CANCELLED)
+                            return
                         continue
                     self._apply_state(record, TaskExecutionState.FAILED, error=_error_text(exc))
                     return
@@ -660,21 +766,51 @@ class TaskRunner:
         finally:
             self._release_permits(record)
 
+    async def _attempt_backoff(self, record: _Execution, retry: RetryPolicy) -> bool:
+        """The interruptible backoff between attempts (12).
+
+        Returns True when another attempt may start; False when a
+        cancellation request landed during the wait — the caller then
+        lands the CANCELLED outcome, so an operator's stop is never
+        outlived by backoff (review 2026-12-04).
+        """
+        try:
+            await asyncio.wait_for(
+                record.token.wait(), timeout=retry.delay_for_attempt(record.attempts)
+            )
+        except TimeoutError:
+            return True  # the full delay elapsed, no request landed
+        return record.state is TaskExecutionState.RUNNING
+
     def _retryable_cancel(self, record: _Execution, retry: RetryPolicy) -> bool:
         """A cancelled attempt is worth another only when the policy
         says so (13: an operator decision is not a transient fault by
-        default) and an attempt is left."""
-        return retry.cancellation_retryable and record.attempts < retry.max_attempts
+        default), an attempt is left, and NO cancellation has been
+        requested against the execution: a requested cancel is final,
+        never retry fuel (review 2026-12-04)."""
+        return (
+            record.state is TaskExecutionState.RUNNING
+            and retry.cancellation_retryable
+            and record.attempts < retry.max_attempts
+        )
 
     def _retryable_timeout(self, record: _Execution, retry: RetryPolicy) -> bool:
         """A timed-out attempt is worth another only when the policy
-        says so and an attempt is left."""
-        return retry.timeout_retryable and record.attempts < retry.max_attempts
+        says so, an attempt is left, and no cancellation was requested
+        (a requested cancel outranks the retry policy)."""
+        return (
+            record.state is TaskExecutionState.RUNNING
+            and retry.timeout_retryable
+            and record.attempts < retry.max_attempts
+        )
 
     def _retryable_failure(self, exc: Exception, record: _Execution, retry: RetryPolicy) -> bool:
         """A raised failure is worth another attempt only when its class
-        is declared retryable (13: never automatic) and an attempt is
-        left."""
+        is declared retryable (13: never automatic), an attempt is
+        left, and no cancellation was requested: the operator's stop
+        outranks the policy."""
+        if record.state is not TaskExecutionState.RUNNING:
+            return False
         if record.attempts >= retry.max_attempts:
             return False
         return any(isinstance(exc, exc_type) for exc_type in retry.retry_on)
@@ -767,4 +903,12 @@ class TaskRunner:
         elif state is TaskExecutionState.INTERRUPTED:
             event = TaskExecutionInterrupted(**ids)
         if event is not None:
-            self._bus.publish_nowait(event)
+            try:
+                self._bus.publish_nowait(event)
+            except Exception:
+                # the one choke point every caller shares (review
+                # 2026-12-04): a publication failure must never strand
+                # a transition — the state stands, the outcome and the
+                # waiters' wake survive it, because the event is
+                # diagnostic and the outcome is the contract
+                LOG.exception("task execution event publication failed for %s", record.execution_id)

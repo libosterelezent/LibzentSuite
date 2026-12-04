@@ -76,7 +76,17 @@ class TaskExecutionSucceeded(Event):
 
 @dataclass
 class TaskExecutionFailed(Event):
-    """The callable raised an unhandled failure."""
+    """The callable raised an unhandled failure.
+
+    ``error`` is the runner's stable diagnostic string — the
+    exception's class and message, the same text the trail persists.
+    It is diagnostic, deliberately unsanitized: payloads must never
+    carry credentials in the first place (the request-validation and
+    services boundaries own that invariant), so an exception echoing
+    payload data is a payload-boundary violation to fix there, not a
+    reason to gut operator diagnostics (review 2026-12-04, triaged
+    as by-design with this boundary stated).
+    """
 
     execution_id: str = ""
     plugin_id: str = ""

@@ -21,6 +21,7 @@ shutdown drain budget — each asserts outcomes, never timings.
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from typing import Any
 
@@ -639,6 +640,154 @@ class RetryTests(RunnerTestCase):
         self.assertIs(outcome.state, TaskExecutionState.FAILED)
         self.assertEqual(outcome.attempts, 1)
         self.assertEqual(len(calls), 1)
+
+
+class ReviewRound20261204Tests(RunnerTestCase):
+    """The 2026-12-04 CodeRabbit round's runner findings, pinned:
+    cancellation outranks retry (a request landing mid-backoff ends
+    the execution), the policy deadline stays distinguishable from a
+    TimeoutError the callable itself raised, one parked scope never
+    delays unrelated accounts, the strictest declared bound governs a
+    shared scope bucket, a publishing failure never strands waiters,
+    and parked entries are cancelled at stop."""
+
+    async def test_cancel_during_backoff_ends_the_execution_promptly(self) -> None:
+        calls: list[int] = []
+
+        async def flaky(ctx: TaskContext, payload: Any) -> Any:
+            calls.append(1)
+            raise TransientError("transient")
+
+        runner = self.make_runner(_definition(fn=flaky))
+        submission = await runner.submit(
+            "example_plugin",
+            "collect_data",
+            account_id="a",
+            retry_policy=RetryPolicy(
+                retry_on=frozenset({TransientError}),
+                max_attempts=10,
+                backoff_base_s=30.0,
+            ),
+        )
+        await asyncio.sleep(0.1)  # the first attempt fails; the 30s backoff starts
+        self.assertTrue(runner.cancel(submission.execution_id))
+        started = time.monotonic()
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
+        self.assertLess(time.monotonic() - started, 5.0)  # the backoff was cut short
+        self.assertEqual(len(calls), 1)  # no attempt the operator asked to stop
+
+    async def test_a_callable_timeout_without_a_policy_deadline_is_failed(self) -> None:
+        async def socketish(ctx: TaskContext, payload: Any) -> Any:
+            raise TimeoutError("connection timed out")
+
+        runner = self.make_runner(_definition(fn=socketish))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.FAILED)  # never TIMED_OUT
+        self.assertIn("TimeoutError", outcome.error)
+
+    async def test_a_callable_timeout_is_retryable_through_retry_on(self) -> None:
+        calls: list[int] = []
+
+        async def socketish(ctx: TaskContext, payload: Any) -> Any:
+            calls.append(1)
+            if len(calls) < 2:
+                raise TimeoutError("connection timed out")
+            return "recovered"
+
+        runner = self.make_runner(_definition(fn=socketish))
+        submission = await runner.submit(
+            "example_plugin",
+            "collect_data",
+            account_id="a",
+            retry_policy=RetryPolicy(
+                retry_on=frozenset({TimeoutError}), max_attempts=3, backoff_base_s=0.01
+            ),
+        )
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(outcome.attempts, 2)
+
+    async def test_one_parked_scope_does_not_block_unrelated_accounts(self) -> None:
+        release = asyncio.Event()
+        started: list[str | None] = []
+
+        async def hold(ctx: TaskContext, payload: Any) -> Any:
+            started.append(ctx.account_id)
+            await release.wait()
+            return None
+
+        runner = self.make_runner(_definition(fn=hold), max_per_account=1)
+        first = await runner.submit("example_plugin", "collect_data", account_id="A")
+        second = await runner.submit("example_plugin", "collect_data", account_id="A")
+        third = await runner.submit("example_plugin", "collect_data", account_id="B")
+        await asyncio.sleep(0.1)
+        # A holds its single slot and A's second entry parks; B still runs
+        self.assertIn("B", started)
+        self.assertEqual(started.count("A"), 1)
+        release.set()
+        for submission in (first, second, third):
+            outcome = await runner.wait(submission.execution_id)
+            self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+
+    async def test_the_strictest_declared_bound_governs_a_shared_scope_bucket(self) -> None:
+        running: list[int] = []
+        release = asyncio.Event()
+
+        async def hold(ctx: TaskContext, payload: Any) -> Any:
+            running.append(1)
+            await release.wait()
+            return None
+
+        loose = _definition(
+            task_id="loose",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=5, concurrency_scope="plugin"),
+        )
+        strict = _definition(
+            task_id="strict",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        runner = self.make_runner(loose, strict)
+        submissions = [
+            await runner.submit("example_plugin", "loose", account_id="a") for _ in range(3)
+        ]
+        await asyncio.sleep(0.1)
+        # the plugin bucket was built at the STRICTEST declaration, so
+        # even the loose task's entries run one at a time
+        self.assertEqual(len(running), 1)
+        release.set()
+        for submission in submissions:
+            outcome = await runner.wait(submission.execution_id)
+            self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+
+    async def test_a_publishing_failure_never_strands_waiters(self) -> None:
+        class RaisingBus(FakeBus):
+            def publish_nowait(self, event: Event) -> asyncio.Task[None] | None:
+                raise RuntimeError("the bus is closed")
+
+        self.bus = RaisingBus()
+        runner = self.make_runner(_definition())
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(outcome.result, "done")
+
+    async def test_parked_entries_are_cancelled_at_stop(self) -> None:
+        release = asyncio.Event()
+
+        async def hold(ctx: TaskContext, payload: Any) -> Any:
+            await release.wait()
+            return None
+
+        runner = self.make_runner(_definition(fn=hold), max_per_account=1)
+        await runner.submit("example_plugin", "collect_data", account_id="A")
+        second = await runner.submit("example_plugin", "collect_data", account_id="A")
+        await asyncio.sleep(0.05)  # the first dispatches; the second parks
+        await runner.stop(timeout=0.2)
+        self.assertIs(runner.get_status(second.execution_id), TaskExecutionState.CANCELLED)
 
 
 if __name__ == "__main__":
