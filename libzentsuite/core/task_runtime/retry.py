@@ -14,6 +14,7 @@ more attempts), and idempotency rides the request's
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 __all__ = [
@@ -52,6 +53,11 @@ class RetryPolicy:
     #: by default: cancellation is an operator decision, not a fault
     cancellation_retryable: bool = False
 
+    #: the ceiling for any single backoff wait: a geometric sequence
+    #: with a large multiplier must never sleep for days, and the
+    #: exponent must never overflow the float range (review 2026-12-04)
+    max_backoff_s: float = 300.0
+
     def __post_init__(self) -> None:
         # freeze a caller's plain set: a frozen policy holding a
         # mutable set would be mutable state in disguise
@@ -61,10 +67,14 @@ class RetryPolicy:
                 raise ValueError(f"retry_on must contain exception types, got {exc_type!r}")
         if int(self.max_attempts) < 1:
             raise ValueError(f"max_attempts must be >= 1, got {self.max_attempts!r}")
-        if float(self.backoff_base_s) <= 0:
-            raise ValueError(f"backoff_base_s must be > 0, got {self.backoff_base_s!r}")
-        if float(self.backoff_multiplier) < 1.0:
-            raise ValueError(f"backoff_multiplier must be >= 1.0, got {self.backoff_multiplier!r}")
+        if not math.isfinite(self.backoff_base_s) or float(self.backoff_base_s) <= 0:
+            raise ValueError(f"backoff_base_s must be finite and > 0, got {self.backoff_base_s!r}")
+        if not math.isfinite(self.backoff_multiplier) or float(self.backoff_multiplier) < 1.0:
+            raise ValueError(
+                f"backoff_multiplier must be finite and >= 1.0, got {self.backoff_multiplier!r}"
+            )
+        if not math.isfinite(self.max_backoff_s) or float(self.max_backoff_s) <= 0:
+            raise ValueError(f"max_backoff_s must be finite and > 0, got {self.max_backoff_s!r}")
 
     def delay_for_attempt(self, attempt: int) -> float:
         """The backoff delay in seconds after ``attempt`` fails.
@@ -75,4 +85,13 @@ class RetryPolicy:
         """
         if int(attempt) < 1:
             raise ValueError(f"attempt must be >= 1, got {attempt!r}")
-        return float(self.backoff_base_s) * float(self.backoff_multiplier) ** (int(attempt) - 1)
+        # overflow-safe geometric growth: a huge exponent overflows
+        # the float pow instead of raising past the caller — the cap
+        # clamps it either way
+        try:
+            grown = float(self.backoff_base_s) * float(self.backoff_multiplier) ** (
+                int(attempt) - 1
+            )
+        except OverflowError:
+            grown = math.inf
+        return min(grown, float(self.max_backoff_s))

@@ -539,6 +539,22 @@ class RetryPolicyTests(unittest.TestCase):
         policy = RetryPolicy()
         with self.assertRaises(FrozenInstanceError):
             policy.max_attempts = 5  # type: ignore[misc]
+    def test_non_finite_backoff_values_are_rejected(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(field="base", bad=bad), self.assertRaises(ValueError):
+                RetryPolicy(backoff_base_s=bad, max_attempts=2)
+            with self.subTest(field="multiplier", bad=bad), self.assertRaises(ValueError):
+                RetryPolicy(backoff_multiplier=bad, max_attempts=2)
+            with self.subTest(field="cap", bad=bad), self.assertRaises(ValueError):
+                RetryPolicy(max_backoff_s=bad, max_attempts=2)
+
+    def test_delay_is_capped_and_never_overflows(self) -> None:
+        policy = RetryPolicy(
+            max_attempts=5000, backoff_base_s=1.0, backoff_multiplier=2.0, max_backoff_s=60.0
+        )
+        self.assertEqual(policy.delay_for_attempt(3), 4.0)  # below the cap: geometric
+        self.assertEqual(policy.delay_for_attempt(2000), 60.0)  # no OverflowError
+        self.assertEqual(policy.delay_for_attempt(5000), 60.0)
 
 
 if __name__ == "__main__":
