@@ -61,15 +61,10 @@ class BootWiringTests(_BootedCase):
                 overseer.registry.component_ids(),
             )
             # the boot pass ran: every component carries a verdict —
-            # EXCEPT task_runtime, which the framework boot does not
-            # bind yet: no TaskRunner is constructed at bootstrap (the
-            # binding lands with the canary stack, addendum 13.1), so
-            # the component honestly stays unknown with its observation
-            # error in the boot report (Stage 5 flips this back)
+            # task_runtime included: the bootstrap constructs the real
+            # runner (an empty registry; the canary stack, addendum 16,
+            # is its first live user) and binds its health_source
             for status in overseer.registry.statuses():
-                if status.component_id == "task_runtime":
-                    self.assertEqual(status.health.value, "unknown")
-                    continue
                 self.assertNotEqual(status.health.value, "unknown")
         finally:
             await fw.shutdown()

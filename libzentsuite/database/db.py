@@ -45,6 +45,7 @@ from .repositories.rate_policies import RatePolicyRepository
 from .repositories.settings import AccountSettingsRepository
 from .repositories.signals import SignalsRepository
 from .repositories.task_executions import TaskExecutionRepository
+from .repositories.task_schedules import TaskScheduleRepository
 from .repositories.tasks import TaskHistoryRepository
 from .repositories.workspace_presets import WorkspacePresetsRepository
 from .repositories.workspaces import WorkspaceRepository
@@ -126,6 +127,8 @@ class Database:
         self.incidents = IncidentRepository(self, keep=self._incident_keep)
         self.overseer_telemetry = OverseerTelemetryRepository(self, keep=self._telemetry_keep)
         self.task_executions = TaskExecutionRepository(self)
+        # the recurrence state (v21, the Task Runtime's Stage 3)
+        self.task_schedules = TaskScheduleRepository(self)
 
     @property
     def path(self) -> str:

@@ -275,7 +275,13 @@ nothing can ship until that hold is lifted; see
   schedules degrade it. Failure injection pinned end to end: an
   unhealthy writer lands FAILED with a high-severity incident, blocked
   schedules land DEGRADED with a medium one, and the boot pass
-  assesses the bound source healthy. 26 new tests (8 over the
+  assesses the bound source healthy. The framework boot constructs the
+  runner itself (13.1's order - an empty registry, lazy workers, zero
+  boot cost; the plugins' Stage-2 seam carries it and the canary stack
+  is its first live user), binds its health_source as the eighth
+  component, and stops it first in the reversed teardown; the Database
+  grows the task_schedules repository attribute the schedule store
+  rides. 26 new tests (8 over the
   snapshot's facts, 14 over the ladder, 4 over the binding).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
