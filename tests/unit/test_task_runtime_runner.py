@@ -1129,6 +1129,56 @@ class ReviewRound3Tests(RunnerTestCase):
         await runner.wait(holder.execution_id, timeout=5.0)
         await runner.wait(follower.execution_id, timeout=5.0)
 
+    async def test_a_registry_change_wakes_parked_entries_without_new_work(self) -> None:
+        # round 5: the reconciliation must not wait for a dispatch. A
+        # holder runs, a narrower declaration parks an entry, that
+        # declaration reverts — and NO new work arrives. The registry's
+        # mutation observer wakes the parked entry itself, or a holder
+        # waiting on it deadlocks against the free permit
+        running: list[str] = []
+        release = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def hold(ctx: TaskContext, payload: Any) -> Any:
+            running.append(ctx.task_id)
+            entered.set()
+            await release.wait()
+            return None
+
+        wide = _definition(
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin"),
+        )
+        runner = self.make_runner(wide)
+        holder = await runner.submit("example_plugin", "collect_data", account_id="a")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+
+        # the narrow declaration arrives: its submission parks (stale)
+        self.registry.deactivate_plugin("example_plugin")
+        narrow = _definition(
+            task_id="narrow",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        self.registry.register(narrow)
+        parked = await runner.submit("example_plugin", "narrow", account_id="a")
+        for _ in range(6):
+            await asyncio.sleep(0)
+        self.assertEqual(running, ["collect_data"])  # parked on the stale bucket
+
+        # the declaration reverts — NO new submission follows. The
+        # observer wakes the parked entry: release stays UNSET (the
+        # holder still waits), so only a real dispatch proves the wake
+        self.registry.unregister("example_plugin", "narrow")
+        self.registry.register(wide)
+        deadline = time.monotonic() + 5.0
+        while len(running) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0)
+        self.assertEqual(len(running), 2)  # the parked entry woke and dispatched
+        release.set()
+        await runner.wait(holder.execution_id, timeout=5.0)
+        await runner.wait(parked.execution_id, timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

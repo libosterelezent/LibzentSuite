@@ -284,6 +284,11 @@ class TaskRunner:
         self._worker: asyncio.Task[None] | None = None
         self._stopping = False
         self._stop_task: asyncio.Task[None] | None = None
+        # declaration changes reconcile the buckets the moment they
+        # happen: the registry's mutation observer (round 5's finding
+        # — a reverted declaration must wake its parked entries
+        # without waiting for a dispatch to notice)
+        self._registry.observe(self._reconcile_buckets)
 
     async def submit(
         self,
@@ -672,6 +677,62 @@ class TaskRunner:
             *self._policy_buckets.values(),
         ]
 
+    def _reconcile_buckets(self) -> None:
+        """Registry-mutation observer: reconcile every policy bucket
+        against the ACTIVE declarations the moment they change.
+
+        The wake must not wait for a dispatch to notice — a reverted
+        declaration with parked entries and a free permit would
+        deadlock against a holder waiting on those entries (round
+        5's finding). Bound-matching buckets with a stale marker
+        clear it and wake their parked entries; changed bounds mark
+        (and rebuild when drained) exactly as the dispatch path
+        does. Keys no active declaration names are left to the
+        plugin lifecycle (8.3) — their parked entries' fate is the
+        unload policy's, not a capacity question.
+        """
+        for key, bucket in list(self._policy_buckets.items()):
+            bound = self._bound_for_key(key)
+            if bound is None:
+                continue
+            if bound == bucket.capacity:
+                if bucket.stale_bound is not None:
+                    bucket.stale_bound = None
+                    parked, bucket.parked = bucket.parked, []
+                    self._reoffer(parked)
+                continue
+            bucket.stale_bound = bound
+            if bucket.holders == 0:
+                self._rebuild_bucket(bucket)
+
+    def _bound_for_key(self, key: tuple[str, str | tuple[str, str]]) -> int | None:
+        """The strictest bound the ACTIVE declarations name for one
+        policy bucket, computed from the key alone (the observer has
+        no dispatching definition to consult)."""
+        scope = key[0]
+        strictest: int | None = None
+        for other in self._registry.list():
+            other_policy = other.execution_policy
+            bound = other_policy.max_concurrency
+            if bound is None or other_policy.concurrency_scope != scope:
+                continue
+            if scope == "definition":
+                if (other.plugin_id, other.id) != key[1]:
+                    continue
+            elif scope == "plugin":
+                if other.plugin_id != key[1]:
+                    continue
+            elif scope == "plugin_account":
+                pair = key[1]
+                assert isinstance(pair, tuple)
+                if other.plugin_id != pair[0]:
+                    continue
+            # scope == "account": every account-scoped definition
+            # shares the bucket, whichever account it targets
+            value = int(bound)
+            strictest = value if strictest is None else min(strictest, value)
+        return strictest
+
     def _buckets_for(self, record: _Execution) -> list[_ScopeBucket]:
         """Every scope bound applying to this execution, in fixed order.
 
@@ -699,6 +760,12 @@ class TaskRunner:
         if policy.max_concurrency is not None:
             key = _policy_scope_key(policy.concurrency_scope, record)
             bound = self._strictest_bound(definition, record)
+            if bound is None:
+                # no active declaration names this scope: the plugin
+                # lifecycle (8.3) owns the entry — the policy bucket
+                # does not apply, and the runner-level bounds still do
+                buckets.extend(self._runner_level_buckets(record))
+                return buckets
             bucket = self._policy_buckets.get(key)
             if bucket is None:
                 bucket = _ScopeBucket(key, bound)
@@ -720,6 +787,15 @@ class TaskRunner:
                 parked, bucket.parked = bucket.parked, []
                 self._reoffer(parked)
             buckets.append(bucket)
+        buckets.extend(self._runner_level_buckets(record))
+        return buckets
+
+    def _runner_level_buckets(self, record: _Execution) -> list[_ScopeBucket]:
+        """The runner-owned bounds: the plugin bound, the account
+        bound, and the global — fixed at construction, never stale."""
+        definition = record.definition
+        assert definition is not None  # the caller checked
+        buckets: list[_ScopeBucket] = []
         if self._max_per_plugin is not None:
             bucket = self._plugin_buckets.get(definition.plugin_id)
             if bucket is None:
@@ -736,20 +812,26 @@ class TaskRunner:
         buckets.append(self._global_bucket)
         return buckets
 
-    def _strictest_bound(self, definition: TaskDefinition, record: _Execution) -> int:
-        """The minimum ``max_concurrency`` declared by any ACTIVE
-        definition that can enter this execution's policy scope bucket.
+    def _strictest_bound(self, definition: TaskDefinition, record: _Execution) -> int | None:
+        """The minimum ``max_concurrency`` the ACTIVE declarations name
+        for this execution's policy scope bucket, or None when no
+        active declaration names it.
 
-        The definition-scope bucket is private (one live version per
-        key), so its own bound stands; the shared plugin,
-        plugin_account, and account buckets take the strictest
-        declaration among every active definition that can join them
-        (an account bucket can host ANY account-scoped definition,
-        whichever account the submission names).
+        The record's own definition counts only while it is still
+        ACTIVE: a retired declaration must not seed the bound (round
+        5's lesson — an observer-woke entry carries a definition the
+        registry no longer holds, and seeding from it re-stales the
+        bucket the observer just cleared). The definition-scope
+        bucket is private (one live version per key), so its bound
+        stands while active; the shared plugin, plugin_account, and
+        account buckets take the strictest declaration among every
+        active definition that can join them (an account bucket can
+        host ANY account-scoped definition, whichever account the
+        submission names).
         """
         policy = definition.execution_policy
         scope = policy.concurrency_scope
-        strictest = int(policy.max_concurrency or 1)
+        strictest: int | None = None
         plugin_id = record.request.plugin_id
         for other in self._registry.list():
             other_policy = other.execution_policy
@@ -761,7 +843,8 @@ class TaskRunner:
                     continue
             elif scope in ("plugin", "plugin_account") and other.plugin_id != plugin_id:
                 continue
-            strictest = min(strictest, int(bound))
+            value = int(bound)
+            strictest = value if strictest is None else min(strictest, value)
         return strictest
 
     async def _run_execution(self, record: _Execution, definition: TaskDefinition) -> None:

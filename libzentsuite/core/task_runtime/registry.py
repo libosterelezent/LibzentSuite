@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 from .definitions import TaskDefinition, TaskReference
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 __all__ = ["TaskRegistry", "TaskRegistryError", "VersionMismatch"]
 
@@ -58,6 +58,22 @@ class TaskRegistry:
         #: running its retired callable, and re-registering it is not a
         #: duplicate.
         self._inactive: set[tuple[str, str]] = set()
+        #: mutation observers (the runner's bucket reconciler): called
+        #: synchronously after every register/replace/unregister/
+        #: deactivate mutation, so declaration changes take effect the
+        #: moment they happen — not at the next dispatch (review
+        #: round 5's finding)
+        self._observers: list[Callable[[], None]] = []
+
+    def observe(self, callback: Callable[[], None]) -> None:
+        """Register a mutation observer, called synchronously after
+        every registry mutation. Observers must not mutate the
+        registry back (no reentrancy)."""
+        self._observers.append(callback)
+
+    def _notify(self) -> None:
+        for callback in self._observers:
+            callback()
 
     def register(self, definition: TaskDefinition) -> None:
         """Register one definition under its key.
@@ -96,6 +112,7 @@ class TaskRegistry:
         self._check_bucket_declaration(definition)
         self._definitions[key] = definition
         self._inactive.discard(key)
+        self._notify()
 
     def _check_declaration_unchanged(
         self, existing: TaskDefinition, definition: TaskDefinition
@@ -193,6 +210,7 @@ class TaskRegistry:
                 " different bounds"
             )
         self._definitions[key] = definition
+        self._notify()
         return existing
 
     def resolve(
@@ -229,6 +247,7 @@ class TaskRegistry:
         if definition is None:
             raise TaskRegistryError(f"no task definition for {plugin_id!r}/{task_id!r}")
         self._inactive.discard(key)
+        self._notify()
         return definition
 
     def deactivate_plugin(self, plugin_id: str) -> tuple[TaskDefinition, ...]:
@@ -237,6 +256,7 @@ class TaskRegistry:
         retired = tuple(d for d in self._definitions.values() if d.plugin_id == plugin_id)
         if retired:
             self._inactive.update((d.plugin_id, d.id) for d in retired)
+            self._notify()
         return retired
 
     def list(self, plugin_id: str | None = None) -> tuple[TaskDefinition, ...]:
