@@ -629,9 +629,11 @@ class TaskRunner:
         A shared scope bucket's capacity is the STRICTEST bound any
         active definition declares for that key (review 2026-12-04 —
         first-seen must not silently win over a stricter declaration),
-        computed when the bucket is first used. A definition
-        registered later cannot shrink a live bucket; the wiring
-        wave's registration validation closes that edge.
+        computed when the bucket is first use. The registry's
+        one-bound-per-bucket invariant (a different declaration is
+        rejected at registration) guarantees every sharer of a bucket
+        names the same capacity, so no later declaration can conflict
+        with a live bucket (review round 2's reopen).
         """
         definition = record.definition
         if definition is None:  # unreachable: only accepted records dispatch

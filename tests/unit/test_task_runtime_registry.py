@@ -282,5 +282,100 @@ class ReplacementImmutabilityTests(unittest.TestCase):
         self.assertEqual(registry.resolve("example_plugin", "collect_data").version, 2)
 
 
+class BucketDeclarationTests(unittest.TestCase):
+    """Review round 2's reopen: every path that could give a shared
+    scope bucket a second, different bound is refused — a reload with
+    changed bounds, a new task id in the same plugin bucket, and a
+    cross-plugin account-scoped declaration. One bound per bucket."""
+
+    def test_a_reload_may_not_change_its_concurrency_declaration(self) -> None:
+        registry = TaskRegistry()
+        registry.register(
+            _definition(
+                execution_policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin")
+            )
+        )
+        registry.deactivate_plugin("example_plugin")
+        with self.assertRaises(TaskRegistryError):
+            registry.register(
+                _definition(
+                    version=2,
+                    execution_policy=TaskExecutionPolicy(
+                        max_concurrency=1, concurrency_scope="plugin"
+                    ),
+                )
+            )
+
+    def test_a_sibling_task_may_not_declare_a_different_plugin_bound(self) -> None:
+        registry = TaskRegistry()
+        registry.register(
+            _definition(
+                execution_policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin")
+            )
+        )
+        with self.assertRaises(TaskRegistryError):
+            registry.register(
+                _definition(
+                    task_id="other_task",
+                    execution_policy=TaskExecutionPolicy(
+                        max_concurrency=1, concurrency_scope="plugin"
+                    ),
+                )
+            )
+
+    def test_a_cross_plugin_task_may_not_declare_a_different_account_bound(self) -> None:
+        registry = TaskRegistry()
+        registry.register(
+            _definition(
+                plugin_id="plugin_a",
+                task_id="task_a",
+                execution_policy=TaskExecutionPolicy(max_concurrency=3, concurrency_scope="account"),
+            )
+        )
+        with self.assertRaises(TaskRegistryError):
+            registry.register(
+                _definition(
+                    plugin_id="plugin_b",
+                    task_id="task_b",
+                    execution_policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="account"),
+                )
+            )
+
+    def test_same_bound_siblings_in_one_bucket_are_accepted(self) -> None:
+        policy = TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin")
+        registry = TaskRegistry()
+        registry.register(_definition(execution_policy=policy))
+        registry.register(_definition(task_id="other_task", execution_policy=policy))
+        self.assertEqual(len(registry), 2)
+
+    def test_definition_scope_buckets_are_private(self) -> None:
+        registry = TaskRegistry()
+        registry.register(
+            _definition(
+                execution_policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="definition")
+            )
+        )
+        registry.register(
+            _definition(
+                task_id="other_task",
+                execution_policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="definition"),
+            )
+        )
+        self.assertEqual(len(registry), 2)
+
+    def test_an_unconstrained_sibling_occupies_no_bucket(self) -> None:
+        registry = TaskRegistry()
+        registry.register(
+            _definition(execution_policy=TaskExecutionPolicy(max_concurrency=None))
+        )
+        registry.register(
+            _definition(
+                task_id="other_task",
+                execution_policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin"),
+            )
+        )
+        self.assertEqual(len(registry), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

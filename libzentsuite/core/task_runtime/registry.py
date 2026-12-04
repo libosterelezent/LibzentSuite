@@ -69,6 +69,15 @@ class TaskRegistry:
         re-activates exactly that key: the reload path brings each
         task back individually, and tasks omitted from the reload
         stay closed until they register again.
+
+        A re-registration over a retained entry may not change its
+        concurrency declaration, and no definition may declare a
+        bound different from the other active definitions sharing
+        its scope bucket (plugin and plugin_account: this plugin's;
+        account: every account-scoped definition) — the runner
+        builds one bucket per shared scope from the first bound it
+        serves, and a live bucket cannot shrink underneath running
+        executions (review round 2's reopen).
         """
         if not isinstance(definition, TaskDefinition):
             raise TaskRegistryError(
@@ -82,8 +91,67 @@ class TaskRegistry:
                 f" {definition.plugin_id!r} (version {existing.version});"
                 " replacing requires a strictly-higher version"
             )
+        if existing is not None:
+            self._check_declaration_unchanged(existing, definition)
+        self._check_bucket_declaration(definition)
         self._definitions[key] = definition
         self._inactive.discard(key)
+
+    def _check_declaration_unchanged(
+        self, existing: TaskDefinition, definition: TaskDefinition
+    ) -> None:
+        """A reload (or any re-registration over a retained entry)
+        may not change the concurrency declaration: the runner's
+        scope buckets are built from the first bound they served,
+        and a live bucket cannot shrink underneath running
+        executions (review round 2's reopen)."""
+        old_policy = existing.execution_policy
+        new_policy = definition.execution_policy
+        if (old_policy.concurrency_scope, old_policy.max_concurrency) != (
+            new_policy.concurrency_scope,
+            new_policy.max_concurrency,
+        ):
+            raise TaskRegistryError(
+                f"cannot re-register {definition.id!r} for plugin"
+                f" {definition.plugin_id!r}: concurrency declarations are"
+                " immutable per task id — register a new task for"
+                " different bounds"
+            )
+
+    def _check_bucket_declaration(self, definition: TaskDefinition) -> None:
+        """Definitions sharing a scope bucket must declare one bound.
+
+        The plugin and plugin_account buckets are shared by this
+        plugin's definitions in those scopes; the account bucket is
+        shared by EVERY account-scoped definition, whichever plugin
+        owns it (any of them can target the same account). One
+        bound per bucket keeps the runner's cached capacity honest
+        without runtime reconciliation (review round 2's reopen);
+        the definition scope is private and unconstrained.
+        """
+        policy = definition.execution_policy
+        bound = policy.max_concurrency
+        if bound is None or policy.concurrency_scope == "definition":
+            return  # unconstrained, or a private bucket
+        for other in self.list():
+            if other.plugin_id == definition.plugin_id and other.id == definition.id:
+                continue  # the re-registration itself
+            other_policy = other.execution_policy
+            if other_policy.concurrency_scope != policy.concurrency_scope:
+                continue
+            if other_policy.max_concurrency is None:
+                continue
+            shares_bucket = policy.concurrency_scope == "account" or (
+                other.plugin_id == definition.plugin_id
+            )
+            if shares_bucket and other_policy.max_concurrency != bound:
+                raise TaskRegistryError(
+                    f"cannot register {definition.id!r} for plugin"
+                    f" {definition.plugin_id!r}: the {policy.concurrency_scope!r}"
+                    f" scope bucket is shared with {other.id!r}"
+                    f" (bound {other_policy.max_concurrency}) — one bound"
+                    " per bucket; register a different scope or the same bound"
+                )
 
     def replace(self, definition: TaskDefinition) -> TaskDefinition:
         """Controlled replacement (section 5.4): the new version must

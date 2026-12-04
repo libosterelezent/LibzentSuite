@@ -680,10 +680,11 @@ class ReviewRound20261204Tests(RunnerTestCase):
         for _ in range(4):  # let the failure land and the backoff arm
             await asyncio.sleep(0)
         self.assertTrue(runner.cancel(submission.execution_id))
-        started = time.monotonic()
-        outcome = await runner.wait(submission.execution_id)
+        # the bounded wait IS the failure guard: a regression that
+        # hangs the backoff fails the test instead of stalling it
+        # (review round 2's reopen)
+        outcome = await runner.wait(submission.execution_id, timeout=5.0)
         self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
-        self.assertLess(time.monotonic() - started, 5.0)  # the backoff was cut short
         self.assertEqual(len(calls), 1)  # no attempt the operator asked to stop
 
     async def test_a_callable_timeout_without_a_policy_deadline_is_failed(self) -> None:
@@ -744,10 +745,14 @@ class ReviewRound20261204Tests(RunnerTestCase):
             outcome = await runner.wait(submission.execution_id)
             self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
 
-    async def test_the_strictest_declared_bound_governs_a_shared_scope_bucket(self) -> None:
+    async def test_a_shared_scope_bucket_is_shared_across_tasks(self) -> None:
+        # the registry's one-bound-per-bucket invariant means sibling
+        # tasks declare the same capacity; the bucket they share
+        # enforces it across BOTH tasks' entries (review round 2's
+        # reopen: the differing-declaration scenario is now refused
+        # at registration — the registry tests pin that)
         running: list[int] = []
         release = asyncio.Event()
-
         first_entered = asyncio.Event()
 
         async def counted_hold(ctx: TaskContext, payload: Any) -> Any:
@@ -756,29 +761,28 @@ class ReviewRound20261204Tests(RunnerTestCase):
             await release.wait()
             return None
 
-        loose = _definition(
-            task_id="loose",
-            fn=counted_hold,
-            policy=TaskExecutionPolicy(max_concurrency=5, concurrency_scope="plugin"),
-        )
-        strict = _definition(
-            task_id="strict",
+        one = _definition(
+            task_id="one",
             fn=counted_hold,
             policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
         )
-        runner = self.make_runner(loose, strict)
+        two = _definition(
+            task_id="two",
+            fn=counted_hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        runner = self.make_runner(one, two)
         submissions = [
-            await runner.submit("example_plugin", "loose", account_id="a") for _ in range(3)
+            await runner.submit("example_plugin", "one", account_id="a"),
+            await runner.submit("example_plugin", "two", account_id="a"),
         ]
         await asyncio.wait_for(first_entered.wait(), timeout=5.0)
-        for _ in range(6):  # the remaining entries park, none may start
+        for _ in range(6):  # the sibling's entry parks on the shared bucket
             await asyncio.sleep(0)
-        # the plugin bucket was built at the STRICTEST declaration, so
-        # even the loose task's entries run one at a time
-        self.assertEqual(len(running), 1)
+        self.assertEqual(len(running), 1)  # one bound, one bucket, one slot
         release.set()
         for submission in submissions:
-            outcome = await runner.wait(submission.execution_id)
+            outcome = await runner.wait(submission.execution_id, timeout=5.0)
             self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
 
     async def test_a_publishing_failure_never_strands_waiters(self) -> None:
