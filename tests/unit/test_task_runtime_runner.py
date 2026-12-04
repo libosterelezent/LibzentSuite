@@ -26,7 +26,11 @@ import unittest
 from typing import Any
 
 from libzentsuite.core.event_bus import Event
-from libzentsuite.core.task_runtime.context import CancellationToken, TaskContext
+from libzentsuite.core.task_runtime.context import (
+    CancellationToken,
+    TaskCancelledError,
+    TaskContext,
+)
 from libzentsuite.core.task_runtime.definitions import TaskDefinition, TaskExecutionPolicy
 from libzentsuite.core.task_runtime.events import (
     TaskExecutionFailed,
@@ -654,8 +658,11 @@ class ReviewRound20261204Tests(RunnerTestCase):
     async def test_cancel_during_backoff_ends_the_execution_promptly(self) -> None:
         calls: list[int] = []
 
+        attempted = asyncio.Event()
+
         async def flaky(ctx: TaskContext, payload: Any) -> Any:
             calls.append(1)
+            attempted.set()  # the failure follows immediately; the backoff next
             raise TransientError("transient")
 
         runner = self.make_runner(_definition(fn=flaky))
@@ -669,7 +676,9 @@ class ReviewRound20261204Tests(RunnerTestCase):
                 backoff_base_s=30.0,
             ),
         )
-        await asyncio.sleep(0.1)  # the first attempt fails; the 30s backoff starts
+        await asyncio.wait_for(attempted.wait(), timeout=5.0)
+        for _ in range(4):  # let the failure land and the backoff arm
+            await asyncio.sleep(0)
         self.assertTrue(runner.cancel(submission.execution_id))
         started = time.monotonic()
         outcome = await runner.wait(submission.execution_id)
@@ -713,8 +722,12 @@ class ReviewRound20261204Tests(RunnerTestCase):
         release = asyncio.Event()
         started: list[str | None] = []
 
+        b_entered = asyncio.Event()
+
         async def hold(ctx: TaskContext, payload: Any) -> Any:
             started.append(ctx.account_id)
+            if ctx.account_id == "B":
+                b_entered.set()
             await release.wait()
             return None
 
@@ -722,7 +735,7 @@ class ReviewRound20261204Tests(RunnerTestCase):
         first = await runner.submit("example_plugin", "collect_data", account_id="A")
         second = await runner.submit("example_plugin", "collect_data", account_id="A")
         third = await runner.submit("example_plugin", "collect_data", account_id="B")
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(b_entered.wait(), timeout=5.0)
         # A holds its single slot and A's second entry parks; B still runs
         self.assertIn("B", started)
         self.assertEqual(started.count("A"), 1)
@@ -735,26 +748,31 @@ class ReviewRound20261204Tests(RunnerTestCase):
         running: list[int] = []
         release = asyncio.Event()
 
-        async def hold(ctx: TaskContext, payload: Any) -> Any:
+        first_entered = asyncio.Event()
+
+        async def counted_hold(ctx: TaskContext, payload: Any) -> Any:
             running.append(1)
+            first_entered.set()
             await release.wait()
             return None
 
         loose = _definition(
             task_id="loose",
-            fn=hold,
+            fn=counted_hold,
             policy=TaskExecutionPolicy(max_concurrency=5, concurrency_scope="plugin"),
         )
         strict = _definition(
             task_id="strict",
-            fn=hold,
+            fn=counted_hold,
             policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
         )
         runner = self.make_runner(loose, strict)
         submissions = [
             await runner.submit("example_plugin", "loose", account_id="a") for _ in range(3)
         ]
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(first_entered.wait(), timeout=5.0)
+        for _ in range(6):  # the remaining entries park, none may start
+            await asyncio.sleep(0)
         # the plugin bucket was built at the STRICTEST declaration, so
         # even the loose task's entries run one at a time
         self.assertEqual(len(running), 1)
@@ -782,12 +800,52 @@ class ReviewRound20261204Tests(RunnerTestCase):
             await release.wait()
             return None
 
-        runner = self.make_runner(_definition(fn=hold), max_per_account=1)
+        a_entered = asyncio.Event()
+
+        async def gating_hold(ctx: TaskContext, payload: Any) -> Any:
+            a_entered.set()
+            await release.wait()
+            return None
+
+        runner = self.make_runner(_definition(fn=gating_hold), max_per_account=1)
         await runner.submit("example_plugin", "collect_data", account_id="A")
         second = await runner.submit("example_plugin", "collect_data", account_id="A")
-        await asyncio.sleep(0.05)  # the first dispatches; the second parks
+        await asyncio.wait_for(a_entered.wait(), timeout=5.0)
+        for _ in range(4):  # the second entry parks behind the first
+            await asyncio.sleep(0)
         await runner.stop(timeout=0.2)
         self.assertIs(runner.get_status(second.execution_id), TaskExecutionState.CANCELLED)
+
+
+class ReviewRound2Tests(RunnerTestCase):
+    """The PR round's follow-on findings, pinned: a spontaneous
+    TaskCancelledError and a rogue CancelledError both complete the
+    record (wait never hangs), and non-Mapping payloads are rejected
+    at the submission boundary."""
+
+    async def test_a_spontaneous_task_cancelled_error_completes_the_record(self) -> None:
+        async def self_cancelling(ctx: TaskContext, payload: Any) -> Any:
+            raise TaskCancelledError("the callable cancelled itself")
+
+        runner = self.make_runner(_definition(fn=self_cancelling))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
+
+    async def test_a_rogue_cancelled_error_completes_the_record(self) -> None:
+        async def rogue(ctx: TaskContext, payload: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        runner = self.make_runner(_definition(fn=rogue))
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
+        self.assertIs(outcome.state, TaskExecutionState.INTERRUPTED)
+
+    async def test_non_mapping_payloads_raise_at_the_boundary(self) -> None:
+        runner = self.make_runner(_definition())
+        for bad in ([], [("target", "x")], "not-a-mapping"):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                await runner.submit("example_plugin", "collect_data", account_id="a", payload=bad)
 
 
 if __name__ == "__main__":
