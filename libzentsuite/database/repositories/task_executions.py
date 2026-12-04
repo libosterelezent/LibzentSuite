@@ -41,8 +41,8 @@ _INSERT_SQL = """INSERT INTO task_executions
 # rewrites a completed row — and the SQL stays self-contained.
 _UPDATE_STATE_SQL = """UPDATE task_executions
     SET state = ?, error = ?, result_json = ?,
-        started_at = COALESCE(?, started_at),
-        completed_at = COALESCE(?, completed_at),
+        started_at = COALESCE(started_at, ?),
+        completed_at = COALESCE(completed_at, ?),
         attempt_count = COALESCE(?, attempt_count)
     WHERE id = ? AND state NOT IN (
         'succeeded', 'failed', 'timed_out', 'cancelled',

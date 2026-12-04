@@ -100,15 +100,23 @@ class TaskExecutionRoundTripTests(_DbCase):
 
 class TaskExecutionQueryTests(_DbCase):
     async def test_recent_returns_newest_tail_oldest_first(self) -> None:
+        # fixed ascending timestamps: the ordering is the contract
+        # under test, never a clock coincidence (review round 2)
         for n in range(5):
-            await self.db.task_executions.create(_entry(id=f"exec-{n:03d}"))
+            await self.db.task_executions.create(_entry(id=f"exec-{n:03d}", created_at=1000.0 + n))
         rows = await self.db.task_executions.recent(3)
         self.assertEqual([r["id"] for r in rows], ["exec-002", "exec-003", "exec-004"])
 
     async def test_filters_and_together(self) -> None:
-        await self.db.task_executions.create(_entry(id="a", plugin_id="plugin_a"))
-        await self.db.task_executions.create(_entry(id="b", plugin_id="plugin_b"))
-        await self.db.task_executions.create(_entry(id="c", plugin_id="plugin_a"))
+        await self.db.task_executions.create(
+            _entry(id="a", plugin_id="plugin_a", created_at=1000.0)
+        )
+        await self.db.task_executions.create(
+            _entry(id="b", plugin_id="plugin_b", created_at=1001.0)
+        )
+        await self.db.task_executions.create(
+            _entry(id="c", plugin_id="plugin_a", created_at=1002.0)
+        )
         rows = await self.db.task_executions.recent(10, plugin_id="plugin_a")
         self.assertEqual([r["id"] for r in rows], ["a", "c"])
 
@@ -120,6 +128,18 @@ class TaskExecutionQueryTests(_DbCase):
         self.assertEqual([r["id"] for r in rows], ["running-1"])
         rows = await self.db.task_executions.recoverable(state="queued")
         self.assertEqual([r["id"] for r in rows], ["queued-1"])
+
+    async def test_the_first_timestamp_sticks(self) -> None:
+        # COALESCE(started_at, ?): the first non-None write wins and a
+        # later transition cannot move it (review round 2 — the SQL
+        # had the arguments flipped, so the newest value won)
+        await self.db.task_executions.create(_entry(id="ts-1", created_at=1000.0))
+        repo = self.db.task_executions
+        await repo.transition("ts-1", "running", started_at=111.0)
+        await repo.transition("ts-1", "failed", started_at=222.0, completed_at=333.0)
+        row = await repo.get("ts-1")
+        self.assertEqual(row["started_at"], 111.0)  # the first, not the last
+        self.assertEqual(row["completed_at"], 333.0)
 
 
 class TaskExecutionRestartTests(_DbCase):
