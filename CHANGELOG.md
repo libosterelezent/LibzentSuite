@@ -233,6 +233,31 @@ nothing can ship until that hold is lifted; see
   a one-shot task through its context and the callable runs through
   the central runner — no plugin loop anywhere; the unwired stack
   fails closed (ctx.tasks is None).
+- The Task Runtime's Stage 3 — recurrence (the integration addendum
+  sections 3-9, 15): the TaskScheduler, a timing authority that feeds
+  the existing runner — it decides WHEN an execution is requested;
+  the runner still owns admission and execution. Schedules pin the
+  definition version at creation: a replacement BLOCKS the schedule
+  (the registry rolls stale references forward for the trail, but a
+  live schedule never substitutes silently), an unloaded definition
+  stops it. One occurrence at a time per schedule by construction —
+  a schedule with an active occurrence holds no heap entry, and the
+  outcome tail owns the next slot: fixed delay lands it after the
+  outcome, fixed rate on the schedule's own timeline with the
+  SKIP/COALESCE misfire policy when a callable overruns its slot.
+  Rejected admissions retry with bounded exponential backoff and
+  escalate to BLOCKED; failures apply the declared
+  CONTINUE/PAUSE/STOP policy; ends_at completes the schedule. The
+  persistence: the task_schedules table (migration v21) with
+  revision-guarded writes, the occurrence identity (schedule_id,
+  occurrence_number) riding the execution trail — the unique index is
+  the duplicate-dispatch guard — and the ten TaskSchedule* events
+  (never the payload). Recurrence is a declared capability
+  (recurrence_allowed, off by default); the runner delegates
+  schedule/cancel/pause/resume/get/list and stops its timers before
+  draining, and the plugin facade carries the same surface with its
+  identity pinned. 41 tests (28 over the data layer, 13 over the
+  engine).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
   guidelines apply to `libzentsuite/**` via the object form; the four
