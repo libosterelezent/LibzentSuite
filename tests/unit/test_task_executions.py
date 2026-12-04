@@ -1,8 +1,10 @@
-"""Task execution repository tests (migration v19).
+"""Task execution repository tests (migrations v19/v20).
 
 Deterministic and offline over a disposable file database. Covers the
 create/transition/read round-trip, JSON decode, filters, the recovery
-query, and restart survival. NEVER touches the real ``state/`` directory.
+query, restart survival, the bounded-JSON cap policy, attempt counts,
+the terminal-row guard, and nullable identity fields. NEVER touches
+the real ``state/`` directory.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from libzentsuite.database.connection import DatabaseError
 from libzentsuite.database.db import Database
 
 
@@ -140,6 +143,111 @@ class TaskExecutionValidationTests(_DbCase):
     async def test_unserializable_payload_rejected(self) -> None:
         with self.assertRaises(ValueError):
             await self.db.task_executions.create(_entry(payload={"bad": object()}))
+
+
+class TaskExecutionBoundedJsonTests(_DbCase):
+    """The cap bounds the STRUCTURE, never the text: an oversized value
+    is stored as a parseable truncation marker, and a row whose stored
+    JSON no longer parses never blocks a read or recovery."""
+
+    async def test_oversized_result_round_trips_as_marker(self) -> None:
+        await self.db.task_executions.create(_entry())
+        await self.db.task_executions.transition(
+            "exec-001", "succeeded", result={"blob": "x" * 5000}, completed_at=2000.0
+        )
+        row = await self.db.task_executions.get("exec-001")
+        assert row is not None
+        self.assertEqual(row["state"], "succeeded")
+        self.assertIsInstance(row["result"], dict)
+        self.assertIs(row["result"]["_truncated"], True)
+        self.assertGreater(row["result"]["bytes"], 2000)
+
+    async def test_oversized_payload_stored_as_marker(self) -> None:
+        await self.db.task_executions.create(_entry(payload={"blob": "y" * 5000}))
+        row = await self.db.task_executions.get("exec-001")
+        assert row is not None
+        self.assertIsInstance(row["payload"], dict)
+        self.assertIs(row["payload"]["_truncated"], True)
+        self.assertGreater(row["payload"]["bytes"], 2000)
+
+    async def test_invalid_stored_json_never_blocks_reads(self) -> None:
+        # simulate a row written before the marker policy: sliced,
+        # unparseable result text in the middle of otherwise-good rows
+        await self.db.task_executions.create(_entry())
+        await self.db.task_executions.create(_entry(id="exec-002"))
+        await self.db.connection.execute(
+            "UPDATE task_executions SET result_json = ? WHERE id = ?",
+            ('{"sliced": ', "exec-001"),
+        )
+        row = await self.db.task_executions.get("exec-001")
+        assert row is not None
+        self.assertEqual(row["result"], {"_invalid": True})
+        rows = await self.db.task_executions.recent(10)
+        self.assertEqual(len(rows), 2)
+        self.assertIn({"_invalid": True}, [r["result"] for r in rows])
+        recoverable = await self.db.task_executions.recoverable(state="queued")
+        self.assertEqual(len(recoverable), 2)
+
+
+class TaskExecutionAttemptTests(_DbCase):
+    async def test_attempt_count_updates_when_given(self) -> None:
+        await self.db.task_executions.create(_entry())
+        await self.db.task_executions.transition("exec-001", "running", started_at=1000.0)
+        await self.db.task_executions.transition(
+            "exec-001", "succeeded", completed_at=2000.0, attempt_count=3
+        )
+        row = await self.db.task_executions.get("exec-001")
+        assert row is not None
+        self.assertEqual(row["attempt_count"], 3)
+
+    async def test_attempt_count_preserved_when_absent(self) -> None:
+        await self.db.task_executions.create(_entry())
+        await self.db.task_executions.transition(
+            "exec-001", "running", started_at=1000.0, attempt_count=2
+        )
+        await self.db.task_executions.transition("exec-001", "succeeded", completed_at=2000.0)
+        row = await self.db.task_executions.get("exec-001")
+        assert row is not None
+        self.assertEqual(row["attempt_count"], 2)
+
+
+class TaskExecutionTerminalGuardTests(_DbCase):
+    async def test_terminal_row_is_not_overwritten(self) -> None:
+        await self.db.task_executions.create(_entry())
+        await self.db.task_executions.transition(
+            "exec-001", "succeeded", result={"records": 42}, completed_at=2000.0
+        )
+        with self.assertRaises(DatabaseError):
+            await self.db.task_executions.transition("exec-001", "running", error="late write")
+        row = await self.db.task_executions.get("exec-001")
+        assert row is not None
+        self.assertEqual(row["state"], "succeeded")
+        self.assertEqual(row["result"], {"records": 42})
+        self.assertEqual(row["error"], "")
+
+    async def test_transition_unknown_id_raises(self) -> None:
+        with self.assertRaises(DatabaseError):
+            await self.db.task_executions.transition("no-such-id", "running")
+
+
+class TaskExecutionNullableFieldsTests(_DbCase):
+    async def test_explicit_none_fields_round_trip_empty(self) -> None:
+        await self.db.task_executions.create(
+            _entry(
+                account_id=None,
+                correlation_id=None,
+                workspace_execution_id=None,
+                requested_by=None,
+                idempotency_key=None,
+            )
+        )
+        row = await self.db.task_executions.get("exec-001")
+        assert row is not None
+        self.assertEqual(row["account_id"], "")
+        self.assertEqual(row["correlation_id"], "")
+        self.assertEqual(row["workspace_execution_id"], "")
+        self.assertEqual(row["requested_by"], "")
+        self.assertEqual(row["idempotency_key"], "")
 
 
 if __name__ == "__main__":
