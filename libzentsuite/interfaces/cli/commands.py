@@ -180,14 +180,16 @@ HELP: dict[str, tuple[str, str, str]] = {
         "<account> [n] [DEBUG|INFO|WARNING|ERROR] [--live]",
         "one client's log tail",
         "structured log tail for ONE account (default: last 20; severity"
-        " UPPERCASE as the trailing arg)",
+        " as the trailing arg — lowercase counts when it is not the only"
+        " arg)",
     ),
     "global-log": (
         "[n] [DEBUG|INFO|WARNING|ERROR] [--live]",
         "the suite's own logs",
         "framework log tail — entries with no account context (default:"
-        " last 20; severity UPPERCASE as the trailing arg). The legacy"
-        " 'logs' verb routes here when no account is given",
+        " last 20; severity as the trailing arg — lowercase counts when"
+        " it is not the only arg). The legacy 'logs' verb routes here"
+        " when no account is given",
     ),
     # compat alias — NOT in HELP_GROUPS, so the overview never shows it;
     # the entry exists so `help logs` and its usage errors resolve
@@ -538,9 +540,7 @@ async def run_command(
     if cmd == "log":
         live = _strip_live(list(args))
         rest = live.rest
-        severity: str | None = None
-        if rest and rest[-1] in ("DEBUG", "INFO", "WARNING", "ERROR"):
-            severity = rest.pop(-1)  # exact-case: account names are lowercase
+        severity = _pop_trailing_severity(rest)
         if not rest:
             raise UsageError(f"usage: log {HELP['log'][0]}")
         account: str | None = rest.pop(0)
@@ -565,9 +565,7 @@ async def run_command(
     if cmd == "global-log":
         live = _strip_live(list(args))
         rest = live.rest
-        severity = None
-        if rest and rest[-1] in ("DEBUG", "INFO", "WARNING", "ERROR"):
-            severity = rest.pop(-1)
+        severity = _pop_trailing_severity(rest)
         limit = 20
         if rest:
             if not rest[0].lstrip("-").isdigit():
@@ -591,9 +589,7 @@ async def run_command(
         # form routes to the new verbs — an account selects that client's
         # logs, no account shows the suite's own
         rest = list(args)
-        severity = None
-        if rest and rest[-1] in ("DEBUG", "INFO", "WARNING", "ERROR"):
-            severity = rest.pop(-1)
+        severity = _pop_trailing_severity(rest)
         limit, account = _tail_args(cmd, rest)
         if account:
             return format_logs(await api.logs_tail(limit, account=account, severity=severity))
@@ -764,6 +760,29 @@ def _check_level_owner(level: str, owner: str | None, ctx: str) -> None:
         raise UsageError(f"{ctx}: level {level!r} needs an owner")
     if level == "account_plugin" and owner is not None and "/" not in owner:
         raise UsageError(f"{ctx}: account_plugin owner must be '<account>/<plugin>', got {owner!r}")
+
+
+#: the trailing-severity vocabulary for the log verbs
+_SEVERITIES = ("DEBUG", "INFO", "WARNING", "ERROR")
+
+
+def _pop_trailing_severity(rest: list[str]) -> str | None:
+    """Pop the trailing severity token off a log verb's arg list.
+
+    UPPERCASE matches in any position (``logs ERROR`` stays a
+    severity filter). A lowercase token matches only when something
+    precedes it: ``logs 50 error`` severity-filters — the old
+    ``.upper()`` behavior the round-3 reaudit restored (RA-2) —
+    while a bare ``logs error`` remains an ACCOUNT filter, because
+    account names are lowercase and a lone token cannot be both.
+    """
+    if not rest:
+        return None
+    if rest[-1] in _SEVERITIES:
+        return rest.pop(-1)
+    if len(rest) >= 2 and rest[-1].upper() in _SEVERITIES:
+        return rest.pop(-1).upper()
+    return None
 
 
 def _tail_args(cmd: str, args: Sequence[str]) -> tuple[int, str | None]:

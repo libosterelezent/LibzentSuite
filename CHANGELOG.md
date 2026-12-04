@@ -193,6 +193,14 @@ nothing can ship until that hold is lifted; see
   to the wiring wave — an unwired source warned on every boot. 160
   deterministic tests across the subsystem, built in parallel by
   three subagents.
+- CLI log verbs (`log`, `global-log`, the `logs` alias) accept a
+  lowercase trailing severity again — RA-2, the round-3 regression
+  that made `logs 50 error` silently account-filter: the trailing
+  token matches case-insensitively when it is not the only argument
+  (a bare lowercase word stays an account name — account names are
+  lowercase). `logs alpha error` now combines account + severity,
+  previously a usage error. The RA-2 expectedFailure is flipped
+  green.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
   guidelines apply to `libzentsuite/**` via the object form; the four
