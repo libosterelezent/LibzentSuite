@@ -836,6 +836,31 @@ class ReviewRound2Tests(RunnerTestCase):
         outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
         self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
 
+    async def test_a_native_cancel_during_backoff_completes_the_record(self) -> None:
+        # review round 3's prescribed shape: the callable schedules its
+        # own task's cancellation and raises a retryable failure — the
+        # cancel lands during the backoff wait, outside the attempt's
+        # own try, and the record must still reach a terminal state
+        async def self_cancelling_flaky(ctx: TaskContext, payload: Any) -> Any:
+            task = asyncio.current_task()
+            assert task is not None
+            asyncio.get_running_loop().call_soon(task.cancel)
+            raise TransientError("transient")
+
+        runner = self.make_runner(_definition(fn=self_cancelling_flaky))
+        submission = await runner.submit(
+            "example_plugin",
+            "collect_data",
+            account_id="a",
+            retry_policy=RetryPolicy(
+                retry_on=frozenset({TransientError}),
+                max_attempts=3,
+                backoff_base_s=30.0,
+            ),
+        )
+        outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
+        self.assertIs(outcome.state, TaskExecutionState.INTERRUPTED)
+
     async def test_a_rogue_cancelled_error_completes_the_record(self) -> None:
         async def rogue(ctx: TaskContext, payload: Any) -> Any:
             raise asyncio.CancelledError()
@@ -850,6 +875,204 @@ class ReviewRound2Tests(RunnerTestCase):
         for bad in ([], [("target", "x")], "not-a-mapping"):
             with self.subTest(bad=bad), self.assertRaises(TypeError):
                 await runner.submit("example_plugin", "collect_data", account_id="a", payload=bad)
+
+
+class ReviewRound3Tests(RunnerTestCase):
+    """Round 3: a stale bucket never outlives the declaration that set
+    it. Unregister, deactivate, and cross-plugin redeclarations all
+    rebuild the capacity once the old holders drain — and while old
+    holders run, new entries park rather than over-admit."""
+
+    async def _hold(self, running: list[int], entered: asyncio.Event, release: asyncio.Event) -> Any:
+        async def hold(ctx: TaskContext, payload: Any) -> Any:
+            running.append(1)
+            entered.set()
+            await release.wait()
+            return None
+
+        return hold
+
+    async def test_an_unregistered_task_releases_its_bucket_capacity(self) -> None:
+        running: list[int] = []
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        hold = await self._hold(running, entered, release)
+
+        wide = _definition(
+            task_id="wide",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin"),
+        )
+        runner = self.make_runner(wide)
+        first = await runner.submit("example_plugin", "wide", account_id="a")
+        second = await runner.submit("example_plugin", "wide", account_id="a")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        for _ in range(6):
+            await asyncio.sleep(0)
+        self.assertEqual(len(running), 2)  # the capacity-2 bucket admits both
+        release.set()
+        for submission in (first, second):
+            await runner.wait(submission.execution_id, timeout=5.0)
+
+        # the wide task is gone; a narrow task declares 1 for the same
+        # bucket — the stale capacity 2 died with the declarations
+        self.registry.unregister("example_plugin", "wide")
+        narrow = _definition(
+            task_id="narrow",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        self.registry.register(narrow)
+        running.clear()
+        entered.clear()
+        release.clear()
+        b_first = await runner.submit("example_plugin", "narrow", account_id="a")
+        b_second = await runner.submit("example_plugin", "narrow", account_id="a")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        for _ in range(6):
+            await asyncio.sleep(0)
+        self.assertEqual(len(running), 1)  # rebuilt at 1: the second entry parks
+        release.set()
+        for submission in (b_first, b_second):
+            await runner.wait(submission.execution_id, timeout=5.0)
+
+    async def test_a_deactivated_plugin_releases_its_bucket_capacity(self) -> None:
+        running: list[int] = []
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        hold = await self._hold(running, entered, release)
+
+        wide = _definition(
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin"),
+        )
+        runner = self.make_runner(wide)
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        release.set()
+        await runner.wait(submission.execution_id, timeout=5.0)
+
+        # the plugin unloads; a NEW task of its reload declares 1 for
+        # the same bucket (the retained task is inactive, so no
+        # declaration conflict — the runner owns the capacity rebuild)
+        self.registry.deactivate_plugin("example_plugin")
+        narrow = _definition(
+            task_id="narrow",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        self.registry.register(narrow)
+        running.clear()
+        entered.clear()
+        release.clear()
+        n_first = await runner.submit("example_plugin", "narrow", account_id="a")
+        n_second = await runner.submit("example_plugin", "narrow", account_id="a")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        for _ in range(6):
+            await asyncio.sleep(0)
+        self.assertEqual(len(running), 1)
+        release.set()
+        for submission in (n_first, n_second):
+            await runner.wait(submission.execution_id, timeout=5.0)
+
+    async def test_a_cross_plugin_redeclaration_rebuilds_the_account_bucket(self) -> None:
+        running: list[int] = []
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        hold = await self._hold(running, entered, release)
+
+        wide = _definition(
+            plugin_id="plugin_one",
+            task_id="wide",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="account"),
+        )
+        runner = self.make_runner(wide)
+        submission = await runner.submit("plugin_one", "wide", account_id="acct")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        release.set()
+        await runner.wait(submission.execution_id, timeout=5.0)
+
+        # plugin_one's account-scoped task is gone; plugin_two declares
+        # 1 for the same (account, acct) bucket
+        self.registry.unregister("plugin_one", "wide")
+        narrow = _definition(
+            plugin_id="plugin_two",
+            task_id="narrow",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="account"),
+        )
+        self.registry.register(narrow)
+        running.clear()
+        entered.clear()
+        release.clear()
+        n_first = await runner.submit("plugin_two", "narrow", account_id="acct")
+        n_second = await runner.submit("plugin_two", "narrow", account_id="acct")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        for _ in range(6):
+            await asyncio.sleep(0)
+        self.assertEqual(len(running), 1)
+        release.set()
+        for submission in (n_first, n_second):
+            await runner.wait(submission.execution_id, timeout=5.0)
+
+    async def test_new_entries_park_while_stale_holders_run(self) -> None:
+        # the transition window: the wide task is RUNNING (holding a
+        # permit of the capacity-2 bucket) when the narrow declaration
+        # registers. The narrow entries park rather than over-admit,
+        # and the rebuild happens when the last holder drains. The
+        # proof is PEAK CONCURRENCY: at no point do two executions
+        # overlap — the stale bucket parked the narrow entries until
+        # the drain, and the rebuilt capacity-1 bucket serialized them
+        running: list[str] = []
+        release = asyncio.Event()
+        entered = asyncio.Event()
+        live = 0
+        peak = 0
+
+        async def counted_hold(ctx: TaskContext, payload: Any) -> Any:
+            nonlocal live, peak
+            live += 1
+            peak = max(peak, live)
+            running.append(ctx.task_id)
+            entered.set()
+            await release.wait()
+            live -= 1
+            return None
+
+        wide = _definition(
+            fn=counted_hold,
+            policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin"),
+        )
+        runner = self.make_runner(wide)
+        wide_submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+
+        # the plugin unloads WHILE the wide execution still runs: the
+        # declaration retires, the execution keeps its permit — the
+        # window where the bucket is stale with a live holder
+        self.registry.deactivate_plugin("example_plugin")
+        narrow = _definition(
+            task_id="narrow",
+            fn=counted_hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        self.registry.register(narrow)
+        n_first = await runner.submit("example_plugin", "narrow", account_id="a")
+        n_second = await runner.submit("example_plugin", "narrow", account_id="a")
+        for _ in range(6):
+            await asyncio.sleep(0)
+        # only the wide holder runs; the narrow entries parked (stale)
+        self.assertEqual(running, ["collect_data"])
+
+        release.set()
+        await runner.wait(wide_submission.execution_id, timeout=5.0)
+        await runner.wait(n_first.execution_id, timeout=5.0)
+        await runner.wait(n_second.execution_id, timeout=5.0)
+        # all three ran, never two at once: the stale window parked,
+        # the rebuilt capacity-1 bucket serialized
+        self.assertEqual(sorted(running), ["collect_data", "narrow", "narrow"])
+        self.assertEqual(peak, 1)
 
 
 if __name__ == "__main__":

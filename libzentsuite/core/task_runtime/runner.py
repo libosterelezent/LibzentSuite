@@ -165,9 +165,10 @@ class _Execution:
     #: the execution task once dispatched
     task: asyncio.Task[None] | None = None
 
-    #: scope permits held for this execution: acquired by the dispatch
-    #: worker before the spawn, released by the execution task
-    permits: list[asyncio.Semaphore] = field(default_factory=list)
+    #: scope buckets this execution holds a permit of: acquired by
+    #: the dispatch worker before the spawn, released by the
+    #: execution task
+    permits: list[_ScopeBucket] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +188,31 @@ class _QueueEntry:
         if not isinstance(other, _QueueEntry):
             return NotImplemented
         return (-self.priority, self.seq) < (-other.priority, other.seq)
+
+
+@dataclass
+class _ScopeBucket:
+    """One shared concurrency bucket and its lifecycle.
+
+    The semaphore is the capacity; ``holders`` counts outstanding
+    permits (the runner performs every acquire and release, so the
+    count is exact). ``stale_bound`` is the capacity the ACTIVE
+    declarations name when it no longer matches this bucket's: a
+    live semaphore cannot shrink underneath its holders, so new
+    entries park until the bucket drains, and the last release
+    rebuilds the bucket at the new bound — a stale bucket never
+    outlives the declaration that set it (review round 3's finding).
+    """
+
+    key: tuple[str, str | tuple[str, str]]
+    capacity: int
+    semaphore: asyncio.Semaphore = field(init=False)
+    holders: int = 0
+    stale_bound: int | None = None
+    parked: list[_QueueEntry] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.semaphore = asyncio.Semaphore(self.capacity)
 
 
 def _error_text(exc: Exception) -> str:
@@ -248,18 +274,12 @@ class TaskRunner:
         self._bus = bus
         self._max_per_plugin = max_per_plugin
         self._max_per_account = max_per_account
-        self._global_slots = asyncio.Semaphore(max_running)
-        self._plugin_slots: dict[str, asyncio.Semaphore] = {}
-        self._account_slots: dict[str, asyncio.Semaphore] = {}
-        self._policy_slots: dict[tuple[str, str | tuple[str, str]], asyncio.Semaphore] = {}
+        self._global_bucket = _ScopeBucket(("runner-global", "global"), max_running)
+        self._plugin_buckets: dict[str, _ScopeBucket] = {}
+        self._account_buckets: dict[str, _ScopeBucket] = {}
+        self._policy_buckets: dict[tuple[str, str | tuple[str, str]], _ScopeBucket] = {}
         self._records: dict[str, _Execution] = {}
         self._queue: asyncio.PriorityQueue[_QueueEntry] = asyncio.PriorityQueue()
-        #: entries parked on a full scope's semaphore, keyed by the
-        #: semaphore object: freed capacity re-offers its list. A full
-        #: scope parks its own entry, never the worker (review
-        #: 2026-12-04: one parked scope must not delay unrelated
-        #: accounts or plugins).
-        self._parked: dict[asyncio.Semaphore, list[_QueueEntry]] = {}
         self._seq = itertools.count()
         self._worker: asyncio.Task[None] | None = None
         self._stopping = False
@@ -455,11 +475,11 @@ class TaskRunner:
             if not entry.record.state.is_terminal:
                 self._apply_state(entry.record, TaskExecutionState.CANCELLED)
         # 2b. parked work too: it never dispatched either
-        for parked in self._parked.values():
-            for entry in parked:
+        for bucket in self._live_buckets():
+            for entry in bucket.parked:
                 if not entry.record.state.is_terminal:
                     self._apply_state(entry.record, TaskExecutionState.CANCELLED)
-        self._parked.clear()
+            bucket.parked.clear()
 
         # 3. signal active executions (12's order: transition, then token)
         active = [
@@ -557,9 +577,9 @@ class TaskRunner:
         try:
             full_scope = await self._try_acquire_permits(record)
             if full_scope is not None:
-                # a full scope parks THIS entry (8.3) — never the
-                # worker: unrelated scopes keep dispatching
-                self._parked.setdefault(full_scope, []).append(entry)
+                # a full or stale scope parks THIS entry (8.3) —
+                # never the worker: unrelated scopes keep dispatching
+                full_scope.parked.append(entry)
                 return
             if record.state.is_terminal:
                 # cancelled between admission and start
@@ -579,44 +599,80 @@ class TaskRunner:
                 self._apply_state(record, TaskExecutionState.REJECTED)
             LOG.exception("dispatch failed for execution %s", record.execution_id)
 
-    async def _try_acquire_permits(self, record: _Execution) -> asyncio.Semaphore | None:
-        """Take every applicable scope permit without ever blocking.
+    async def _try_acquire_permits(self, record: _Execution) -> _ScopeBucket | None:
+        """Take one permit of every applicable scope, never blocking.
 
         The dispatch worker is the ONLY permit acquirer, so a miss is
         a fact, not a race: what is full stays full until a completing
-        execution releases it. On a miss everything already taken is
-        returned and the full semaphore comes back — the caller parks
-        the entry on it, and the scope's release re-offers it.
+        execution releases it. A full scope parks its own entry (8.3)
+        — never the worker — and so does a STALE bucket: its capacity
+        no longer matches the active declarations, but live
+        executions still hold permits, and a live semaphore cannot
+        shrink underneath them — the bucket rebuilds at the new bound
+        when its last holder releases (review round 3's finding).
         Awaiting acquire on the not-locked fast path never yields, so
         the take is atomic on the event loop.
         """
-        full: asyncio.Semaphore | None = None
-        for semaphore in self._semaphores_for(record):
-            if semaphore.locked():
-                full = semaphore
+        full: _ScopeBucket | None = None
+        for bucket in self._buckets_for(record):
+            if bucket.stale_bound is not None or bucket.semaphore.locked():
+                full = bucket
                 break
-            await semaphore.acquire()
-            record.permits.append(semaphore)
+            await bucket.semaphore.acquire()
+            bucket.holders += 1
+            record.permits.append(bucket)
         if full is not None:
             self._release_permits(record)
         return full
 
     def _release_permits(self, record: _Execution) -> None:
         """Return every permit this record still holds (idempotent),
-        then re-offer the entries parked on the freed scopes:
-        released capacity is what wakes parked work."""
+        then wake what the freed capacity serves: the entries parked
+        on the bucket, or — when the last holder drains a stale
+        bucket — the rebuild that swaps it to the active bound."""
         permits, record.permits = record.permits, []
-        reoffer: list[_QueueEntry] = []
-        for semaphore in permits:
-            semaphore.release()
-            parked = self._parked.pop(semaphore, None)
-            if parked:
-                reoffer.extend(parked)
-        for entry in reoffer:
+        for bucket in permits:
+            bucket.semaphore.release()
+            bucket.holders -= 1
+            if bucket.holders == 0 and bucket.stale_bound is not None:
+                self._rebuild_bucket(bucket)
+            elif bucket.parked:
+                # take the list: a later release must not re-queue
+                # entries the first re-offer already dispatched
+                parked, bucket.parked = bucket.parked, []
+                self._reoffer(parked)
+
+    def _rebuild_bucket(self, bucket: _ScopeBucket) -> None:
+        """Swap a drained, stale bucket for a fresh one at the bound
+        the active declarations name; its parked entries were waiting
+        for exactly this."""
+        bound = bucket.stale_bound
+        if bound is None:  # unreachable: the caller checked
+            return
+        fresh = _ScopeBucket(bucket.key, bound)
+        if self._policy_buckets.get(bucket.key) is bucket:
+            self._policy_buckets[bucket.key] = fresh
+        parked, bucket.parked = bucket.parked, []
+        bucket.stale_bound = None
+        self._reoffer(parked)
+
+    def _reoffer(self, parked: list[_QueueEntry]) -> None:
+        """Queue the parked entries that are still alive."""
+        for entry in parked:
             if not entry.record.state.is_terminal:
                 self._queue.put_nowait(entry)
 
-    def _semaphores_for(self, record: _Execution) -> list[asyncio.Semaphore]:
+    def _live_buckets(self) -> list[_ScopeBucket]:
+        """Every bucket the runner tracks (the teardown drains them
+        all)."""
+        return [
+            self._global_bucket,
+            *self._plugin_buckets.values(),
+            *self._account_buckets.values(),
+            *self._policy_buckets.values(),
+        ]
+
+    def _buckets_for(self, record: _Execution) -> list[_ScopeBucket]:
         """Every scope bound applying to this execution, in fixed order.
 
         Section 8.1's combination rule: each scope's bound applies
@@ -626,42 +682,48 @@ class TaskRunner:
         executions that carry an account: no account means no account
         scope to bound, not an unbounded one.
 
-        A shared scope bucket's capacity is the STRICTEST bound any
-        active definition declares for that key (review 2026-12-04 —
-        first-seen must not silently win over a stricter declaration),
-        computed when the bucket is first use. The registry's
-        one-bound-per-bucket invariant (a different declaration is
-        rejected at registration) guarantees every sharer of a bucket
-        names the same capacity, so no later declaration can conflict
-        with a live bucket (review round 2's reopen).
+        The policy bucket's capacity follows the ACTIVE declarations:
+        a dispatch that finds the bucket naming a different capacity
+        marks it stale, rebuilds it immediately when nothing holds
+        it, and parks new entries until the last holder releases
+        otherwise — a stale bucket never outlives the declaration
+        that set it, and a live semaphore never shrinks underneath
+        running executions (review round 3's finding: unregister,
+        deactivate, and cross-plugin redeclarations all land here).
         """
         definition = record.definition
         if definition is None:  # unreachable: only accepted records dispatch
             return []
         policy = definition.execution_policy
-        semaphores: list[asyncio.Semaphore] = []
+        buckets: list[_ScopeBucket] = []
         if policy.max_concurrency is not None:
             key = _policy_scope_key(policy.concurrency_scope, record)
-            semaphore = self._policy_slots.get(key)
-            if semaphore is None:
-                semaphore = asyncio.Semaphore(self._strictest_bound(definition, record))
-                self._policy_slots[key] = semaphore
-            semaphores.append(semaphore)
+            bucket = self._policy_buckets.get(key)
+            if bucket is None:
+                bucket = _ScopeBucket(key, self._strictest_bound(definition, record))
+                self._policy_buckets[key] = bucket
+            elif bucket.capacity != self._strictest_bound(definition, record):
+                bucket.stale_bound = self._strictest_bound(definition, record)
+                if bucket.holders == 0:
+                    # nothing holds the stale capacity: swap now
+                    self._rebuild_bucket(bucket)
+                    bucket = self._policy_buckets[key]
+            buckets.append(bucket)
         if self._max_per_plugin is not None:
-            semaphore = self._plugin_slots.get(definition.plugin_id)
-            if semaphore is None:
-                semaphore = asyncio.Semaphore(self._max_per_plugin)
-                self._plugin_slots[definition.plugin_id] = semaphore
-            semaphores.append(semaphore)
+            bucket = self._plugin_buckets.get(definition.plugin_id)
+            if bucket is None:
+                bucket = _ScopeBucket(("runner-plugin", definition.plugin_id), self._max_per_plugin)
+                self._plugin_buckets[definition.plugin_id] = bucket
+            buckets.append(bucket)
         account_id = record.request.account_id
         if self._max_per_account is not None and account_id is not None:
-            semaphore = self._account_slots.get(account_id)
-            if semaphore is None:
-                semaphore = asyncio.Semaphore(self._max_per_account)
-                self._account_slots[account_id] = semaphore
-            semaphores.append(semaphore)
-        semaphores.append(self._global_slots)
-        return semaphores
+            bucket = self._account_buckets.get(account_id)
+            if bucket is None:
+                bucket = _ScopeBucket(("runner-account", account_id), self._max_per_account)
+                self._account_buckets[account_id] = bucket
+            buckets.append(bucket)
+        buckets.append(self._global_bucket)
+        return buckets
 
     def _strictest_bound(self, definition: TaskDefinition, record: _Execution) -> int:
         """The minimum ``max_concurrency`` declared by any ACTIVE
@@ -760,18 +822,6 @@ class TaskRunner:
                         continue
                     self._apply_state(record, TaskExecutionState.FAILED, error=_error_text(exc))
                     return
-                except asyncio.CancelledError:
-                    # never swallow a cancellation. Teardown's hard
-                    # cancel lands here AFTER its drain already
-                    # published INTERRUPTED, so the record is terminal
-                    # and stays untouched. A ROGUE cancellation (no
-                    # shutdown in flight) must still complete the
-                    # record — INTERRUPTED is the honest terminal —
-                    # or wait() would hang on a RUNNING ghost
-                    # (review round 2, 2026-12-04)
-                    if not record.state.is_terminal:
-                        self._apply_state(record, TaskExecutionState.INTERRUPTED)
-                    raise
                 except Exception as exc:
                     if retry is not None and self._retryable_failure(exc, record, retry):
                         if not await self._attempt_backoff(record, retry):
@@ -782,6 +832,19 @@ class TaskRunner:
                     return
                 self._apply_state(record, TaskExecutionState.SUCCEEDED, result=result)
                 return
+        except asyncio.CancelledError:
+            # never swallow a cancellation — wherever it lands: in
+            # the callable, in a retry backoff wait (review round
+            # 3's finding: it used to escape the attempt's own try
+            # and strand the record), or as teardown's hard cancel
+            # after the drain already published INTERRUPTED (the
+            # record is terminal and stays untouched). Any other
+            # landing still completes the record — INTERRUPTED is
+            # the honest terminal — so wait() can never hang on a
+            # RUNNING ghost
+            if not record.state.is_terminal:
+                self._apply_state(record, TaskExecutionState.INTERRUPTED)
+            raise
         finally:
             self._release_permits(record)
 
