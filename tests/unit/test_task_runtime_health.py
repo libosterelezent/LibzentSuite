@@ -186,7 +186,7 @@ class HealthSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_schedule_counts_surface_live_schedules(self) -> None:
         runner = self.make_runner(_definition())
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -201,7 +201,7 @@ class HealthSourceTests(unittest.IsolatedAsyncioTestCase):
         # the bare policy keeps requires_account at its real default:
         # every admission is refused, the escalation BLOCKS (6.3)
         runner = self.make_runner(_definition(policy=TaskExecutionPolicy()))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},

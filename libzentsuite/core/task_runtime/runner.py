@@ -66,7 +66,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
-from .context import CancellationToken, TaskCancelledError, TaskContext
+from .context import CancellationToken, TaskCancelledError, TaskContext, TaskServices
 from .definitions import TaskReference
 from .events import (
     TaskExecutionCancelled,
@@ -99,6 +99,7 @@ from .schedules import (
 from .scheduling import TaskScheduler
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Any, TypedDict
 
     from libzentsuite.core.event_bus import Event
@@ -136,6 +137,22 @@ _RUNNING_LIKE_STATES = frozenset({TaskExecutionState.RUNNING, TaskExecutionState
 def _wall_datetime(ts: float | None) -> datetime | None:
     """Epoch seconds -> the aware UTC datetime the snapshot reports."""
     return datetime.fromtimestamp(ts, tz=UTC) if ts is not None else None
+
+
+class _BusEventSink:
+    """The context's events seam: the bus's own publish, isolated per
+    subscriber (17.8) — a raising subscriber never fails the execution
+    that published."""
+
+    __slots__ = ("_bus",)
+
+    def __init__(self, bus: Any) -> None:
+        self._bus = bus
+
+    async def publish(self, event: Any) -> list[Any] | None:
+        """Await the bus's subscriber delivery (the diagnostics the
+        callable may want); isolation is the bus's contract."""
+        return await self._bus.publish(event)
 
 
 class _EventPublisher(Protocol):
@@ -319,6 +336,11 @@ class TaskRunner:
         self._last_dispatch_at: float | None = None
         self._last_completion_at: float | None = None
         self._consecutive_rejections = 0
+        # the (account, plugin) -> paced-services resolver, late-bound
+        # by the bootstrap once the plugin manager exists (the W4
+        # late-binding precedent): None leaves callables without
+        # sends — fail-closed, never a raw client
+        self._services_factory: Callable[[str, str], Any] | None = None
         self._stop_task: asyncio.Task[None] | None = None
         # declaration changes reconcile the buckets the moment they
         # happen: the registry's mutation observer (round 5's finding
@@ -528,7 +550,7 @@ class TaskRunner:
             raise RuntimeError(f"execution {execution_id!r} completed without an outcome")
         return outcome
 
-    def schedule(
+    async def schedule(
         self,
         plugin_id: str,
         task_id: str,
@@ -569,7 +591,7 @@ class TaskRunner:
                 ),
             )
         reference = TaskReference(plugin_id=plugin_id, task_id=task_id, version=definition.version)
-        return self._scheduler.schedule(
+        return await self._scheduler.schedule(
             reference,
             payload=dict(payload),
             recurrence=recurrence,
@@ -603,11 +625,57 @@ class TaskRunner:
         plugin_id: str | None = None,
         account_id: str | None = None,
         state: TaskScheduleState | None = None,
+        limit: int = 100,
     ) -> tuple[TaskSchedule, ...]:
-        """The live schedules' snapshots, filtered."""
+        """The live schedules' snapshots, filtered and bounded by
+        ``limit`` (section 4), id-sorted."""
         return self._scheduler.list_schedules(
-            plugin_id=plugin_id, account_id=account_id, state=state
+            plugin_id=plugin_id, account_id=account_id, state=state, limit=limit
         )
+
+    def register_definition(self, definition: TaskDefinition) -> None:
+        """Register one task definition into the runtime's registry
+        (the plugin-manager enable path). The scheduler's registry
+        observer unblocks recovered schedules the moment their
+        definitions appear (9.3). Idempotent for an identical
+        re-registration — a second account's instance of the same
+        plugin registers the same class-level definition; a different
+        version under a live key raises through the registry's rules."""
+        try:
+            self._registry.register(definition)
+        except TaskRegistryError:
+            resolved = self._registry.resolve(definition.plugin_id, definition.id)
+            if resolved.version != definition.version:
+                raise
+            LOG.debug(
+                "task %s of plugin %s already registered at v%d (another account's instance)",
+                definition.id,
+                definition.plugin_id,
+                definition.version,
+            )
+
+    def bind_services(self, factory: Callable[[str, str], Any] | None) -> None:
+        """Late-bind the (account, plugin) -> paced-services resolver
+        the callable contexts consume (9's approved services facade):
+        the runner is constructed before the plugin manager, the
+        manager's services exist after — the bootstrap binds the
+        resolver once both sides exist. None (or never called) leaves
+        callables without sends, fail-closed."""
+        self._services_factory = factory
+
+    def deactivate_plugin_tasks(self, plugin_id: str) -> tuple[TaskDefinition, ...]:
+        """Deactivate one plugin's definitions (the unload path): the
+        entries stay registered but resolve closed until the plugin
+        registers again — the registry's own semantics. The
+        scheduler BLOCKs their live schedules (8.3)."""
+        return self._registry.deactivate_plugin(plugin_id)
+
+    async def start(self) -> None:
+        """Recover the persisted schedules and start the timers
+        (9.3/13.1 — the bootstrap calls this after wiring: a schedule
+        whose definition is unavailable BLOCKs and resumes through the
+        registry observer when the plugin registers). Idempotent."""
+        await self._scheduler.start()
 
     def health_source(self) -> TaskRunnerHealth:
         """The read-only health snapshot (section 14) — the Overseer's
@@ -1162,6 +1230,14 @@ class TaskRunner:
             cancellation=record.token,
             account_id=record.request.account_id,
             correlation_id=record.request.correlation_id,
+            services=TaskServices(
+                events=_BusEventSink(self._bus),
+                sends=(
+                    self._services_factory(record.request.account_id, definition.plugin_id)
+                    if self._services_factory is not None and record.request.account_id is not None
+                    else None
+                ),
+            ),
         )
         try:
             while True:

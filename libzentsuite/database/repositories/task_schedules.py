@@ -41,7 +41,11 @@ if TYPE_CHECKING:
 
 __all__ = ["TaskScheduleRepository"]
 
-_INSERT_SQL = """INSERT INTO task_schedules
+# INSERT OR REPLACE: one row per schedule id — its state IS the
+# schedule's current truth (9.2). The scheduler refuses a duplicate
+# id holding a LIVE schedule in memory, so a replace only ever
+# re-incarnates a TERMINAL id: the 16.3 reactivation path.
+_INSERT_SQL = """INSERT OR REPLACE INTO task_schedules
     (schedule_id, plugin_id, task_id, definition_version, account_id,
      payload_json, recurrence_json, retry_policy_json, state,
      created_at, updated_at, next_run_at)

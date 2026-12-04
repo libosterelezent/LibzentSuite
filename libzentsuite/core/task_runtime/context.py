@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import Any, Protocol
 
 from .definitions import require_id
 from .execution import optional_nonempty
@@ -27,6 +28,9 @@ __all__ = [
     "CancellationToken",
     "TaskCancelledError",
     "TaskContext",
+    "TaskEventSink",
+    "TaskSendSink",
+    "TaskServices",
 ]
 
 
@@ -119,6 +123,12 @@ class TaskContext:
     #: the workspace run this execution belongs to, when composed (10)
     workspace_execution_id: str | None = None
 
+    #: the approved services facade (9): the callable's ONLY sanctioned
+    #: I/O — the bus-backed event seam and the paced send pipeline for
+    #: this execution's (account, plugin) scope. None when the runner
+    #: wired no resolver (fail-closed, never a raw client)
+    services: TaskServices | None = None
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "execution_id", require_id(self.execution_id, "execution_id"))
         object.__setattr__(self, "plugin_id", require_id(self.plugin_id, "plugin_id"))
@@ -134,3 +144,36 @@ class TaskContext:
                 field_name,
                 optional_nonempty(getattr(self, field_name), f"task context {field_name}"),
             )
+
+
+class TaskEventSink(Protocol):
+    """The approved event seam for a running callable (16.2): publish
+    a plugin-owned event. Subscriber failures are the bus's to
+    isolate (17.8) — a raising subscriber never fails the execution
+    that published."""
+
+    async def publish(self, event: Any) -> Any: ...
+
+
+class TaskSendSink(Protocol):
+    """The approved send seam for a running callable: the SAME
+    per-(account, plugin) paced pipeline the plugin's cog face rides
+    — a callable never touches a raw client (the plugin contract)."""
+
+    async def send_message(self, channel_id: int, text: str) -> Any: ...
+
+
+@dataclass(frozen=True, slots=True)
+class TaskServices:
+    """The approved services facade (design contract 9, wired at
+    dispatch): the callable's ONLY sanctioned I/O.
+
+    ``events`` is the bus-backed publisher; ``sends`` is the paced
+    pipeline resolved for the execution's (account, plugin) scope —
+    None when the execution carries no account scope (a global-scope
+    execution has no lane to ride: local-only, the canary's posture)
+    or when the stack wired no resolver (fail-closed, never a raw
+    client)."""
+
+    events: TaskEventSink
+    sends: TaskSendSink | None = None

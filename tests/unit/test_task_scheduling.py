@@ -110,7 +110,7 @@ class ScheduleCreationTests(SchedulerTestCase):
             return "done"
 
         runner = self.make_runner(_definition(callable=collect))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={"n": 1},
@@ -126,7 +126,7 @@ class ScheduleCreationTests(SchedulerTestCase):
 
     async def test_a_task_without_the_capability_is_refused(self) -> None:
         runner = self.make_runner(_definition(recurrence_allowed=False))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -137,7 +137,7 @@ class ScheduleCreationTests(SchedulerTestCase):
 
     async def test_an_unknown_task_is_refused(self) -> None:
         runner = self.make_runner()
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "nope",
             payload={},
@@ -147,7 +147,7 @@ class ScheduleCreationTests(SchedulerTestCase):
 
     async def test_a_duplicate_schedule_id_is_refused(self) -> None:
         runner = self.make_runner(_definition())
-        first = runner.schedule(
+        first = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -155,7 +155,7 @@ class ScheduleCreationTests(SchedulerTestCase):
             schedule_id="fixed-id",
         )
         self.assertTrue(first.accepted)
-        second = runner.schedule(
+        second = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -176,7 +176,7 @@ class ScheduleLifecycleTests(SchedulerTestCase):
             return None
 
         runner = self.make_runner(_definition(callable=collect))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -201,7 +201,7 @@ class ScheduleLifecycleTests(SchedulerTestCase):
             return None
 
         runner = self.make_runner(_definition(callable=collect))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -225,7 +225,7 @@ class ScheduleLifecycleTests(SchedulerTestCase):
             raise RuntimeError("boom")
 
         runner = self.make_runner(_definition(callable=failing))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -238,7 +238,7 @@ class ScheduleLifecycleTests(SchedulerTestCase):
 
     async def test_the_version_pin_blocks_on_replacement(self) -> None:
         runner = self.make_runner(_definition())
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -261,7 +261,7 @@ class ScheduleLifecycleTests(SchedulerTestCase):
         # the bare policy keeps requires_account at its real default
         # (True): the schedule never supplies an account
         runner = self.make_runner(_definition(policy=TaskExecutionPolicy()))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -290,7 +290,7 @@ class RecurrenceModeTests(SchedulerTestCase):
             return None
 
         runner = self.make_runner(_definition(callable=collect))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -309,7 +309,7 @@ class RecurrenceModeTests(SchedulerTestCase):
             return None
 
         runner = self.make_runner(_definition(callable=slow))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -330,7 +330,7 @@ class RecurrenceModeTests(SchedulerTestCase):
             return None
 
         runner = self.make_runner(_definition(callable=collect))
-        submission = runner.schedule(
+        submission = await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -351,7 +351,7 @@ class ScheduleEventTests(SchedulerTestCase):
 
     async def test_the_lifecycle_events_publish(self) -> None:
         runner = self.make_runner(_definition())
-        runner.schedule(
+        await runner.schedule(
             "example_plugin",
             "collect_data",
             payload={},
@@ -364,6 +364,188 @@ class ScheduleEventTests(SchedulerTestCase):
         # never the payload: the events carry identity only
         for event in self.bus.of(TaskScheduleDue):
             self.assertFalse(hasattr(event, "payload"))
+
+
+class FakeScheduleRepository:
+    """The schedule persistence seam for the durable-create and
+    recovery tests (the repository contract's shapes, in memory)."""
+
+    def __init__(self, *, fail_create: Exception | None = None) -> None:
+        self.entries: list[dict[str, Any]] = []
+        self.fail_create = fail_create
+
+    async def create(self, entry: dict[str, Any]) -> None:
+        if self.fail_create is not None:
+            raise self.fail_create
+        self.entries.append(dict(entry))
+
+    async def get(self, schedule_id: str) -> dict[str, Any] | None:
+        for entry in self.entries:
+            if entry["schedule_id"] == schedule_id:
+                return dict(entry)
+        return None
+
+    async def list_schedules(
+        self,
+        *,
+        state: str | None = None,
+        plugin_id: str | None = None,
+        account_id: str | None = None,
+        due_before: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for entry in self.entries:
+            if state is not None and entry.get("state") != state:
+                continue
+            if plugin_id is not None and entry.get("plugin_id") != plugin_id:
+                continue
+            if account_id is not None and entry.get("account_id") != account_id:
+                continue
+            rows.append(dict(entry))
+        return rows[:limit]
+
+    async def transition_state(
+        self, schedule_id: str, state: str, *, reason: str = "", revision: int = 1
+    ) -> None:
+        for entry in self.entries:
+            if entry["schedule_id"] == schedule_id:
+                entry["state"] = state
+
+    async def record_dispatch(self, **_kwargs: Any) -> None:
+        return None
+
+    async def record_outcome(self, **_kwargs: Any) -> None:
+        return None
+
+
+def _row(schedule_id: str, state: str) -> dict[str, Any]:
+    """One persisted schedule row (the recovery read's shape)."""
+    return {
+        "schedule_id": schedule_id,
+        "plugin_id": "example_plugin",
+        "task_id": "collect_data",
+        "definition_version": 1,
+        "account_id": None,
+        "payload": {},
+        "recurrence": {"every_s": 60.0, "mode": "fixed_delay"},
+        "state": state,
+        "created_at": "2026-12-05T10:00:00+00:00",
+        "next_run_at": "2026-12-05T10:01:00+00:00",
+    }
+
+
+class DurableScheduleTests(SchedulerTestCase):
+    """4 + 10.3: the durable create; 9.3: the recovery contract."""
+
+    def make_repo_runner(self, repository: FakeScheduleRepository) -> TaskRunner:
+        self.runner = TaskRunner(self.registry, self.bus, schedule_repository=repository)
+        return self.runner
+
+    async def test_the_create_persists_before_acceptance(self) -> None:
+        repo = FakeScheduleRepository()
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        submission = await runner.schedule(
+            "example_plugin",
+            "collect_data",
+            payload={"n": 1},
+            recurrence=Recurrence(every_s=60.0),
+            schedule_id="stable-1",
+        )
+        self.assertTrue(submission.accepted)
+        self.assertEqual(len(repo.entries), 1)
+        entry = repo.entries[0]
+        self.assertEqual(entry["schedule_id"], "stable-1")
+        self.assertEqual(entry["plugin_id"], "example_plugin")
+        self.assertEqual(entry["task_id"], "collect_data")
+        self.assertEqual(entry["state"], "active")
+        self.assertEqual(entry["recurrence"]["every_s"], 60.0)
+        self.assertEqual(entry["definition_version"], 1)
+
+    async def test_a_create_failure_rejects_the_schedule(self) -> None:
+        repo = FakeScheduleRepository(fail_create=RuntimeError("disk full"))
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        submission = await runner.schedule(
+            "example_plugin",
+            "collect_data",
+            payload={},
+            recurrence=Recurrence(every_s=60.0),
+            schedule_id="stable-2",
+        )
+        self.assertFalse(submission.accepted)
+        self.assertIn("could not be persisted", submission.rejection_reason or "")
+        # nothing went live in memory either — the refusal is total
+        self.assertIsNone(runner.get_schedule("stable-2"))
+
+    async def test_a_terminal_id_is_re_created_never_duplicated(self) -> None:
+        repo = FakeScheduleRepository()
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        first = await runner.schedule(
+            "example_plugin",
+            "collect_data",
+            payload={},
+            recurrence=Recurrence(every_s=60.0),
+            schedule_id="stable-3",
+        )
+        self.assertTrue(first.accepted)
+        runner.cancel_schedule("stable-3")
+        second = await runner.schedule(
+            "example_plugin",
+            "collect_data",
+            payload={},
+            recurrence=Recurrence(every_s=60.0),
+            schedule_id="stable-3",
+        )
+        self.assertTrue(second.accepted)  # the terminal id re-incarnates
+        schedule = runner.get_schedule("stable-3")
+        assert schedule is not None
+        self.assertIs(schedule.state, TaskScheduleState.ACTIVE)
+        self.assertEqual(schedule.occurrence_count, 0)
+
+    async def test_recovery_loads_every_state_and_blocks_unavailable_definitions(self) -> None:
+        repo = FakeScheduleRepository()
+        repo.entries = [
+            _row("rec-active", "active"),
+            _row("rec-paused", "paused"),
+            _row("rec-cancelled", "cancelled"),
+        ]
+        runner = self.make_repo_runner(repo)
+        # the definition is NOT registered: the active row BLOCKs (9.3
+        # — never activated before registration, never cancelled)
+        await runner.start()
+        active = runner.get_schedule("rec-active")
+        paused = runner.get_schedule("rec-paused")
+        cancelled = runner.get_schedule("rec-cancelled")
+        assert active is not None and paused is not None and cancelled is not None
+        self.assertIs(active.state, TaskScheduleState.BLOCKED)
+        self.assertIs(paused.state, TaskScheduleState.PAUSED)  # stays paused (9.2)
+        self.assertIs(cancelled.state, TaskScheduleState.CANCELLED)  # visible (9.2)
+        # the registry observer resumes the blocked one the moment the
+        # definition registers (9.3's dynamic half)
+        self.registry.register(_definition())
+        self.assertIs(runner.get_schedule("rec-active").state, TaskScheduleState.ACTIVE)
+
+    async def test_a_live_schedule_is_not_duplicated_by_recovery(self) -> None:
+        repo = FakeScheduleRepository()
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        submission = await runner.schedule(
+            "example_plugin",
+            "collect_data",
+            payload={},
+            recurrence=Recurrence(every_s=60.0),
+            schedule_id="rec-live",
+        )
+        self.assertTrue(submission.accepted)
+        await runner.start()  # the create's own row loads back — once
+        schedules = [
+            schedule for schedule in runner.list_schedules() if schedule.schedule_id == "rec-live"
+        ]
+        self.assertEqual(len(schedules), 1)
+        self.assertIs(schedules[0].state, TaskScheduleState.ACTIVE)
 
 
 if __name__ == "__main__":

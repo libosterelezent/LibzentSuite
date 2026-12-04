@@ -1056,6 +1056,9 @@ async def _assemble(
     # C2: the cog host rides the plugin manager (host_cog/unhost_cog
     # drive add_cog/remove_cog per (account, plugin))
     plugins.cog_host = cog_host
+    # 9: the runner's callable contexts resolve the SAME paced
+    # per-(account, plugin) pipeline the cog face rides
+    task_runner.bind_services(plugins.task_services)
     cleanups.append(("plugins", plugins.close))
     # appended after the plugins' entry, so the REVERSED teardown stops
     # the runner first: submissions fail-closed while the rest drains (13.2)
@@ -1072,6 +1075,10 @@ async def _assemble(
     # the Task Runtime's health source (14): the eighth component,
     # bound before the evaluator's worker starts below
     overseer.bind("task_runtime", task_runner.health_source)
+    # 9.3/13.1: recover the persisted schedules — ones whose
+    # definitions are not registered yet BLOCK and resume through the
+    # registry observer when the owning plugin activates
+    await task_runner.start()
     # the dispatch guard needs the scheduler (and its halt state) —
     # wired here, after both sides of the seam exist
     scheduler.set_dispatch_guard(WorkspaceDispatchGuard(workspaces))

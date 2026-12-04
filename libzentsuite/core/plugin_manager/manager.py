@@ -735,6 +735,15 @@ class PluginManager:
             # landing on an await point of activate_account) used to both
             # read ``loaded=False`` and fire on_load twice.
             runtime.loaded = True
+        if self._task_runner is not None:
+            # 16.3's order: definitions register BEFORE on_enable fires
+            # (the hook reads settings and may create a schedule); the
+            # scheduler's registry observer unblocks recovered schedules
+            # the moment this happens (9.3). Idempotent for the shared
+            # class-level definitions a second account's instance
+            # registers again.
+            for task_definition in getattr(runtime.instance, "TASKS", ()) or ():
+                self._task_runner.register_definition(task_definition)
         load_done = False
         try:
             if first_load:
@@ -1197,6 +1206,23 @@ class PluginManager:
                 self._bus.publish_nowait(PluginUnloaded(account=account, plugin=runtime.name))
             runtime.active = False
             runtime.loaded = False
+            if self._task_runner is not None and getattr(runtime.instance, "TASKS", ()):
+                # 8.3: the plugin's definitions resolve closed — its live
+                # schedules BLOCK (resumable if it registers again). Only
+                # the LAST active instance deactivates them: another
+                # account's instance may still be rolling on the same
+                # class-level definitions (the registry is per-plugin,
+                # never per-account)
+                others_live = False
+                for other_account, runtimes in self._accounts.items():
+                    if other_account == account:
+                        continue
+                    other = runtimes.get(runtime.name)
+                    if other is not None and other.active:
+                        others_live = True
+                        break
+                if not others_live:
+                    self._task_runner.deactivate_plugin_tasks(runtime.name)
         except BaseException:
             # INTERRUPTED (cancellation, KI/SystemExit, or an unexpected
             # error outside the hook guards): reset the lifecycle flags
@@ -1482,6 +1508,14 @@ class PluginManager:
             factory: Callable[[str], PluginServices | None] = services  # pyright: ignore[reportArgumentType,reportGeneralTypeIssues,reportAttributeAccessIssue,reportAssignmentType,reportCallIssue,reportIndexIssue,reportOperatorIssue,reportOptionalMemberAccess,reportOptionalOperand,reportReturnType]  # dynamic boundary
             return factory  # already a factory (the duck-check above)
         return lambda _name: services  # pyright: ignore[reportArgumentType,reportGeneralTypeIssues,reportAttributeAccessIssue,reportAssignmentType,reportCallIssue,reportIndexIssue,reportOperatorIssue,reportOptionalMemberAccess,reportOptionalOperand,reportReturnType]  # dynamic boundary
+
+    def task_services(self, account: str, plugin_id: str) -> Any:
+        """The paced services for one (account, plugin) — the runner's
+        callable-context resolver (9's approved services facade): the
+        SAME per-(account, plugin) pipeline the plugin's cog face
+        rides. The factory resolves lazily at dispatch, so a facade
+        handed out now is never cached dead."""
+        return self._services.get(account, _no_services)(plugin_id)
 
     def _context(
         self,

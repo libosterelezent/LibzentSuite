@@ -282,6 +282,28 @@ nothing can ship until that hold is lifted; see
   component, and stops it first in the reversed teardown; the Database
   grows the task_schedules repository attribute the schedule store
   rides. 26 new tests (8 over the
+- The Task Runtime's Stage 5 foundations — the plugin integration
+  seams (the addendum's sections 4, 9, 16): the scheduling surface is
+  now the section-4 Protocol shape (all async, ``limit``-bounded
+  listing, ``get_schedule``/``list_schedules`` on the facade) and the
+  create is DURABLE — the row commits before the acceptance response,
+  a create failure is a refusal, and a terminal schedule id
+  re-incarnates rather than duplicating (one row per id; its state is
+  the schedule's current truth). Recovery (9.3) now loads every state
+  — terminal rows stay visible, PAUSED stays paused, and a schedule
+  whose definition is unavailable BLOCKS, resuming through the
+  registry's mutation observer the moment the plugin registers (never
+  activated before registration, never left blocked after); a missing
+  definition at dispatch BLOCKs (resumable) instead of cancelling.
+  Plugins declare ``TASKS`` on ``PluginBase``: the manager registers
+  them before ``on_enable`` and deactivates them when the LAST active
+  instance unloads (another account's instance keeps them live).
+  ``TaskContext`` carries the approved services facade (9): the
+  bus-backed events seam (isolated per subscriber — a raising
+  subscriber never fails the execution) and the SAME paced send
+  pipeline the cog face rides, resolved per (account, plugin) and
+  late-bound at bootstrap; no resolver or no account scope means no
+  send lane, fail-closed. 11 new tests.
   snapshot's facts, 14 over the ladder, 4 over the binding).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture

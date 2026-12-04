@@ -206,10 +206,15 @@ class TaskScheduler:
         self._wakeup: asyncio.Event = asyncio.Event()
         self._started = False
         self._stopping = False
+        # the registry's mutation observer (9.3): a BLOCKED schedule
+        # whose definition just registered resumes the moment it
+        # happens — schedules never activate before their definitions
+        # are registered, and never STAY blocked after
+        self._registry.observe(self._on_registry_change)
 
     # ------------------------------------------------------------ public
 
-    def schedule(
+    async def schedule(
         self,
         definition: TaskReference,
         *,
@@ -223,22 +228,31 @@ class TaskScheduler:
 
         Rejections ride the ScheduleSubmission response: the
         definition missing, its version unavailable, recurrence not
-        resolvable, the runner stopping, the id already in use. An
-        accepted schedule starts ACTIVE with its first occurrence at
-        ``starts_at`` or now.
+        resolvable, the runner stopping, the id already holding a LIVE
+        schedule, or the create not persisting (section 4: a schedule
+        that cannot be persisted is a refusal, never a silent
+        in-memory-only schedule). An accepted schedule starts ACTIVE
+        with its first occurrence at ``starts_at`` or now; an id whose
+        previous schedule reached a TERMINAL state is re-created — the
+        explicit reactivation path (16.3), never a silent revival of a
+        live schedule.
         """
+        from dataclasses import asdict
+
         from .definitions import TaskReference as _Ref
 
         if not isinstance(definition, _Ref):
             raise TypeError(f"definition must be a TaskReference, got {type(definition).__name__}")
-        if schedule_id is not None and schedule_id in self._schedules:
-            return ScheduleSubmission(
-                accepted=False,
-                schedule_id=None,
-                state=None,
-                next_run_at=None,
-                rejection_reason=f"schedule id {schedule_id!r} is already in use",
-            )
+        if schedule_id is not None:
+            existing = self._schedules.get(schedule_id)
+            if existing is not None and not existing.state.is_terminal:
+                return ScheduleSubmission(
+                    accepted=False,
+                    schedule_id=None,
+                    state=None,
+                    next_run_at=None,
+                    rejection_reason=f"schedule id {schedule_id!r} is already in use",
+                )
         try:
             resolved = self._registry.resolve_reference(definition)
         except TaskRegistryError as exc:
@@ -279,6 +293,38 @@ class TaskScheduler:
             created_at=now,
             next_run=start,
         )
+        if self._repository is not None:
+            # the durable create (4 + 10.3, the submit precedent): the
+            # row commits BEFORE the acceptance response; a terminal
+            # predecessor's row is REPLACED (one row per id — its
+            # state is the schedule's current truth, the 16.3
+            # reactivation)
+            entry = {
+                "schedule_id": live.schedule_id,
+                "plugin_id": live.plugin_id,
+                "task_id": live.reference.task_id,
+                "definition_version": live.reference.version,
+                "account_id": live.account_id,
+                "payload": dict(live.payload),
+                "recurrence": asdict(live.recurrence),
+                "retry_policy": asdict(live.retry_policy)
+                if live.retry_policy is not None
+                else None,
+                "state": live.state.value,
+                "created_at": _iso(now),
+                "next_run_at": _iso(start),
+            }
+            try:
+                await self._repository.create(entry)
+            except Exception as exc:
+                LOG.exception("schedule create failed for %s", live.schedule_id)
+                return ScheduleSubmission(
+                    accepted=False,
+                    schedule_id=None,
+                    state=None,
+                    next_run_at=None,
+                    rejection_reason=f"the schedule could not be persisted: {exc}",
+                )
         self._schedules[final_id] = live
         self._publish(TaskScheduleCreated, live)
         self._push(live)  # may complete instantly: a past window ends it
@@ -380,9 +426,10 @@ class TaskScheduler:
         plugin_id: str | None = None,
         account_id: str | None = None,
         state: TaskScheduleState | None = None,
+        limit: int = 100,
     ) -> tuple[TaskSchedule, ...]:
-        """The live schedules' snapshots, filtered; id-sorted for
-        stable output."""
+        """The live schedules' snapshots, filtered and bounded by
+        ``limit`` (section 4), id-sorted for stable output."""
         out = [
             live
             for live in self._schedules.values()
@@ -390,7 +437,8 @@ class TaskScheduler:
             and (account_id is None or live.account_id == account_id)
             and (state is None or live.state is state)
         ]
-        return tuple(sorted((live.snapshot() for live in out), key=lambda s: s.schedule_id))
+        snapshots = sorted((live.snapshot() for live in out), key=lambda s: s.schedule_id)
+        return tuple(snapshots[: max(0, int(limit))])
 
     def schedule_counts(self) -> tuple[int, int]:
         """(total, blocked): the health snapshot's cheap counts (14) —
@@ -405,23 +453,73 @@ class TaskScheduler:
 
     async def start(self) -> None:
         """Start the timer and recover the persisted schedules
-        (section 9.3): load the ACTIVE ones due now, apply the
-        misfire policy to the overdue (COALESCE runs once, never a
-        burst — section 5.4), and heap them. With no repository this
-        is the plain timer start. Idempotent."""
+        (section 9.3): load EVERY row — terminal ones stay terminal
+        and visible (9.2), PAUSED stays paused, BLOCKED stays blocked;
+        the ACTIVE ones heap at their due time, and an overdue slot
+        pops immediately: the misfire policy applies, COALESCE runs
+        once, never a burst (5.4). A schedule whose definition is
+        unavailable at load BLOCKs (9.3: schedules never activate
+        before their definitions are registered) and resumes through
+        the registry observer the moment the definition appears. With
+        no repository this is the plain timer start. Idempotent."""
         if self._started:
             return
         self._started = True
         if self._repository is not None:
-            for row in await self._repository.list_schedules(
-                state="active", due_before=_iso(self._clock()), limit=10_000
-            ):
+            for row in await self._repository.list_schedules(limit=10_000):
                 live = _live_from_row(row)
                 if live.schedule_id in self._schedules:
                     continue  # already live (a schedule() call preceded start)
+                if live.state is TaskScheduleState.ACTIVE:
+                    try:
+                        resolved = self._registry.resolve_reference(live.reference)
+                        if resolved.version != live.reference.version:
+                            # 8.2: the registry moved past the pin while
+                            # the process was down — BLOCK, the operator
+                            # re-pins deliberately
+                            live.state = TaskScheduleState.BLOCKED
+                            self._publish(
+                                TaskScheduleBlocked,
+                                live,
+                                reason=(
+                                    f"task {live.reference.task_id!r} was replaced while"
+                                    f" the process was down: the schedule pins"
+                                    f" v{live.reference.version}, the registry holds"
+                                    f" v{resolved.version}"
+                                ),
+                            )
+                    except TaskRegistryError:
+                        # 9.3: the definition is unavailable — BLOCK,
+                        # never activate, never cancel: the observer
+                        # resumes it when the definition registers
+                        live.state = TaskScheduleState.BLOCKED
                 self._schedules[live.schedule_id] = live
-                self._push(live)
+                if live.state is TaskScheduleState.ACTIVE:
+                    self._push(live)
         self._ensure_timer()
+
+    def _on_registry_change(self) -> None:
+        """The registry mutated (a definition registered, replaced, or
+        deactivated): every BLOCKED schedule re-resolves — one whose
+        definition is available again, at its pinned version, resumes
+        (9.3's dynamic half: never activated before registration,
+        never left blocked after it)."""
+        resumed = False
+        for live in self._schedules.values():
+            if live.state is not TaskScheduleState.BLOCKED:
+                continue
+            try:
+                resolved = self._registry.resolve_reference(live.reference)
+            except TaskRegistryError:
+                continue
+            if resolved.version != live.reference.version:
+                continue  # 8.2: the pin still does not match
+            self._transition(live, TaskScheduleState.ACTIVE, reason="definition registered")
+            self._publish(TaskScheduleResumed, live, reason="definition registered")
+            self._push(live)
+            resumed = True
+        if resumed:
+            self._wakeup.set()
 
     async def stop(self, timeout: float = 5.0) -> None:
         """Stop the timer within the budget; the persisted state
@@ -521,10 +619,11 @@ class TaskScheduler:
             self._publish(TaskScheduleBlocked, live, reason=str(exc))
             return
         except TaskRegistryError as exc:
-            # 8.3: the plugin unloaded — the schedule stops (section
-            # 6.1's "definition deactivated: stop or block")
-            self._transition(live, TaskScheduleState.CANCELLED, reason=str(exc))
-            self._publish(TaskScheduleCancelled, live, reason=str(exc))
+            # 8.3/9.3: the definition is unavailable — BLOCK, the
+            # operator-visible resumable stop (the registry observer
+            # resumes it if the definition registers again)
+            self._transition(live, TaskScheduleState.BLOCKED, reason=str(exc))
+            self._publish(TaskScheduleBlocked, live, reason=str(exc))
             return
         if resolved.version != live.reference.version:
             # 8.2: the registry moved past the pin (resolve() rolls

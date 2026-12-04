@@ -32,6 +32,7 @@ if TYPE_CHECKING:  # runtime duck-typing avoids import cycles / hard deps
     from .event_bus import Event, MessageReceived
     from .expect import ExpectWindow
     from .settings_manager import Setting as Setting
+    from .task_runtime.definitions import TaskDefinition
 
 
 class PluginBase(abc.ABC):  # noqa: B024 -- contract marker; every hook is optional by design
@@ -51,6 +52,13 @@ class PluginBase(abc.ABC):  # noqa: B024 -- contract marker; every hook is optio
     description: ClassVar[str] = ""
     #: everything the plugin supports; resolved per account by SettingsManager
     settings: ClassVar[Sequence[Setting]] = ()
+    #: task definitions the plugin contributes (16.2): the manager
+    #: registers them into the Task Runtime's registry BEFORE on_enable
+    #: fires (16.3's order: register, then read settings and act) and
+    #: deactivates them when the last active instance unloads — the
+    #: entries resolve closed until the plugin registers again. Empty
+    #: by default: contributing a task is a deliberate capability
+    TASKS: ClassVar[tuple[TaskDefinition, ...]] = ()
     #: self-commands the plugin declares — the CONVERGED form: a real
     #: library Cog class carrying the command face (typed converter
     #: params, command groups, native help). The loader validates it

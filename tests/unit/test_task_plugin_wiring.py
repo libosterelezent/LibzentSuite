@@ -24,7 +24,7 @@ from libzentsuite.core.task_runtime.definitions import (
     TaskExecutionPolicy,
 )
 from libzentsuite.core.task_runtime.execution import TaskExecutionState
-from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.registry import TaskRegistry, TaskRegistryError
 from libzentsuite.core.task_runtime.runner import TaskRunner
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "plugins"
@@ -149,6 +149,71 @@ class TaskRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
         )
         ctx = await self._spy_context(manager)
         self.assertIsNone(ctx.tasks)  # unwired: fail closed, never invented
+
+
+class TaskRegistrationWiringTests(unittest.IsolatedAsyncioTestCase):
+    """The TASKS seam (16.2/16.3): manager -> registry -> callable."""
+
+    def setUp(self) -> None:
+        self.bus = RecordingBus()
+        self.registry = TaskRegistry()
+        self.runner = TaskRunner(self.registry, self.bus)
+
+    async def _stop(self) -> None:
+        await self.runner.stop(timeout=2.0)
+
+    async def _manager(self) -> PluginManager:
+        bus = EventBus()
+        settings = SettingsManager(bus, logging.getLogger("t"))
+        return PluginManager(
+            bus,
+            logging.getLogger("t"),
+            settings,
+            plugin_repo=FakeRepo(),
+            plugin_dir=str(FIXTURES),
+            task_runner=self.runner,
+        )
+
+    async def _tasksy(self, manager: PluginManager, account: str = "alpha") -> None:
+        await manager.attach_account(account)
+        await manager.activate_account(account, FakeServices())
+
+    async def test_the_manager_registers_the_declared_tasks_at_enable(self) -> None:
+        self.addAsyncCleanup(self._stop)
+        manager = await self._manager()
+        await self._tasksy(manager)
+        # registered through the runner's OWN registry, resolvable, and
+        # runnable through the central runner via the facade
+        definition = self.registry.resolve("tasksy", "probe")
+        self.assertEqual(definition.id, "probe")
+        ctx = manager._context("alpha", manager._runtime("alpha", "tasksy"), FakeServices())
+        submission = await ctx.tasks.submit("probe", payload={})
+        outcome = await asyncio.wait_for(ctx.tasks.wait(submission.execution_id), timeout=5.0)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(outcome.result, "probed:tasksy:probe:alpha")
+
+    async def test_the_last_instance_deactivates_the_tasks_at_unload(self) -> None:
+        self.addAsyncCleanup(self._stop)
+        manager = await self._manager()
+        await self._tasksy(manager)
+        await manager.deactivate_account("alpha")
+        with self.assertRaises(TaskRegistryError):
+            self.registry.resolve("tasksy", "probe")  # resolves closed (8.3)
+        # re-activation brings the definition back (register re-activates)
+        await self._tasksy(manager)
+        self.assertEqual(self.registry.resolve("tasksy", "probe").id, "probe")
+
+    async def test_deactivation_waits_for_the_last_active_instance(self) -> None:
+        self.addAsyncCleanup(self._stop)
+        manager = await self._manager()
+        await self._tasksy(manager, "alpha")
+        await self._tasksy(manager, "beta")
+        await manager.deactivate_account("alpha")
+        # beta's instance still rolls on the shared class-level definitions
+        self.assertEqual(self.registry.resolve("tasksy", "probe").id, "probe")
+        await manager.deactivate_account("beta")
+        with self.assertRaises(TaskRegistryError):
+            self.registry.resolve("tasksy", "probe")
 
 
 if __name__ == "__main__":

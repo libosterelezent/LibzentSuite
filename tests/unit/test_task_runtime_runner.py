@@ -57,9 +57,7 @@ class FakeBus:
         return [type(event).__name__ for event in self.events]
 
     def started_task_ids(self) -> list[str]:
-        return [
-            event.task_id for event in self.events if isinstance(event, TaskExecutionStarted)
-        ]
+        return [event.task_id for event in self.events if isinstance(event, TaskExecutionStarted)]
 
 
 class TransientError(Exception):
@@ -472,7 +470,9 @@ class ShutdownTests(RunnerTestCase):
 
         await runner.stop(timeout=0.0)
         self.assertIs((await runner.wait(queued.execution_id)).state, TaskExecutionState.CANCELLED)
-        self.assertIs((await runner.wait(running.execution_id)).state, TaskExecutionState.INTERRUPTED)
+        self.assertIs(
+            (await runner.wait(running.execution_id)).state, TaskExecutionState.INTERRUPTED
+        )
 
     async def test_stop_rejects_new_submissions(self) -> None:
         runner = self.make_runner(_definition())
@@ -605,9 +605,7 @@ class RetryTests(RunnerTestCase):
             return "recovered"
 
         runner = self.make_runner(_definition(fn=flaky))
-        policy = RetryPolicy(
-            retry_on={TransientError}, max_attempts=2, backoff_base_s=0.001
-        )
+        policy = RetryPolicy(retry_on={TransientError}, max_attempts=2, backoff_base_s=0.001)
         submission = await runner.submit(
             "example_plugin", "collect_data", account_id="a", retry_policy=policy
         )
@@ -621,9 +619,7 @@ class RetryTests(RunnerTestCase):
             raise TransientError("nope")
 
         runner = self.make_runner(_definition(fn=always_transient))
-        policy = RetryPolicy(
-            retry_on={TransientError}, max_attempts=2, backoff_base_s=0.001
-        )
+        policy = RetryPolicy(retry_on={TransientError}, max_attempts=2, backoff_base_s=0.001)
         submission = await runner.submit(
             "example_plugin", "collect_data", account_id="a", retry_policy=policy
         )
@@ -883,7 +879,9 @@ class ReviewRound3Tests(RunnerTestCase):
     rebuild the capacity once the old holders drain — and while old
     holders run, new entries park rather than over-admit."""
 
-    async def _hold(self, running: list[int], entered: asyncio.Event, release: asyncio.Event) -> Any:
+    async def _hold(
+        self, running: list[int], entered: asyncio.Event, release: asyncio.Event
+    ) -> Any:
         async def hold(ctx: TaskContext, payload: Any) -> Any:
             running.append(1)
             entered.set()
@@ -1311,6 +1309,109 @@ class PersistenceWiringTests(RunnerTestCase):
         self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
         states = [command.state for command in persistence.commands]
         self.assertEqual(states, ["running", "cancel_requested", "cancelled"])
+
+
+class _ServicesBus:
+    """The bus seam with BOTH surfaces (the events sink publishes)."""
+
+    def __init__(self) -> None:
+        self.events: list[Any] = []
+        self.published: list[Any] = []
+
+    def publish_nowait(self, event: Any) -> asyncio.Task[None] | None:
+        self.events.append(event)
+        return None
+
+    async def publish(self, event: Any) -> list[Any]:
+        self.published.append(event)
+        return []
+
+
+class _ProbeEvent:
+    """A plugin-owned event the callable publishes."""
+
+
+class _RecordingSink:
+    """The paced send surface the resolver hands the context."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str]] = []
+
+    async def send_message(self, channel_id: int, text: str) -> None:
+        self.sent.append((channel_id, text))
+
+
+class TaskServicesWiringTests(unittest.IsolatedAsyncioTestCase):
+    """9's approved services facade: bound at dispatch, fail-closed."""
+
+    def setUp(self) -> None:
+        self.bus = _ServicesBus()
+        self.registry = TaskRegistry()
+        self.runner: TaskRunner | None = None
+
+    def _runner(self, *definitions: TaskDefinition) -> TaskRunner:
+        for definition in definitions:
+            self.registry.register(definition)
+        self.runner = TaskRunner(self.registry, self.bus)
+        return self.runner
+
+    async def _stop(self) -> None:
+        if self.runner is not None:
+            await self.runner.stop(timeout=2.0)
+
+    async def test_the_callable_receives_the_bound_services(self) -> None:
+        sink = _RecordingSink()
+
+        async def probe(ctx: TaskContext, payload: Any) -> Any:
+            assert ctx.services is not None
+            assert ctx.services.sends is not None
+            await ctx.services.sends.send_message(555, "hello")
+            await ctx.services.events.publish(_ProbeEvent())
+            return {"sent": True, "account": ctx.account_id}
+
+        runner = self._runner(_definition(fn=probe))
+        runner.bind_services(lambda account, plugin: sink)
+        self.addAsyncCleanup(self._stop)
+        submission = await runner.submit(
+            "example_plugin", "collect_data", account_id="alpha", payload={}
+        )
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        self.assertEqual(sink.sent, [(555, "hello")])
+        self.assertEqual(len(self.bus.published), 1)  # the events sink rode the bus
+        self.assertIsInstance(self.bus.published[0], _ProbeEvent)
+        self.assertEqual(outcome.result, {"sent": True, "account": "alpha"})
+
+    async def test_without_a_resolver_sends_fail_closed_events_stay(self) -> None:
+        async def probe(ctx: TaskContext, payload: Any) -> Any:
+            assert ctx.services is not None
+            return {
+                "sends": ctx.services.sends,
+                "events": ctx.services.events is not None,
+            }
+
+        runner = self._runner(
+            _definition(fn=probe, policy=TaskExecutionPolicy(requires_account=False))
+        )
+        self.addAsyncCleanup(self._stop)
+        submission = await runner.submit("example_plugin", "collect_data", payload={})
+        outcome = await runner.wait(submission.execution_id)
+        self.assertIsNone(outcome.result["sends"])  # fail-closed, never a raw client
+        self.assertTrue(outcome.result["events"])  # the event seam is always present
+
+    async def test_a_global_scope_execution_gets_no_send_lane(self) -> None:
+        async def probe(ctx: TaskContext, payload: Any) -> Any:
+            return {"sends": ctx.services.sends if ctx.services else None}
+
+        runner = self._runner(
+            _definition(fn=probe, policy=TaskExecutionPolicy(requires_account=False))
+        )
+        runner.bind_services(lambda account, plugin: _RecordingSink())
+        self.addAsyncCleanup(self._stop)
+        submission = await runner.submit("example_plugin", "collect_data", payload={})
+        outcome = await runner.wait(submission.execution_id)
+        # no account scope: no lane to ride — the canary's local-only posture
+        self.assertIsNone(outcome.result["sends"])
 
 
 if __name__ == "__main__":

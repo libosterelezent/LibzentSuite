@@ -48,7 +48,13 @@ if TYPE_CHECKING:
 
     from .retry import RetryPolicy
     from .runner import TaskRunner
-    from .schedules import Recurrence, ScheduleSubmission
+    from .schedules import (
+        Recurrence,
+        ScheduleOperationResult,
+        ScheduleSubmission,
+        TaskSchedule,
+        TaskScheduleState,
+    )
 
 __all__ = ["PluginTaskService", "RunnerTaskFacade"]
 
@@ -205,7 +211,7 @@ class RunnerTaskFacade:
         return self._runner.cancel(execution_id)
         return self._runner.cancel(execution_id)
 
-    def schedule(
+    async def schedule(
         self,
         task_id: str,
         *,
@@ -214,17 +220,17 @@ class RunnerTaskFacade:
         retry_policy: RetryPolicy | None = None,
         schedule_id: str | None = None,
     ) -> ScheduleSubmission:
-        """Create one recurring schedule (section 11.2's last surface).
+        """Create one recurring schedule (section 4's Protocol shape).
 
-        The account defaults to this facade's scope (a call may name
-        another); the plugin identity is pinned, never supplied. The
-        reference pins the CURRENT definition version at creation
-        (3.1) — a later replacement never silently changes a live
-        schedule. Rejection rides the response: an unknown task, one
-        that does not declare ``recurrence_allowed``, or a schedule
-        id already in use.
+        The account is pinned to this facade's scope; the plugin
+        identity is pinned, never supplied. The reference pins the
+        CURRENT definition version at creation (3.1) — a later
+        replacement never silently changes a live schedule. The await
+        IS the durable create (4 + 10.3): the row commits before the
+        acceptance; a schedule that cannot be persisted is a refusal
+        riding the response, never a silent in-memory-only schedule.
         """
-        return self._runner.schedule(
+        return await self._runner.schedule(
             self._plugin_id,
             task_id,
             payload=payload,
@@ -234,17 +240,43 @@ class RunnerTaskFacade:
             schedule_id=schedule_id,
         )
 
-    def cancel_schedule(self, schedule_id: str, *, cancel_running: bool = False) -> Any:
+    async def cancel_schedule(
+        self, schedule_id: str, *, cancel_running: bool = False
+    ) -> ScheduleOperationResult:
         """Cancel one schedule (section 6.3): no new occurrences; a
         running execution is left to finish unless ``cancel_running``
-        routes the cooperative cancellation."""
+        routes the cooperative cancellation. Idempotent — an
+        already-terminal schedule returns its state as accepted."""
         return self._runner.cancel_schedule(schedule_id, cancel_running=cancel_running)
 
-    def pause_schedule(self, schedule_id: str) -> Any:
+    async def pause_schedule(self, schedule_id: str) -> ScheduleOperationResult:
         """Pause one schedule — the timer stops dispatching it."""
         return self._runner.pause_schedule(schedule_id)
 
-    def resume_schedule(self, schedule_id: str) -> Any:
+    async def resume_schedule(self, schedule_id: str) -> ScheduleOperationResult:
         """Resume a paused or blocked schedule (the operator action,
         6.3 — the rejection counter resets)."""
         return self._runner.resume_schedule(schedule_id)
+
+    async def get_schedule(self, schedule_id: str) -> TaskSchedule | None:
+        """One schedule's frozen snapshot, or None (section 4)."""
+        return self._runner.get_schedule(schedule_id)
+
+    async def list_schedules(
+        self,
+        *,
+        plugin_id: str | None = None,
+        account_id: str | None = None,
+        state: TaskScheduleState | None = None,
+        limit: int = 100,
+    ) -> tuple[TaskSchedule, ...]:
+        """The plugin's schedules' snapshots, filtered and bounded
+        (section 4) — the facade pins the plugin identity, so a
+        foreign ``plugin_id`` filter returns nothing rather than
+        leaking another plugin's schedules."""
+        return self._runner.list_schedules(
+            plugin_id=self._plugin_id if plugin_id is None else plugin_id,
+            account_id=account_id,
+            state=state,
+            limit=limit,
+        )
