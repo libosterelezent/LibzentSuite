@@ -36,7 +36,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from .definitions import TaskReference, _require_id
+from .definitions import TaskReference, require_id
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -110,7 +110,7 @@ def _to_id_tuple(value: Iterable[str], what: str) -> tuple[str, ...]:
     """
     if isinstance(value, (str, bytes)):
         raise TypeError(f"{what} must be an iterable of ids, not a plain string: {value!r}")
-    ids = tuple(_require_id(item, what) for item in value)
+    ids = tuple(require_id(item, what) for item in value)
     duplicates = sorted({item for item in ids if ids.count(item) > 1})
     if duplicates:
         raise ValueError(f"{what} contains duplicate ids: {duplicates}")
@@ -169,7 +169,7 @@ class WorkspaceTaskStep:
     depends_on: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "id", _require_id(self.id, "step id"))
+        object.__setattr__(self, "id", require_id(self.id, "step id"))
         _require_task(self.task)
         object.__setattr__(
             self, "input_template", _freeze_mapping(self.input_template, "input_template")
@@ -214,9 +214,9 @@ class StepExpansion:
     input: Mapping[str, Any]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "step_id", _require_id(self.step_id, "step id"))
+        object.__setattr__(self, "step_id", require_id(self.step_id, "step id"))
         _require_task(self.task)
-        object.__setattr__(self, "account_id", _require_id(self.account_id, "target account"))
+        object.__setattr__(self, "account_id", require_id(self.account_id, "target account"))
         object.__setattr__(self, "input", _freeze_mapping(self.input, "input"))
 
 
@@ -285,8 +285,8 @@ class StepOutcome:
     error: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "step_id", _require_id(self.step_id, "step id"))
-        object.__setattr__(self, "account_id", _require_id(self.account_id, "target account"))
+        object.__setattr__(self, "step_id", require_id(self.step_id, "step id"))
+        object.__setattr__(self, "account_id", require_id(self.account_id, "target account"))
         state = str(self.state).strip().lower()
         if not state:
             raise ValueError(f"state must be a non-empty terminal state name, got {self.state!r}")
@@ -312,7 +312,7 @@ class StepSummary:
     overall: StepOverall
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "step_id", _require_id(self.step_id, "step id"))
+        object.__setattr__(self, "step_id", require_id(self.step_id, "step id"))
         if not isinstance(self.overall, StepOverall):
             raise TypeError(f"overall must be a StepOverall, got {type(self.overall).__name__}")
         if self.total < 1 or self.succeeded < 0 or self.failed < 0:
@@ -360,7 +360,7 @@ def aggregate_step_outcomes(
     nothing succeeded is FAILED under every policy: "partial" would
     understate a step with no results at all.
     """
-    step_id = _require_id(step_id, "step id")
+    step_id = require_id(step_id, "step id")
     if not isinstance(failure_policy, StepFailurePolicy):
         raise TypeError(
             f"failure_policy must be a StepFailurePolicy, got {type(failure_policy).__name__}"

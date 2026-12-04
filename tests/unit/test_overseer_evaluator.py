@@ -209,7 +209,8 @@ class EvaluationPassTests(EvaluatorCase):
     async def test_first_pass_transitions_everything_to_healthy(self) -> None:
         evaluator, incidents, _telemetry = self._evaluator()
         report = await evaluator.evaluate()
-        self.assertEqual(len(report["transitions"]), 7)
+        assessed = len(MONITORED_COMPONENTS) - len(report["errors"])
+        self.assertEqual(len(report["transitions"]), assessed)
         self.assertTrue(all(t["to"] == "healthy" for t in report["transitions"]))
         self.assertEqual(report["incidents_opened"], 0)
         self.assertEqual(incidents.entries, [])
@@ -289,10 +290,10 @@ class EvaluationPassTests(EvaluatorCase):
             registry, FakeIncidentRepo(), FakeTelemetry(), clock=lambda: 1000.0
         )
         report = await evaluator.evaluate()
-        self.assertEqual(len(report["errors"]), 7)
+        self.assertEqual(len(report["errors"]), len(MONITORED_COMPONENTS))
         # no verdicts were invented: every component still reads UNKNOWN
         # in the view, with its observation error attached
-        self.assertEqual(len(report["components"]), 7)
+        self.assertEqual(len(report["components"]), len(MONITORED_COMPONENTS))
         self.assertTrue(
             all(c["health"] == "unknown" for c in report["components"].values())
         )

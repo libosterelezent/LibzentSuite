@@ -324,8 +324,8 @@ class MigrationV10Tests(unittest.IsolatedAsyncioTestCase):
     async def test_migration_is_idempotent_and_restart_safe(self) -> None:
         applied = await self._migrate()
         self.assertEqual(
-            applied, 9
-        )  # v10..v18: fold, drops, profiles, cooldown profile, pointer, legacy fold, preset defs, primary-bot retirement, overseer incidents+telemetry
+            applied, 10
+        )  # v10..v19: fold, drops, profiles, cooldown profile, pointer, legacy fold, preset defs, primary-bot retirement, overseer, task runtime
         again = await self._migrate()  # re-run: nothing new applies
         self.assertEqual(again, 0)
 

@@ -35,19 +35,16 @@ from typing import Any
 __all__ = [
     "CONCURRENCY_SCOPES",
     "TaskCallable",
-    "TaskDefinition",
-    "TaskExecutionPolicy",
     "TaskReference",
+    "require_id",
 ]
-
-#: the callable contract: ``async def task(ctx, payload) -> result``
 #: (section 6). The precise parameterization lands with TaskContext
 #: (phase C); until then the registry stores the callable opaque and
 #: only the runner will invoke it.
 type TaskCallable = Callable[..., Awaitable[Any]]
 
 
-def _require_id(value: str, what: str) -> str:
+def require_id(value: str, what: str) -> str:
     """Ids are reference keys: non-empty, stripped, whitespace-free."""
     text = str(value).strip()
     if not text or any(ch.isspace() for ch in text):
@@ -141,8 +138,8 @@ class TaskDefinition:
     resumable: bool = False
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "id", _require_id(self.id, "id"))
-        object.__setattr__(self, "plugin_id", _require_id(self.plugin_id, "plugin_id"))
+        object.__setattr__(self, "id", require_id(self.id, "id"))
+        object.__setattr__(self, "plugin_id", require_id(self.plugin_id, "plugin_id"))
         if not str(self.name).strip():
             raise ValueError(f"task name must be a non-empty display string, got {self.name!r}")
         if int(self.version) < 1:
@@ -171,8 +168,8 @@ class TaskReference:
     version: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "plugin_id", _require_id(self.plugin_id, "plugin_id"))
-        object.__setattr__(self, "task_id", _require_id(self.task_id, "id"))
+        object.__setattr__(self, "plugin_id", require_id(self.plugin_id, "plugin_id"))
+        object.__setattr__(self, "task_id", require_id(self.task_id, "id"))
         if int(self.version) < 1:
             raise ValueError(f"version must be >= 1, got {self.version!r}")
 

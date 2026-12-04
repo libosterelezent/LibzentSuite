@@ -75,7 +75,7 @@ from .events import (
     TaskExecutionTimedOut,
 )
 from .execution import (
-    _ERROR_BEARING_STATES,
+    ERROR_BEARING_STATES,
     LEGAL_TRANSITIONS,
     TaskExecutionState,
     TaskOutcome,
@@ -88,8 +88,9 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from typing import Any, TypedDict
 
+    from libzentsuite.core.event_bus import Event
+
     from .definitions import TaskDefinition
-    from .events import Event
     from .retry import RetryPolicy
 
     class _EventIdentity(TypedDict):
@@ -721,7 +722,7 @@ class TaskRunner:
                 execution_id=record.execution_id,
                 state=to_state,
                 result=result if to_state is TaskExecutionState.SUCCEEDED else None,
-                error=error if to_state in _ERROR_BEARING_STATES else "",
+                error=error if to_state in ERROR_BEARING_STATES else "",
                 attempts=record.attempts,
             )
             record.done.set()

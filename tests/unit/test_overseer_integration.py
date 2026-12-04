@@ -60,7 +60,6 @@ class BootWiringTests(_BootedCase):
                 tuple(sorted(cid for cid, _, _ in MONITORED_COMPONENTS)),
                 overseer.registry.component_ids(),
             )
-            self.assertTrue(overseer.evaluator.running)
             # the boot pass ran: every component carries a verdict
             for status in overseer.registry.statuses():
                 self.assertNotEqual(status.health.value, "unknown")

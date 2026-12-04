@@ -20,8 +20,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
-from .definitions import _require_id
-from .execution import _optional_nonempty
+from .definitions import require_id
+from .execution import optional_nonempty
 
 __all__ = [
     "CancellationToken",
@@ -120,9 +120,9 @@ class TaskContext:
     workspace_execution_id: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "execution_id", _require_id(self.execution_id, "execution_id"))
-        object.__setattr__(self, "plugin_id", _require_id(self.plugin_id, "plugin_id"))
-        object.__setattr__(self, "task_id", _require_id(self.task_id, "task_id"))
+        object.__setattr__(self, "execution_id", require_id(self.execution_id, "execution_id"))
+        object.__setattr__(self, "plugin_id", require_id(self.plugin_id, "plugin_id"))
+        object.__setattr__(self, "task_id", require_id(self.task_id, "task_id"))
         if not isinstance(self.cancellation, CancellationToken):
             raise ValueError(
                 "task context cancellation must be a CancellationToken,"
@@ -132,5 +132,5 @@ class TaskContext:
             object.__setattr__(
                 self,
                 field_name,
-                _optional_nonempty(getattr(self, field_name), f"task context {field_name}"),
+                optional_nonempty(getattr(self, field_name), f"task context {field_name}"),
             )

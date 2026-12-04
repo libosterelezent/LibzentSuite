@@ -176,6 +176,23 @@ nothing can ship until that hold is lifted; see
   (try/finally); and a cancelled `PersistQueue.stop()` no longer
   orphans its worker — it cancels and joins it before propagating,
   which covers the log and audit sinks too.
+- The Task Runtime (phases B-E of the design contract, plus the
+  phase-F foundation): the definition contract (TaskDefinition,
+  TaskReference, TaskExecutionPolicy, the TaskRegistry with
+  ownership validation and controlled version replacement), the
+  execution contract (the ten-state lifecycle with exhaustive
+  transition testing, TaskRequest/TaskSubmission/TaskOutcome,
+  cooperative CancellationToken, explicit RetryPolicy), the central
+  runner (one dispatch authority: priority-queue dispatch, scoped
+  admission, bounded concurrency, lifecycle events on the bus,
+  cooperative cancellation, bounded shutdown), the workspace step
+  types (multi-account fan-out, failure policies, the
+  never-lifts-to-success aggregate rule), and the execution trail
+  (migration v19: the `task_executions` table with the
+  TaskExecutionRepository). The Overseer registration is deferred
+  to the wiring wave — an unwired source warned on every boot. 160
+  deterministic tests across the subsystem, built in parallel by
+  three subagents.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
   guidelines apply to `libzentsuite/**` via the object form; the four

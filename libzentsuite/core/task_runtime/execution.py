@@ -32,12 +32,13 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from .definitions import _require_id
+from .definitions import require_id
 
 if TYPE_CHECKING:
     from typing import Any
 
 __all__ = [
+    "ERROR_BEARING_STATES",
     "LEGAL_TRANSITIONS",
     "SUBMISSION_STATES",
     "TERMINAL_STATES",
@@ -45,6 +46,7 @@ __all__ = [
     "TaskOutcome",
     "TaskRequest",
     "TaskSubmission",
+    "optional_nonempty",
 ]
 
 
@@ -53,9 +55,6 @@ class TaskExecutionState(StrEnum):
 
     Meanings follow the contract's table: SUBMITTED is the birth
     state — no state transitions back into it; REJECTED, CANCELLED,
-    SUCCEEDED, FAILED, TIMED_OUT, and INTERRUPTED are terminal. The
-    value is the wire string: submission responses (7.3), lifecycle
-    events (14), and persisted records (13.2) carry it verbatim, and
     a stored value compares equal to the member (StrEnum).
     """
 
@@ -150,7 +149,7 @@ LEGAL_TRANSITIONS: Mapping[TaskExecutionState, frozenset[TaskExecutionState]] = 
 )
 
 
-def _optional_nonempty(value: str | None, what: str) -> str | None:
+def optional_nonempty(value: str | None, what: str) -> str | None:
     """Optional string fields: None, or a non-empty stripped value.
 
     Account, correlation, and idempotency keys are caller-chosen or
@@ -201,13 +200,13 @@ class TaskRequest:
     idempotency_key: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "plugin_id", _require_id(self.plugin_id, "plugin_id"))
-        object.__setattr__(self, "task_id", _require_id(self.task_id, "task_id"))
+        object.__setattr__(self, "plugin_id", require_id(self.plugin_id, "plugin_id"))
+        object.__setattr__(self, "task_id", require_id(self.task_id, "task_id"))
         for field_name in ("account_id", "requested_by", "correlation_id", "idempotency_key"):
             object.__setattr__(
                 self,
                 field_name,
-                _optional_nonempty(getattr(self, field_name), f"task request {field_name}"),
+                optional_nonempty(getattr(self, field_name), f"task request {field_name}"),
             )
         if not isinstance(self.payload, Mapping):
             raise ValueError(
@@ -231,7 +230,7 @@ class TaskSubmission:
     status: TaskExecutionState
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "execution_id", _require_id(self.execution_id, "execution_id"))
+        object.__setattr__(self, "execution_id", require_id(self.execution_id, "execution_id"))
         if not isinstance(self.status, TaskExecutionState):
             raise ValueError(
                 "task submission status must be a TaskExecutionState,"
@@ -246,7 +245,7 @@ class TaskSubmission:
 
 
 #: the terminal states whose outcome may carry an error explanation
-_ERROR_BEARING_STATES: frozenset[TaskExecutionState] = frozenset(
+ERROR_BEARING_STATES: frozenset[TaskExecutionState] = frozenset(
     {TaskExecutionState.FAILED, TaskExecutionState.TIMED_OUT}
 )
 
@@ -288,7 +287,7 @@ class TaskOutcome:
     attempts: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "execution_id", _require_id(self.execution_id, "execution_id"))
+        object.__setattr__(self, "execution_id", require_id(self.execution_id, "execution_id"))
         if not isinstance(self.state, TaskExecutionState):
             raise ValueError(
                 f"task outcome state must be a TaskExecutionState, got {type(self.state).__name__}"
@@ -299,7 +298,7 @@ class TaskOutcome:
             raise ValueError(
                 f"task outcome result is carried only by SUCCEEDED (state {self.state.value!r})"
             )
-        if self.state not in _ERROR_BEARING_STATES and self.error:
+        if self.state not in ERROR_BEARING_STATES and self.error:
             raise ValueError(
                 "task outcome error is carried only by FAILED or TIMED_OUT"
                 f" (state {self.state.value!r})"
