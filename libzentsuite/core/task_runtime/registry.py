@@ -51,17 +51,24 @@ class TaskRegistry:
 
     def __init__(self) -> None:
         self._definitions: dict[tuple[str, str], TaskDefinition] = {}
-        #: plugins whose entries fail closed (unloaded). The entries
-        #: stay: a reload re-registers over them.
-        self._inactive: set[str] = set()
+        #: DEFINITION keys whose entries fail closed (plugin unloaded).
+        #: Per key, not per plugin (review 2026-12-04): a partial reload
+        #: reactivates exactly the definitions that re-registered — an
+        #: omitted task keeps resolving closed instead of silently
+        #: running its retired callable, and re-registering it is not a
+        #: duplicate.
+        self._inactive: set[tuple[str, str]] = set()
 
     def register(self, definition: TaskDefinition) -> None:
         """Register one definition under its key.
 
         A duplicate id within the plugin is rejected — ids are
         forever, names drift. Replacing a definition is
-        :meth:`replace` (a strictly-higher version). Registering for
-        a deactivated plugin re-activates it (the reload path).
+        :meth:`replace` (a strictly-higher version). Registering a
+        definition whose key was deactivated by a plugin unload
+        re-activates exactly that key: the reload path brings each
+        task back individually, and tasks omitted from the reload
+        stay closed until they register again.
         """
         if not isinstance(definition, TaskDefinition):
             raise TaskRegistryError(
@@ -69,14 +76,14 @@ class TaskRegistry:
             )
         key = (definition.plugin_id, definition.id)
         existing = self._definitions.get(key)
-        if existing is not None and definition.plugin_id not in self._inactive:
+        if existing is not None and key not in self._inactive:
             raise TaskRegistryError(
                 f"task {definition.id!r} is already registered for plugin"
                 f" {definition.plugin_id!r} (version {existing.version});"
                 " replacing requires a strictly-higher version"
             )
         self._definitions[key] = definition
-        self._inactive.discard(definition.plugin_id)
+        self._inactive.discard(key)
 
     def replace(self, definition: TaskDefinition) -> TaskDefinition:
         """Controlled replacement (section 5.4): the new version must
@@ -111,9 +118,9 @@ class TaskRegistry:
         definition = self._definitions.get(key)
         if definition is None:
             raise TaskRegistryError(f"no task definition for {plugin_id!r}/{task_id!r}")
-        if plugin_id in self._inactive:
+        if key in self._inactive:
             raise TaskRegistryError(
-                f"plugin {plugin_id!r} is unloaded: task {task_id!r} resolves closed"
+                f"task {task_id!r} of plugin {plugin_id!r} is unloaded: it resolves closed"
             )
         if version is not None and version > definition.version:
             raise VersionMismatch(
@@ -133,14 +140,15 @@ class TaskRegistry:
         definition = self._definitions.pop(key, None)
         if definition is None:
             raise TaskRegistryError(f"no task definition for {plugin_id!r}/{task_id!r}")
+        self._inactive.discard(key)
         return definition
 
     def deactivate_plugin(self, plugin_id: str) -> tuple[TaskDefinition, ...]:
         """Unload path (section 12.1): the plugin's entries stay but
-        resolve closed until the plugin registers again."""
+        resolve closed, each by its own key, until it registers again."""
         retired = tuple(d for d in self._definitions.values() if d.plugin_id == plugin_id)
         if retired:
-            self._inactive.add(plugin_id)
+            self._inactive.update((d.plugin_id, d.id) for d in retired)
         return retired
 
     def list(self, plugin_id: str | None = None) -> tuple[TaskDefinition, ...]:
@@ -148,7 +156,8 @@ class TaskRegistry:
         entries = [
             d
             for d in self._definitions.values()
-            if d.plugin_id not in self._inactive and (plugin_id is None or d.plugin_id == plugin_id)
+            if (d.plugin_id, d.id) not in self._inactive
+            and (plugin_id is None or d.plugin_id == plugin_id)
         ]
         return tuple(sorted(entries, key=lambda d: (d.plugin_id, d.id)))
 

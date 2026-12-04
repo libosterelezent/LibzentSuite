@@ -232,5 +232,27 @@ class RegistryLifecycleTests(unittest.TestCase):
         self.assertEqual(registry.list("plugin_b"), (a,))
 
 
+class PartialReloadTests(unittest.TestCase):
+    """Review 2026-12-04: a partial reload reactivates exactly the
+    definitions that re-registered. Omitted tasks keep resolving
+    closed (never their retired callable), and re-registering an
+    omitted task is a reload, not a duplicate."""
+
+    def test_a_partial_reload_reactivates_only_re_registered_definitions(self) -> None:
+        registry = TaskRegistry()
+        registry.register(_definition(task_id="task_a"))
+        registry.register(_definition(task_id="task_b"))
+        registry.deactivate_plugin("example_plugin")
+
+        registry.register(_definition(task_id="task_a", version=2))
+        self.assertIs(registry.resolve("example_plugin", "task_a").version, 2)
+        with self.assertRaises(TaskRegistryError):
+            registry.resolve("example_plugin", "task_b")
+
+        registry.register(_definition(task_id="task_b", version=2))  # not a duplicate
+        self.assertIs(registry.resolve("example_plugin", "task_b").version, 2)
+        self.assertEqual(len(registry), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
