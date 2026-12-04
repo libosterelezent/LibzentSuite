@@ -201,6 +201,22 @@ nothing can ship until that hold is lifted; see
   lowercase). `logs alpha error` now combines account + severity,
   previously a usage error. The RA-2 expectedFailure is flipped
   green.
+- The Task Runtime's Stage 1 — execution persistence (the integration
+  addendum section 10): the bounded TaskExecutionWriter (one drain
+  worker over a 10,000-command queue, overflow fails closed with
+  hysteresis recovery, dropped transitions counted and logged), the
+  durable acceptance (submit awaits the initial task_executions row
+  before the acceptance response; a create failure rejects the
+  submission and nothing dispatches), every lifecycle transition
+  enqueued through the one choke point (the QUEUED write is the
+  create itself; REJECTED rides the response), the fail-closed
+  paths (an unhealthy writer rejects submissions and pauses
+  dispatch), and stop's ordered flush (final states persist, then
+  the writer drains within the remaining budget). The first
+  performance campaign confirms the contract's budgets with room:
+  dispatch p99 0.76ms (budget 5ms), durable acceptance p99 4.52ms
+  (25ms), writer drain 170,820/s (1,000/s), event emit p99 1.6us
+  (100us) — scripts/bench_tasks.py carries the legs.
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
   guidelines apply to `libzentsuite/**` via the object form; the four

@@ -1188,5 +1188,130 @@ class ReviewRound3Tests(RunnerTestCase):
         await runner.wait(parked.execution_id, timeout=5.0)
 
 
+class PersistenceWiringTests(RunnerTestCase):
+    """Stage 1: the durable acceptance and the fail-closed paths. The
+    fake implements the persistence protocol structurally — the
+    concrete writer's own tests live beside it."""
+
+    class FakePersistence:
+        """A recording persistence double: create awaited, transitions
+        enqueued, health controllable."""
+
+        def __init__(self, *, fail_create: Exception | None = None) -> None:
+            self.created: list[dict[str, Any]] = []
+            self.commands: list[Any] = []
+            self.fail_create = fail_create
+            self.healthy = True
+            self.stopped = False
+            self.flushed = False
+
+        async def create(self, entry: dict[str, Any]) -> None:
+            if self.fail_create is not None:
+                raise self.fail_create
+            self.created.append(entry)
+
+        def enqueue_nowait(self, command: Any) -> bool:
+            self.commands.append(command)
+            return self.healthy
+
+        async def flush(self, timeout: float) -> bool:
+            self.flushed = True
+            return True
+
+        @property
+        def queue_depth(self) -> int:
+            return len(self.commands)
+
+        async def stop(self, timeout: float) -> bool:
+            self.stopped = True
+            return True
+
+    async def test_the_durable_create_precedes_the_acceptance(self) -> None:
+        persistence = self.FakePersistence()
+        runner = self.make_runner(_definition())
+        runner_with_seam = TaskRunner(self.registry, self.bus, persistence=persistence)
+        self.runner = runner_with_seam  # the teardown stops this one
+        submission = await runner_with_seam.submit(
+            "example_plugin", "collect_data", account_id="a", payload={"k": 1}
+        )
+        self.assertIs(submission.status, TaskExecutionState.QUEUED)
+        # the row was committed BEFORE the submission returned
+        self.assertEqual(len(persistence.created), 1)
+        entry = persistence.created[0]
+        self.assertEqual(entry["plugin_id"], "example_plugin")
+        self.assertEqual(entry["task_id"], "collect_data")
+        self.assertEqual(entry["state"], TaskExecutionState.QUEUED.value)
+        self.assertEqual(entry["payload"], {"k": 1})
+        self.assertEqual(entry["account_id"], "a")
+        self.assertEqual(entry["id"], submission.execution_id)
+
+    async def test_a_failed_create_rejects_the_submission(self) -> None:
+        persistence = self.FakePersistence(fail_create=RuntimeError("disk full"))
+        runner = TaskRunner(self.registry, self.bus, persistence=persistence)
+        self.runner = runner
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        self.assertIs(submission.status, TaskExecutionState.REJECTED)
+        # nothing dispatched: no execution task was ever spawned
+        outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
+        self.assertIs(outcome.state, TaskExecutionState.REJECTED)
+
+    async def test_an_unhealthy_writer_rejects_fail_closed(self) -> None:
+        persistence = self.FakePersistence()
+        self.registry.register(_definition())
+        runner = TaskRunner(self.registry, self.bus, persistence=persistence)
+        self.runner = runner
+        await runner.submit("example_plugin", "collect_data", account_id="a")  # first: accepted
+        persistence.healthy = False
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        self.assertIs(submission.status, TaskExecutionState.REJECTED)
+        self.assertEqual(len(persistence.created), 1)  # the second never reached create
+
+    async def test_stop_drains_the_writer(self) -> None:
+        persistence = self.FakePersistence()
+        self.registry.register(_definition())
+        runner = TaskRunner(self.registry, self.bus, persistence=persistence)
+        self.runner = runner
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
+        await runner.stop(timeout=1.0)
+        self.assertTrue(persistence.stopped)
+
+    async def test_every_transition_enqueues_its_command(self) -> None:
+        persistence = self.FakePersistence()
+        self.registry.register(_definition())
+        runner = TaskRunner(self.registry, self.bus, persistence=persistence)
+        self.runner = runner
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
+        # QUEUED never enqueues (the durable create IS that row, 10.3);
+        # RUNNING and the terminal SUCCEEDED do — 15.2's order holds
+        states = [command.state for command in persistence.commands]
+        self.assertEqual(states, ["running", "succeeded"])
+        self.assertEqual(persistence.commands[1].result, "done")
+        self.assertEqual(persistence.commands[1].attempt_count, 1)
+
+    async def test_cancellation_transitions_enqueue(self) -> None:
+        async def hold(ctx: TaskContext, payload: Any) -> Any:
+            # the cooperative shape (12): observe the request, then
+            # checkpoint — lands the honest CANCELLED
+            await ctx.cancellation.wait()
+            ctx.cancellation.raise_if_requested()
+            return None
+
+        persistence = self.FakePersistence()
+        self.registry.register(_definition(fn=hold))
+        runner = TaskRunner(self.registry, self.bus, persistence=persistence)
+        self.runner = runner
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        for _ in range(6):
+            await asyncio.sleep(0)
+        self.assertTrue(runner.cancel(submission.execution_id))
+        outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=5.0)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
+        states = [command.state for command in persistence.commands]
+        self.assertEqual(states, ["running", "cancel_requested", "cancelled"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1016,6 +1016,14 @@ profiling run (the bench legs plus cProfile on the dispatch path)
 confirms or amends every number IN THIS SECTION before implementation
 proceeds past the stage — profile first, never guess.
 
+**First campaign (2026-12-04, Stage 1, Python 3.13, the dev
+machine — scripts/bench_tasks.py):** every measured leg confirms its
+budget with an order of magnitude to spare — dispatch p99 0.76 ms
+(budget 5 ms), durable acceptance p99 4.52 ms (budget 25 ms), writer
+drain 170,820 transitions/s (budget 1,000/s), event emit p99 1.6 µs
+(budget 100 µs). The table stands as written; the timer and
+health-snapshot legs remain deferred until their stages (3 and 4).
+
 ## 18.4 Posture
 
 CI keeps the functional gate; the bench legs run on demand and in the

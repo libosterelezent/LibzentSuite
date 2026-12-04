@@ -84,6 +84,7 @@ from .execution import (
     TaskRequest,
     TaskSubmission,
 )
+from .persistence import ExecutionPersistenceCommand
 from .registry import TaskRegistry, TaskRegistryError
 
 if TYPE_CHECKING:
@@ -92,6 +93,7 @@ if TYPE_CHECKING:
     from libzentsuite.core.event_bus import Event
 
     from .definitions import TaskDefinition
+    from .persistence import TaskExecutionPersistence
     from .retry import RetryPolicy
 
     class _EventIdentity(TypedDict):
@@ -263,6 +265,7 @@ class TaskRunner:
         max_running: int = 8,
         max_per_plugin: int | None = None,
         max_per_account: int | None = None,
+        persistence: TaskExecutionPersistence | None = None,
     ) -> None:
         if int(max_running) < 1:
             raise ValueError(f"max_running must be >= 1, got {max_running!r}")
@@ -272,6 +275,7 @@ class TaskRunner:
             raise ValueError(f"max_per_account must be >= 1 or None, got {max_per_account!r}")
         self._registry = registry
         self._bus = bus
+        self._persistence = persistence
         self._max_per_plugin = max_per_plugin
         self._max_per_account = max_per_account
         self._global_bucket = _ScopeBucket(("runner-global", "global"), max_running)
@@ -356,6 +360,18 @@ class TaskRunner:
                 f"task {request.task_id!r} requires an account scope (requires_account=True)",
             )
         record.definition = definition
+        if self._persistence is not None:
+            # durable acceptance (10.3): the initial trail row commits
+            # BEFORE the acceptance response — a create failure rejects
+            # the submission and nothing dispatches; an unhealthy
+            # writer rejects fail-closed
+            if not self._persistence.healthy:
+                return self._reject(record, "persistence is unhealthy: submissions are fail-closed")
+            try:
+                await self._persistence.create(self._trail_entry(record, definition))
+            except Exception as exc:
+                LOG.exception("durable acceptance failed for %s", record.execution_id)
+                return self._reject(record, f"persistence refused the execution: {exc}")
         entry = _QueueEntry(
             priority=definition.execution_policy.priority,
             seq=next(self._seq),
@@ -368,6 +384,24 @@ class TaskRunner:
             execution_id=record.execution_id,
             status=TaskExecutionState.QUEUED,
         )
+
+    def _trail_entry(self, record: _Execution, definition: TaskDefinition) -> dict[str, Any]:
+        """The repository's create() entry for one accepted execution
+        (the durable acceptance write, 13.2's shape)."""
+        return {
+            "id": record.execution_id,
+            "plugin_id": record.request.plugin_id,
+            "task_id": record.request.task_id,
+            "definition_version": definition.version,
+            "account_id": record.request.account_id,
+            "state": TaskExecutionState.QUEUED.value,
+            "payload": dict(record.request.payload),
+            "correlation_id": record.request.correlation_id,
+            "workspace_execution_id": None,
+            "requested_by": record.request.requested_by,
+            "idempotency_key": record.request.idempotency_key,
+            "created_at": time.time(),
+        }
 
     def get_status(self, execution_id: str) -> TaskExecutionState:
         """The execution's current state (17.3 inspection).
@@ -525,6 +559,14 @@ class TaskRunner:
                         task.get_name(),
                     )
 
+        # 6. the persistence writer drains within the remaining budget
+        # (13.2's order: final states persisted above, then the flush —
+        # the writer never outlives the runner that owns it)
+        if self._persistence is not None:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not await self._persistence.stop(remaining):
+                LOG.error("task persistence writer did not drain before shutdown")
+
     def _ensure_worker(self) -> None:
         """Lazily spawn the single dispatch worker — the scheduler's
         lazy-lane precedent: no background task exists until the first
@@ -575,6 +617,17 @@ class TaskRunner:
         record = entry.record
         if record.state.is_terminal:
             return  # cancelled while queued: terminal work never dispatches
+        if self._persistence is not None and not self._persistence.healthy:
+            # fail-closed dispatch pause (10.3): an unhealthy writer
+            # means transitions are being dropped — new dispatch would
+            # produce untracked executions. The entry returns to the
+            # queue and the worker yields briefly; the poll exists ONLY
+            # on this exceptional path (never the hot one — 15.1 holds)
+            # and retires for an event when the health surface lands
+            # (Stage 4)
+            self._queue.put_nowait(entry)
+            await asyncio.sleep(0.05)
+            return
         definition = record.definition
         if definition is None:  # unreachable: only accepted records enqueue
             self._apply_state(record, TaskExecutionState.REJECTED)
@@ -1083,6 +1136,31 @@ class TaskRunner:
             )
             return False
         record.state = to_state
+        # the persistence command enqueues BEFORE the event publishes
+        # (15.2: the trail write is part of accepting the transition;
+        # the event is its diagnostic echo). QUEUED is the create's
+        # own write (10.3 — the durable acceptance IS the queued row);
+        # REJECTED rides the submission response (7.3): a refused
+        # execution never created a row to transition
+        if self._persistence is not None and to_state not in (
+            TaskExecutionState.QUEUED,
+            TaskExecutionState.REJECTED,
+        ):
+            command = ExecutionPersistenceCommand(
+                execution_id=record.execution_id,
+                state=to_state.value,
+                error=error,
+                result=result if to_state is TaskExecutionState.SUCCEEDED else None,
+                attempt_count=record.attempts,
+                started_at=time.time() if to_state is TaskExecutionState.RUNNING else None,
+                completed_at=time.time() if to_state.is_terminal else None,
+            )
+            if not self._persistence.enqueue_nowait(command):
+                LOG.error(
+                    "persistence dropped the %s transition for %s (fail-closed)",
+                    to_state.value,
+                    record.execution_id,
+                )
         self._publish_state_event(record, to_state, error=error)
         if to_state.is_terminal:
             record.outcome = TaskOutcome(

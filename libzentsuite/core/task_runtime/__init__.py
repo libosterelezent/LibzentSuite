@@ -52,6 +52,11 @@ from .execution import (
     TaskRequest,
     TaskSubmission,
 )
+from .persistence import (
+    ExecutionPersistenceCommand,
+    TaskExecutionPersistence,
+    TaskExecutionWriter,
+)
 from .registry import TaskRegistry, TaskRegistryError, VersionMismatch
 from .retry import RetryPolicy
 from .runner import TaskRunner
@@ -72,6 +77,7 @@ __all__ = [
     "SUBMISSION_STATES",
     "TERMINAL_STATES",
     "CancellationToken",
+    "ExecutionPersistenceCommand",
     "RetryPolicy",
     "StepExpansion",
     "StepFailurePolicy",
@@ -85,6 +91,7 @@ __all__ = [
     "TaskExecutionCancelled",
     "TaskExecutionFailed",
     "TaskExecutionInterrupted",
+    "TaskExecutionPersistence",
     "TaskExecutionPolicy",
     "TaskExecutionQueued",
     "TaskExecutionStarted",
@@ -92,6 +99,7 @@ __all__ = [
     "TaskExecutionSubmitted",
     "TaskExecutionSucceeded",
     "TaskExecutionTimedOut",
+    "TaskExecutionWriter",
     "TaskOutcome",
     "TaskReference",
     "TaskRegistry",
