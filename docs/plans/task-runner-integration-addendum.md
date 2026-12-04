@@ -26,7 +26,7 @@
 | `overseer.register_health_source(name, source)` | `evaluator.bind("task_runtime", source)` plus the `MONITORED_COMPONENTS` entry `("task_runtime", "service", ("database", "scheduler"))` |
 | `ctx.tasks` floating surface | a `tasks` member on the plugin toolbox (`PluginServices` protocol + `CogServices` implementation) |
 | typed `TaskExecutionRecord` repository | the shipped dict-based `TaskExecutionRepository` (create/transition/get/recent/recoverable/max_id) |
-| schedules table unnumbered | migration **v20**: `task_schedules`, plus `schedule_id`/`occurrence_number` columns on `task_executions` |
+| schedules table unnumbered | migration **v21**: `task_schedules`, plus `schedule_id`/`occurrence_number` columns on `task_executions` |
 | separate occurrence-history table | deferred: rejected/skipped occurrences live in the schedule row's counters and the event stream; a dedicated table is a documented future extension if diagnostics demand it |
 | sync `runner.submit()` | **`submit()` becomes awaitable** in the wiring wave — durable acceptance requires the caller to await the initial trail row; the engine's 35 runner tests adapt with it |
 | `recurrence_allowed` on the policy | on `TaskDefinition` (a capability, like `workspace_compatible`) |
@@ -449,7 +449,7 @@ with an explicit reason. Schedule history is never deleted.
 
 # 9. Persistence and recovery
 
-## 9.1 A dedicated schedules table — migration v20
+## 9.1 A dedicated schedules table — migration v21
 
 Execution rows record what happened; schedule rows describe what is
 intended next. A terminal execution row cannot tell the runtime
@@ -458,7 +458,7 @@ its mode, its failure policy, or whether a rejection retry is
 pending. `recoverable()` stays responsible for execution recovery,
 not schedule reconstruction.
 
-Migration **v20** adds:
+Migration **v21** adds:
 
 ~~~sql
 CREATE TABLE task_schedules (
@@ -1035,7 +1035,7 @@ task dispatch only after the canary passes.
 | --- | --- |
 | 1 | execution persistence: the writer, durable acceptance, `submit()` becomes awaitable, persisted transitions, attempt history, the bench legs and the first profiling campaign |
 | 2 | plugin submission: the `tasks` toolbox surface, a minimal one-shot task registered and executed through the runner, no plugin loop |
-| 3 | recurrence: v20 migration, the schedule repository, timer management inside the runtime, schedule events, fixed-delay and restart recovery verified |
+| 3 | recurrence: v21 migration, the schedule repository, timer management inside the runtime, schedule events, fixed-delay and restart recovery verified |
 | 4 | Overseer: the eighth component, health source binding, failure injection, correct degradation |
 | 5 | the live canary: ping heartbeat enabled in a controlled environment, every §17 category, restart recovery |
 | 6 | scheduler handover — only after the canary passes: identify the scheduler's task-dispatch responsibilities, route them through the runner, keep outbound pacing and rate limiting intact, remove only the superseded path |
@@ -1061,7 +1061,7 @@ task-dispatch responsibilities — not the runner's mere existence.
 | transient rejection | bounded schedule-level backoff with jitter |
 | repeated rejection | BLOCK the schedule, surface to the Overseer |
 | execution failure | per-execution `RetryPolicy`, then the schedule failure policy |
-| schedule persistence | migration v20: `task_schedules` + occurrence columns on `task_executions` |
+| schedule persistence | migration v21: `task_schedules` + occurrence columns on `task_executions` |
 | duplicate prevention | UNIQUE(schedule_id, occurrence_number) + generated idempotency keys |
 | persistence writes | bounded async writer; durable initial acceptance |
 | submission route | `await ctx.tasks.submit(...)` on the plugin toolbox |

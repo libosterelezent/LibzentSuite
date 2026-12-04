@@ -209,8 +209,11 @@ class EvaluationPassTests(EvaluatorCase):
     async def test_first_pass_transitions_everything_to_healthy(self) -> None:
         evaluator, incidents, _telemetry = self._evaluator()
         report = await evaluator.evaluate()
-        assessed = len(MONITORED_COMPONENTS) - len(report["errors"])
-        self.assertEqual(len(report["transitions"]), assessed)
+        # every source is bound in this fixture: an observation failure
+        # is a regression, never a reduced expectation (review
+        # 2026-12-04 — derive nothing from observed errors)
+        self.assertEqual(report["errors"], {})
+        self.assertEqual(len(report["transitions"]), len(MONITORED_COMPONENTS))
         self.assertTrue(all(t["to"] == "healthy" for t in report["transitions"]))
         self.assertEqual(report["incidents_opened"], 0)
         self.assertEqual(incidents.entries, [])

@@ -994,6 +994,29 @@ MIGRATIONS: list[tuple[int, str, str]] = [
             ON task_executions(state, id DESC);
         """,
     ),
+    (
+        20,
+        "task execution trail indexes follow the created_at order",
+        """
+        -- The v19 trail indexes ordered each filter by id DESC, but id
+        -- is a uuid4 hex TEXT key with no relation to creation order,
+        -- while the repository's reads order by created_at (recent()
+        -- DESC LIMIT, recoverable() ASC): every recent() sorted all
+        -- matching rows. Recreate the three indexes with created_at
+        -- DESC (id DESC as the tie-breaker) after the existing filter
+        -- columns; the recoverable() ASC read walks the state index
+        -- backwards.
+        DROP INDEX IF EXISTS idx_task_executions_plugin;
+        DROP INDEX IF EXISTS idx_task_executions_account;
+        DROP INDEX IF EXISTS idx_task_executions_state;
+        CREATE INDEX IF NOT EXISTS idx_task_executions_plugin
+            ON task_executions(plugin_id, task_id, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_task_executions_account
+            ON task_executions(account_id, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_task_executions_state
+            ON task_executions(state, created_at DESC, id DESC);
+        """,
+    ),
 ]
 
 
