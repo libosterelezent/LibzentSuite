@@ -346,6 +346,7 @@ class StepSummary:
 
 def aggregate_step_outcomes(
     step_id: str,
+    targets: Iterable[str],
     outcomes: tuple[StepOutcome, ...],
     failure_policy: StepFailurePolicy = StepFailurePolicy.FAIL_FAST,
 ) -> StepSummary:
@@ -353,20 +354,30 @@ def aggregate_step_outcomes(
 
     The section 10.7 rule: a failed task must not silently become
     successful because another account completed successfully —
-    ``overall`` is SUCCEEDED only when EVERY target's terminal state
-    is the success state. A mixed outcome is FAILED under FAIL_FAST
-    (dependent steps stop) and PARTIAL under the continuation
-    policies (the orchestrator proceeds). An outcome set where
-    nothing succeeded is FAILED under every policy: "partial" would
-    understate a step with no results at all.
+    ``overall`` is SUCCEEDED only when EVERY declared target's
+    terminal state is the success state. A mixed outcome is FAILED
+    under FAIL_FAST (dependent steps stop) and PARTIAL under the
+    continuation policies (the orchestrator proceeds). An outcome set
+    where nothing succeeded is FAILED under every policy: "partial"
+    would understate a step with no results at all.
+
+    The declared ``targets`` are the truth the outcomes must cover
+    exactly — a target with no outcome, an outcome for an undeclared
+    account, or two outcomes for one target all raise, and the
+    aggregate counts targets, not records, so a duplicate can never
+    inflate the verdict (review round 2, 2026-12-04).
     """
     step_id = require_id(step_id, "step id")
     if not isinstance(failure_policy, StepFailurePolicy):
         raise TypeError(
             f"failure_policy must be a StepFailurePolicy, got {type(failure_policy).__name__}"
         )
+    target_tuple = _to_id_tuple(targets, "targets")
+    if not target_tuple:
+        raise ValueError(f"cannot aggregate step {step_id!r} with no declared targets")
     if not outcomes:
         raise ValueError(f"cannot aggregate an empty outcome set for step {step_id!r}")
+    by_target: dict[str, StepOutcome] = {}
     for outcome in outcomes:
         if not isinstance(outcome, StepOutcome):
             raise TypeError(
@@ -377,8 +388,22 @@ def aggregate_step_outcomes(
                 f"outcome {outcome.account_id!r} belongs to step {outcome.step_id!r},"
                 f" not step {step_id!r}"
             )
-    succeeded = sum(1 for outcome in outcomes if outcome.state == _SUCCESS_STATE)
-    failed = len(outcomes) - succeeded
+        if outcome.account_id not in target_tuple:
+            raise ValueError(
+                f"outcome account {outcome.account_id!r} is not a declared"
+                f" target of step {step_id!r}"
+            )
+        if outcome.account_id in by_target:
+            raise ValueError(
+                f"duplicate outcome for target {outcome.account_id!r} of step {step_id!r}"
+            )
+        by_target[outcome.account_id] = outcome
+    missing = [target for target in target_tuple if target not in by_target]
+    if missing:
+        raise ValueError(f"step {step_id!r} has no outcome for declared target(s) {missing!r}")
+    total = len(target_tuple)
+    succeeded = sum(1 for o in by_target.values() if o.state == _SUCCESS_STATE)
+    failed = total - succeeded
     if failed == 0:
         overall = StepOverall.SUCCEEDED
     elif succeeded == 0 or failure_policy is StepFailurePolicy.FAIL_FAST:
@@ -387,7 +412,7 @@ def aggregate_step_outcomes(
         overall = StepOverall.PARTIAL
     return StepSummary(
         step_id=step_id,
-        total=len(outcomes),
+        total=total,
         succeeded=succeeded,
         failed=failed,
         overall=overall,

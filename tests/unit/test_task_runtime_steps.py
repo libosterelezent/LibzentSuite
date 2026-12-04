@@ -249,9 +249,15 @@ class AggregateStepOutcomesTests(unittest.TestCase):
             for index, state in enumerate(states)
         )
 
+    def _targets(self, count: int) -> tuple[str, ...]:
+        """The declared targets matching ``_outcomes``' account ids."""
+        return tuple(f"account_{index}" for index in range(count))
+
     def test_all_succeeded_means_the_step_succeeded(self) -> None:
         summary = aggregate_step_outcomes(
-            "step_collect", self._outcomes(("succeeded", "succeeded", "succeeded"))
+            "step_collect",
+            self._targets(3),
+            self._outcomes(("succeeded", "succeeded", "succeeded")),
         )
         self.assertEqual(
             summary,
@@ -266,7 +272,7 @@ class AggregateStepOutcomesTests(unittest.TestCase):
 
     def test_a_failure_under_fail_fast_fails_the_step(self) -> None:
         outcomes = self._outcomes(("succeeded", "failed", "succeeded"))
-        summary = aggregate_step_outcomes("step_collect", outcomes)
+        summary = aggregate_step_outcomes("step_collect", self._targets(3), outcomes)
         self.assertEqual((summary.total, summary.succeeded, summary.failed), (3, 2, 1))
         self.assertIs(summary.overall, StepOverall.FAILED)
 
@@ -274,6 +280,7 @@ class AggregateStepOutcomesTests(unittest.TestCase):
         outcomes = self._outcomes(("succeeded", "failed", "succeeded"))
         summary = aggregate_step_outcomes(
             "step_collect",
+            self._targets(3),
             outcomes,
             failure_policy=StepFailurePolicy.CONTINUE_ALL_TARGETS,
         )
@@ -284,6 +291,7 @@ class AggregateStepOutcomesTests(unittest.TestCase):
         outcomes = self._outcomes(("failed", "succeeded"))
         summary = aggregate_step_outcomes(
             "step_collect",
+            self._targets(2),
             outcomes,
             failure_policy=StepFailurePolicy.CONTINUE_INDEPENDENT,
         )
@@ -293,11 +301,29 @@ class AggregateStepOutcomesTests(unittest.TestCase):
         outcomes = self._outcomes(("failed", "timed_out"))
         summary = aggregate_step_outcomes(
             "step_collect",
+            self._targets(2),
             outcomes,
             failure_policy=StepFailurePolicy.CONTINUE_ALL_TARGETS,
         )
         self.assertEqual((summary.succeeded, summary.failed), (0, 2))
         self.assertIs(summary.overall, StepOverall.FAILED)
+
+    def test_a_target_without_an_outcome_is_rejected(self) -> None:
+        outcomes = self._outcomes(("succeeded", "succeeded"))
+        with self.assertRaises(ValueError):
+            aggregate_step_outcomes("step_collect", (*self._targets(2), "account_9"), outcomes)
+
+    def test_an_outcome_for_an_undeclared_target_is_rejected(self) -> None:
+        outcomes = (*self._outcomes(("succeeded",)), StepOutcome(
+            step_id="step_collect", account_id="account_9", state="succeeded"
+        ))
+        with self.assertRaises(ValueError):
+            aggregate_step_outcomes("step_collect", self._targets(2), outcomes)
+
+    def test_a_duplicate_outcome_cannot_inflate_the_verdict(self) -> None:
+        outcomes = self._outcomes(("succeeded", "succeeded")) + self._outcomes(("succeeded",))
+        with self.assertRaises(ValueError):
+            aggregate_step_outcomes("step_collect", self._targets(2), outcomes)
 
     def test_a_failed_target_never_lifts_the_step_to_success(self) -> None:
         # the section 10.7 rule itself: one failure blocks overall
@@ -305,19 +331,21 @@ class AggregateStepOutcomesTests(unittest.TestCase):
         for policy in StepFailurePolicy:
             with self.subTest(policy=policy):
                 outcomes = self._outcomes(("succeeded",) * 5 + ("failed",))
-                summary = aggregate_step_outcomes("step_collect", outcomes, failure_policy=policy)
+                summary = aggregate_step_outcomes(
+                    "step_collect", self._targets(6), outcomes, failure_policy=policy
+                )
                 self.assertIsNot(summary.overall, StepOverall.SUCCEEDED)
                 self.assertEqual(summary.succeeded, 5)
                 self.assertEqual(summary.failed, 1)
 
     def test_empty_outcomes_are_refused(self) -> None:
         with self.assertRaises(ValueError):
-            aggregate_step_outcomes("step_collect", ())
+            aggregate_step_outcomes("step_collect", self._targets(1), ())
 
     def test_outcomes_from_another_step_are_refused(self) -> None:
         outcomes = self._outcomes(("succeeded",), step_id="step_other")
         with self.assertRaises(ValueError):
-            aggregate_step_outcomes("step_collect", outcomes)
+            aggregate_step_outcomes("step_collect", self._targets(1), outcomes)
 
 
 if __name__ == "__main__":
