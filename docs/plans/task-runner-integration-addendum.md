@@ -9,7 +9,7 @@
 > engine's own contract lives in
 > `docs/plans/task-runner-design-contract.md`; this addendum extends
 > it with the recurrence, wiring, persistence, Overseer, and canary
-> contracts. Phases of implementation follow §18's stages, all on
+> contracts. Phases of implementation follow §19's stages, all on
 > this branch.
 
 ## 0. Reconciliation decisions (consultation → shipped reality)
@@ -965,14 +965,75 @@ persistence, event, health, and lifecycle paths must pass together.
 
 ---
 
-# 18. Rollout stages (all on `feat/task-runner`)
+# 18. Performance contract
+
+The quantitative layer over the design contract's §15 (its
+avoid/prefer lists). The budgets below are the measurable enforcement
+of that avoid-list: a regression in any budget is a design violation,
+not a tuning note.
+
+## 18.1 Budgets
+
+| Path | Budget | Notes |
+| --- | --- | --- |
+| dispatch latency (accepted → callable started, empty queue) | p99 ≤ 5 ms | queue pop + permit acquisition + spawn |
+| durable acceptance (submit() wall time, uncontended WAL) | p99 ≤ 25 ms | the awaited initial task_executions row |
+| event-loop stall from persistence | zero, by construction | no repository call ever runs on the loop — the writer is the queued pattern `bench_db.py` proved against inline sqlite3 |
+| writer drain | ≥ 1,000 transitions/s sustained | flush(5.0) drains a full default queue |
+| schedule timer tick | O(log N) | a heap keyed by next_run_at; 1,000 idle active schedules < 1% of one core |
+| timer resolution | 100 ms | the timer sleeps to the next due time — never busy-waits, wakes nothing when nothing is due |
+| health snapshot | ≤ 1 ms | in-memory counters only; repository queries are deep diagnostics |
+| event emit on the dispatch path | p99 ≤ 100 µs | publish_nowait; subscribers are never awaited |
+| idle footprint | zero wakeups | empty queue + no due schedules: the dispatch worker sleeps on queue.get, the timer on the next due time |
+
+Memory is bounded by construction: the running set by `max_running`
+(default 8), the queue by `max_queued` (below), the writer by its
+command bound (default 10,000).
+
+## 18.2 The queue bound (the deferred policy, decided)
+
+The runner phase left the queue unbounded and deferred the
+queue-depth policy to persistence. It is decided here:
+
+- `max_queued` (default 1,000 executions): submissions beyond the
+  bound are REJECTED as queue-capacity refusals — the §6 rejection
+  semantics, and the ScheduleRejectionPolicy path for scheduled work.
+- The bound is configurable per deployment, and the Overseer's
+  `queue_depth` makes approach visible long before refusal.
+
+## 18.3 Measurement
+
+`scripts/bench_tasks.py`, following the bench_* pattern (perf_counter
+timing, BenchResult-shaped summaries, offline and deterministic —
+in-memory or temp-dir SQLite, injected clocks where timing semantics
+matter; wall-clock only for the latency budgets themselves). Legs:
+dispatch latency, acceptance latency, writer drain and flush, timer
+overhead at 1/100/1,000 schedules, health snapshot cost, event emit
+cost.
+
+The budgets are provisional until the first campaign: Stage 1's
+profiling run (the bench legs plus cProfile on the dispatch path)
+confirms or amends every number IN THIS SECTION before implementation
+proceeds past the stage — profile first, never guess.
+
+## 18.4 Posture
+
+CI keeps the functional gate; the bench legs run on demand and in the
+weekly health sweep. A budget regression blocks the stage that caused
+it. Synchronous callables stay out of the contract entirely (§15.3's
+disallow option — TaskCallable is async-only; no thread executor this
+wave).
+
+---
+
+# 19. Rollout stages (all on `feat/task-runner`)
 
 The outbound scheduler stays active throughout; the runner replaces
 task dispatch only after the canary passes.
 
 | Stage | Scope |
 | --- | --- |
-| 1 | execution persistence: the writer, durable acceptance, `submit()` becomes awaitable, persisted transitions, attempt history |
+| 1 | execution persistence: the writer, durable acceptance, `submit()` becomes awaitable, persisted transitions, attempt history, the bench legs and the first profiling campaign |
 | 2 | plugin submission: the `tasks` toolbox surface, a minimal one-shot task registered and executed through the runner, no plugin loop |
 | 3 | recurrence: v20 migration, the schedule repository, timer management inside the runtime, schedule events, fixed-delay and restart recovery verified |
 | 4 | Overseer: the eighth component, health source binding, failure injection, correct degradation |
@@ -984,7 +1045,7 @@ task-dispatch responsibilities — not the runner's mere existence.
 
 ---
 
-# 19. Final decisions
+# 20. Final decisions
 
 | Area | Decision |
 | --- | --- |
@@ -1014,7 +1075,7 @@ task-dispatch responsibilities — not the runner's mere existence.
 
 ---
 
-# 20. Definition of done
+# 21. Definition of done
 
 1. A plugin registers a reusable definition.
 2. A plugin submits it through `await ctx.tasks.submit(...)`.
