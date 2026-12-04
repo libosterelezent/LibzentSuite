@@ -698,16 +698,27 @@ class TaskRunner:
         buckets: list[_ScopeBucket] = []
         if policy.max_concurrency is not None:
             key = _policy_scope_key(policy.concurrency_scope, record)
+            bound = self._strictest_bound(definition, record)
             bucket = self._policy_buckets.get(key)
             if bucket is None:
-                bucket = _ScopeBucket(key, self._strictest_bound(definition, record))
+                bucket = _ScopeBucket(key, bound)
                 self._policy_buckets[key] = bucket
-            elif bucket.capacity != self._strictest_bound(definition, record):
-                bucket.stale_bound = self._strictest_bound(definition, record)
+            elif bucket.capacity != bound:
+                bucket.stale_bound = bound
                 if bucket.holders == 0:
                     # nothing holds the stale capacity: swap now
                     self._rebuild_bucket(bucket)
                     bucket = self._policy_buckets[key]
+            elif bucket.stale_bound is not None:
+                # the declarations came BACK to this bucket's capacity:
+                # the stale marker is void — clear it and wake the
+                # entries it parked, or a holder waiting on that work
+                # would deadlock against a free permit (review round
+                # 4's finding: a stale marker must never outlive the
+                # mismatch that set it)
+                bucket.stale_bound = None
+                parked, bucket.parked = bucket.parked, []
+                self._reoffer(parked)
             buckets.append(bucket)
         if self._max_per_plugin is not None:
             bucket = self._plugin_buckets.get(definition.plugin_id)

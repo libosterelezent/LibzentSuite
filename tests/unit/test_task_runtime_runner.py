@@ -1074,6 +1074,61 @@ class ReviewRound3Tests(RunnerTestCase):
         self.assertEqual(sorted(running), ["collect_data", "narrow", "narrow"])
         self.assertEqual(peak, 1)
 
+    async def test_a_reverted_declaration_clears_the_stale_marker(self) -> None:
+        # round 4's sequence: a capacity-2 holder runs, a capacity-1
+        # declaration parks an entry, that entry is cancelled, and the
+        # declaration reverts. The stale marker must clear with it —
+        # or new capacity-2 work would park against a FREE permit,
+        # and a holder waiting on that work would deadlock
+        running: list[str] = []
+        release = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def hold(ctx: TaskContext, payload: Any) -> Any:
+            running.append(ctx.task_id)
+            entered.set()
+            await release.wait()
+            return None
+
+        wide = _definition(
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=2, concurrency_scope="plugin"),
+        )
+        runner = self.make_runner(wide)
+        holder = await runner.submit("example_plugin", "collect_data", account_id="a")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)  # the holder runs
+
+        # the narrow declaration arrives while the holder runs: its
+        # entry parks on the stale bucket
+        self.registry.deactivate_plugin("example_plugin")
+        narrow = _definition(
+            task_id="narrow",
+            fn=hold,
+            policy=TaskExecutionPolicy(max_concurrency=1, concurrency_scope="plugin"),
+        )
+        self.registry.register(narrow)
+        parked = await runner.submit("example_plugin", "narrow", account_id="a")
+        for _ in range(6):
+            await asyncio.sleep(0)
+        self.assertEqual(running, ["collect_data"])  # parked, not running
+
+        # the parked entry is cancelled; the declaration reverts
+        self.assertTrue(runner.cancel(parked.execution_id))
+        self.registry.unregister("example_plugin", "narrow")
+        self.registry.register(wide)  # the capacity-2 declaration again
+
+        # new capacity-2 work must dispatch against the free permit —
+        # release stays UNSET (the holder still waits): only a real
+        # dispatch proves there is no deadlock
+        follower = await runner.submit("example_plugin", "collect_data", account_id="a")
+        deadline = time.monotonic() + 5.0
+        while len(running) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0)
+        self.assertEqual(len(running), 2)  # dispatched despite the holder
+        release.set()
+        await runner.wait(holder.execution_id, timeout=5.0)
+        await runner.wait(follower.execution_id, timeout=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
