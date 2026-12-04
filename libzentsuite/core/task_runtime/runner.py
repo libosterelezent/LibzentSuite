@@ -580,6 +580,13 @@ class TaskRunner:
             self._apply_state(record, TaskExecutionState.REJECTED)
             return
         try:
+            if self._reconcile_record_buckets(record):
+                # the reconciliation woke parked entries: this entry
+                # goes back into the queue so the PRIORITY order — not
+                # the dispatch order — grants the freed permit (round
+                # 6's finding: no one-cycle inversion)
+                self._queue.put_nowait(entry)
+                return
             full_scope = await self._try_acquire_permits(record)
             if full_scope is not None:
                 # a full or stale scope parks THIS entry (8.3) —
@@ -647,19 +654,20 @@ class TaskRunner:
                 parked, bucket.parked = bucket.parked, []
                 self._reoffer(parked)
 
-    def _rebuild_bucket(self, bucket: _ScopeBucket) -> None:
+    def _rebuild_bucket(self, bucket: _ScopeBucket) -> bool:
         """Swap a drained, stale bucket for a fresh one at the bound
         the active declarations name; its parked entries were waiting
-        for exactly this."""
+        for exactly this. True when parked entries were woken."""
         bound = bucket.stale_bound
         if bound is None:  # unreachable: the caller checked
-            return
+            return False
         fresh = _ScopeBucket(bucket.key, bound)
         if self._policy_buckets.get(bucket.key) is bucket:
             self._policy_buckets[bucket.key] = fresh
         parked, bucket.parked = bucket.parked, []
         bucket.stale_bound = None
         self._reoffer(parked)
+        return bool(parked)
 
     def _reoffer(self, parked: list[_QueueEntry]) -> None:
         """Queue the parked entries that are still alive."""
@@ -695,15 +703,43 @@ class TaskRunner:
             bound = self._bound_for_key(key)
             if bound is None:
                 continue
-            if bound == bucket.capacity:
-                if bucket.stale_bound is not None:
-                    bucket.stale_bound = None
-                    parked, bucket.parked = bucket.parked, []
-                    self._reoffer(parked)
-                continue
-            bucket.stale_bound = bound
-            if bucket.holders == 0:
-                self._rebuild_bucket(bucket)
+            self._reconcile_policy_bucket(bucket, bound)
+
+    def _reconcile_policy_bucket(self, bucket: _ScopeBucket, bound: int) -> bool:
+        """Reconcile one bucket against a bound; True when parked
+        entries were woken (the dispatch uses it to requeue its
+        entry for priority-fair competition — round 6's finding)."""
+        if bound == bucket.capacity:
+            if bucket.stale_bound is not None:
+                bucket.stale_bound = None
+                parked, bucket.parked = bucket.parked, []
+                self._reoffer(parked)
+                return bool(parked)
+            return False
+        bucket.stale_bound = bound
+        if bucket.holders == 0:
+            return self._rebuild_bucket(bucket)
+        return False
+
+    def _reconcile_record_buckets(self, record: _Execution) -> bool:
+        """Reconcile the record's own policy bucket before admission.
+
+        Returns True when parked entries were woken: the caller then
+        requeues its entry so the freed permit is granted by priority
+        order, not by which dispatch happened to be in flight (round
+        6's finding — the one-cycle inversion)."""
+        definition = record.definition
+        if definition is None:  # unreachable: only accepted records dispatch
+            return False
+        policy = definition.execution_policy
+        if policy.max_concurrency is None:
+            return False
+        key = _policy_scope_key(policy.concurrency_scope, record)
+        bound = self._strictest_bound(definition, record)
+        bucket = self._policy_buckets.get(key)
+        if bound is None or bucket is None:
+            return False  # no bound applies, or the bucket is not built yet
+        return self._reconcile_policy_bucket(bucket, bound)
 
     def _bound_for_key(self, key: tuple[str, str | tuple[str, str]]) -> int | None:
         """The strictest bound the ACTIVE declarations name for one

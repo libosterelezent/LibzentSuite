@@ -1025,7 +1025,8 @@ class ReviewRound3Tests(RunnerTestCase):
         # overlap — the stale bucket parked the narrow entries until
         # the drain, and the rebuilt capacity-1 bucket serialized them
         running: list[str] = []
-        release = asyncio.Event()
+        wide_gate = asyncio.Event()
+        narrow_gate = asyncio.Event()
         entered = asyncio.Event()
         live = 0
         peak = 0
@@ -1036,7 +1037,8 @@ class ReviewRound3Tests(RunnerTestCase):
             peak = max(peak, live)
             running.append(ctx.task_id)
             entered.set()
-            await release.wait()
+            gate = wide_gate if ctx.task_id == "collect_data" else narrow_gate
+            await gate.wait()
             live -= 1
             return None
 
@@ -1065,8 +1067,14 @@ class ReviewRound3Tests(RunnerTestCase):
         # only the wide holder runs; the narrow entries parked (stale)
         self.assertEqual(running, ["collect_data"])
 
-        release.set()
+        wide_gate.set()
         await runner.wait(wide_submission.execution_id, timeout=5.0)
+        entered.clear()
+        await asyncio.wait_for(entered.wait(), timeout=5.0)  # narrow-1 started
+        # the narrow gate is CLOSED: narrow-2 stays queued while
+        # narrow-1 holds the rebuilt bucket only permit
+        self.assertEqual(runner.get_status(n_second.execution_id), TaskExecutionState.QUEUED)
+        narrow_gate.set()
         await runner.wait(n_first.execution_id, timeout=5.0)
         await runner.wait(n_second.execution_id, timeout=5.0)
         # all three ran, never two at once: the stale window parked,
