@@ -57,6 +57,7 @@ from .persistence import (
     TaskExecutionPersistence,
     TaskExecutionWriter,
 )
+from .plugin_api import PluginTaskService, RunnerTaskFacade
 from .registry import TaskRegistry, TaskRegistryError, VersionMismatch
 from .retry import RetryPolicy
 from .runner import TaskRunner
@@ -78,7 +79,9 @@ __all__ = [
     "TERMINAL_STATES",
     "CancellationToken",
     "ExecutionPersistenceCommand",
+    "PluginTaskService",
     "RetryPolicy",
+    "RunnerTaskFacade",
     "StepExpansion",
     "StepFailurePolicy",
     "StepOutcome",

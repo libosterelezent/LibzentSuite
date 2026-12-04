@@ -124,6 +124,12 @@ class PluginContext:
     #: runtime (e.g. an auto-disable latch) consult this to avoid
     #: clobbering an explicit user re-enable on the next load.
     explicit_settings: frozenset[str] | None = None
+    #: the plugin-facing task facade — the ONE route into the Task
+    #: Runtime (section 11: submit/wait/get/cancel, the identity pinned
+    #: to this context's (account, plugin)). None means the runner is
+    #: not wired on this stack (Stage 2): a plugin that needs it fails
+    #: closed, it never invents a submission path.
+    tasks: Any | None = None
 
     def __repr__(self) -> str:
         return f"<PluginContext {self.account}:{self.plugin} settings={sorted(self.settings)}>"

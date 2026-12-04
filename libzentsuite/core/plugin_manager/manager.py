@@ -110,6 +110,7 @@ class PluginManager:
         dispatch_grace_s: float = 1.0,
         ui_registry: Any = None,
         dispatch_inflight_limit: int = 100,
+        task_runner: Any = None,
     ) -> None:
         """``credential_service``/``cooldowns``/``plugin_state`` accept the
         framework's shared services (CredentialService, CooldownService,
@@ -129,6 +130,7 @@ class PluginManager:
         self._bus = bus
         self._logger = logger
         self._settings = settings
+        self._task_runner = task_runner  # TaskRuntime runner (Stage 2; optional)
         self._repo = plugin_repo  # database PluginRepository (optional)
         self._loader = PluginLoader(plugin_dir)
         self.credential_service = credential_service
@@ -1489,7 +1491,14 @@ class PluginManager:
         explicit: frozenset[str] | None = None,
     ) -> Any:
         from libzentsuite.core.plugin_base import PluginContext
+        from libzentsuite.core.task_runtime.plugin_api import RunnerTaskFacade
 
+        tasks: Any = None
+        if self._task_runner is not None:
+            # the context's (account, plugin) IS the authenticated
+            # identity (11.1): the facade pins it, the plugin never
+            # supplies its own
+            tasks = RunnerTaskFacade(self._task_runner, plugin_id=runtime.name, account_id=account)
         return PluginContext(
             account=account,
             plugin=runtime.name,
@@ -1497,6 +1506,7 @@ class PluginManager:
             services=services,
             logger=logging.getLogger(f"libzent.{account}.{runtime.name}"),
             explicit_settings=explicit,
+            tasks=tasks,
         )
 
     async def invoke_handler(

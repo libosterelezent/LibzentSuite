@@ -217,6 +217,22 @@ nothing can ship until that hold is lifted; see
   dispatch p99 0.76ms (budget 5ms), durable acceptance p99 4.52ms
   (25ms), writer drain 170,820/s (1,000/s), event emit p99 1.6us
   (100us) — scripts/bench_tasks.py carries the legs.
+- The Task Runtime's Stage 2 — the plugin submission surface (the
+  integration addendum section 11): the RunnerTaskFacade pins the
+  authenticated (plugin, account) identity so a plugin's ONLY
+  submission route is `ctx.tasks` — it passes task ids and payloads,
+  never its own identity; ownership is unrepresentable on the call.
+  The facade's wait is gentler than the runner's (a timeout returns
+  None; a KeyError on an unknown id still propagates — awaiting
+  asserts the id came from your own submission, inspecting via get
+  is a query). The seams: CogServices binds the facade at attach
+  (the cog path), PluginContext carries it (the event/lifecycle
+  path — a handler can submit in response to an event and stay
+  short-lived), and the PluginManager threads an optional runner
+  through both. The end-to-end confirmation: the spy plugin submits
+  a one-shot task through its context and the callable runs through
+  the central runner — no plugin loop anywhere; the unwired stack
+  fails closed (ctx.tasks is None).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
   guidelines apply to `libzentsuite/**` via the object form; the four

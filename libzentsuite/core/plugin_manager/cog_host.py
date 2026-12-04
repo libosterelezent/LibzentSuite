@@ -34,10 +34,13 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Protocol
 
+from libzentsuite.core.task_runtime.plugin_api import RunnerTaskFacade
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from libzentsuite.core.plugin_base import PluginServices
+    from libzentsuite.core.task_runtime.runner import TaskRunner
 
 LOG = logging.getLogger("libzent.cogs")
 
@@ -81,6 +84,7 @@ class CogServices:
         self._audit = audit_publisher
         self._inbound_factory = inbound_factory
         self._paced: PluginServices | None = None
+        self._tasks: RunnerTaskFacade | None = None
 
     @property
     def account(self) -> str:
@@ -134,6 +138,21 @@ class CogServices:
         writes, and this is the raw reach plugin authorship deserves."""
         self._client = client
 
+    def bind_tasks(self, tasks: RunnerTaskFacade | None) -> None:
+        """Bind the plugin-facing task facade (Stage 2, the addendum's
+        section 11 surface — ``ctx.tasks``). None means unwired (the
+        paced convention): consumers fail closed, never invent a
+        runner."""
+        self._tasks = tasks
+
+    @property
+    def tasks(self) -> RunnerTaskFacade | None:
+        """The per-(account, plugin) task submission facade — the
+        plugin's ONE route into the Task Runtime (section 11.1: the
+        plugin passes only task ids and payloads; the identity comes
+        from this toolbox's (account, plugin) binding)."""
+        return self._tasks
+
     @property
     def client(self) -> Any:
         """The account's library client (None before attach binds one)
@@ -155,8 +174,10 @@ class PluginCogHost:
         to_rich: RichConverter | None = None,
         audit_publisher: AuditPublisher | None = None,
         inbound_factory: Callable[..., Any] | None = None,
+        task_runner: TaskRunner | None = None,
     ) -> None:
         self._to_rich = to_rich
+        self._task_runner = task_runner
         self._audit = audit_publisher
         self._inbound_factory = inbound_factory
         #: (account, plugin) -> the injected CogServices
@@ -219,6 +240,13 @@ class PluginCogHost:
         services = self.services_for(account, plugin)
         services.bind_paced(paced)
         services.bind_client(bot)  # the direct connection (owner lock)
+        if self._task_runner is not None:
+            # the plugin-facing task facade (11.1): the toolbox's
+            # (account, plugin) binding IS the authenticated identity
+            # — the plugin never supplies its own
+            services.bind_tasks(
+                RunnerTaskFacade(self._task_runner, plugin_id=plugin, account_id=account)
+            )
         cog = cog_class(services=services)
         await bot.add_cog(cog)
         self._cogs[(account, plugin)] = cog
