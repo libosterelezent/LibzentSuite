@@ -392,6 +392,15 @@ class TaskScheduler:
         ]
         return tuple(sorted((live.snapshot() for live in out), key=lambda s: s.schedule_id))
 
+    def schedule_counts(self) -> tuple[int, int]:
+        """(total, blocked): the health snapshot's cheap counts (14) —
+        live schedules and the BLOCKED ones needing operator eyes."""
+        blocked = 0
+        for live in self._schedules.values():
+            if live.state is TaskScheduleState.BLOCKED:
+                blocked += 1
+        return len(self._schedules), blocked
+
     # ------------------------------------------------------------ lifecycle
 
     async def start(self) -> None:

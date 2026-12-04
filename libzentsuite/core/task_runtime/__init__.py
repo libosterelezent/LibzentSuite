@@ -62,6 +62,7 @@ from .execution import (
     TaskRequest,
     TaskSubmission,
 )
+from .health import TaskRunnerHealth
 from .persistence import (
     ExecutionPersistenceCommand,
     TaskExecutionPersistence,
@@ -138,6 +139,7 @@ __all__ = [
     "TaskRegistryError",
     "TaskRequest",
     "TaskRunner",
+    "TaskRunnerHealth",
     "TaskSchedule",
     "TaskScheduleBlocked",
     "TaskScheduleCancelled",

@@ -63,6 +63,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
 from .context import CancellationToken, TaskCancelledError, TaskContext
@@ -85,6 +86,7 @@ from .execution import (
     TaskRequest,
     TaskSubmission,
 )
+from .health import TaskRunnerHealth
 from .persistence import ExecutionPersistenceCommand
 from .registry import TaskRegistry, TaskRegistryError
 from .schedules import (
@@ -124,6 +126,16 @@ LOG = logging.getLogger("libzent.tasks")
 #: abandoning them: a callable that swallows ``CancelledError`` must
 #: not hold the shutdown hostage (12.3 — stop never hangs).
 _REAP_BUDGET_S = 0.5
+#: the snapshot's queue-like and run-like state groups (14):
+#: CANCEL_REQUESTED is still a running execution — the cooperative
+#: cancellation handshake has not landed the terminal state yet
+_QUEUED_LIKE_STATES = frozenset({TaskExecutionState.SUBMITTED, TaskExecutionState.QUEUED})
+_RUNNING_LIKE_STATES = frozenset({TaskExecutionState.RUNNING, TaskExecutionState.CANCEL_REQUESTED})
+
+
+def _wall_datetime(ts: float | None) -> datetime | None:
+    """Epoch seconds -> the aware UTC datetime the snapshot reports."""
+    return datetime.fromtimestamp(ts, tz=UTC) if ts is not None else None
 
 
 class _EventPublisher(Protocol):
@@ -166,6 +178,9 @@ class _Execution:
 
     #: when dispatch moved the execution to RUNNING (duration_ms)
     started_monotonic: float | None = None
+    #: when admission queued the execution - the health snapshot's
+    #: oldest-queued age (monotonic: durations, never wall display)
+    queued_monotonic: float | None = None
 
     #: published once, at the terminal transition — never rewritten
     outcome: TaskOutcome | None = None
@@ -297,6 +312,13 @@ class TaskRunner:
         self._seq = itertools.count()
         self._worker: asyncio.Task[None] | None = None
         self._stopping = False
+        self._stopped = False
+        # the health snapshot's cheap stamps (14): wall clock for the
+        # report; the monotonic arithmetic rides the record fields
+        self._last_event_at: float | None = None
+        self._last_dispatch_at: float | None = None
+        self._last_completion_at: float | None = None
+        self._consecutive_rejections = 0
         self._stop_task: asyncio.Task[None] | None = None
         # declaration changes reconcile the buckets the moment they
         # happen: the registry's mutation observer (round 5's finding
@@ -401,6 +423,9 @@ class TaskRunner:
             seq=next(self._seq),
             record=record,
         )
+        # the admission streak resets and the queue clock starts (14)
+        self._consecutive_rejections = 0
+        record.queued_monotonic = time.monotonic()
         self._apply_state(record, TaskExecutionState.QUEUED)
         self._queue.put_nowait(entry)
         self._ensure_worker()
@@ -584,6 +609,58 @@ class TaskRunner:
             plugin_id=plugin_id, account_id=account_id, state=state
         )
 
+    def health_source(self) -> TaskRunnerHealth:
+        """The read-only health snapshot (section 14) — the Overseer's
+        binding point, cheap by contract: counters and stamps read
+        from memory, no repository call, no queue mutation. The
+        lifecycle ``state`` is the runner's own truth (the
+        intentional states); the degraded/critical verdicts over
+        these metrics are the Overseer adapter's derivation, never
+        re-derived here.
+        """
+        now_monotonic = time.monotonic()
+        queue_depth = 0
+        running_count = 0
+        oldest_queued_age_s: float | None = None
+        oldest_running_age_s: float | None = None
+        for record in self._records.values():
+            if record.state in _QUEUED_LIKE_STATES:
+                queue_depth += 1
+                if record.queued_monotonic is not None:
+                    age = now_monotonic - record.queued_monotonic
+                    if oldest_queued_age_s is None or age < oldest_queued_age_s:
+                        oldest_queued_age_s = age
+            elif record.state in _RUNNING_LIKE_STATES:
+                running_count += 1
+                if record.started_monotonic is not None:
+                    age = now_monotonic - record.started_monotonic
+                    if oldest_running_age_s is None or age < oldest_running_age_s:
+                        oldest_running_age_s = age
+        scheduled_count, blocked_schedule_count = self._scheduler.schedule_counts()
+        if self._stopped:
+            state = "stopped"
+        elif self._stopping:
+            state = "stopping"
+        else:
+            state = "running"
+        persistence = self._persistence
+        return TaskRunnerHealth(
+            state=state,
+            queue_depth=queue_depth,
+            running_count=running_count,
+            scheduled_count=scheduled_count,
+            blocked_schedule_count=blocked_schedule_count,
+            consecutive_dispatch_rejections=self._consecutive_rejections,
+            persistence_queue_depth=persistence.queue_depth if persistence is not None else 0,
+            persistence_healthy=True if persistence is None else persistence.healthy,
+            last_event_at=_wall_datetime(self._last_event_at),
+            last_dispatch_at=_wall_datetime(self._last_dispatch_at),
+            last_completion_at=_wall_datetime(self._last_completion_at),
+            oldest_queued_age_s=oldest_queued_age_s,
+            oldest_running_age_s=oldest_running_age_s,
+            observed_at=datetime.fromtimestamp(time.time(), tz=UTC),
+        )
+
     async def stop(self, timeout: float = 10.0) -> None:
         """Bounded shutdown (12.3); idempotent and single-flight.
 
@@ -688,6 +765,8 @@ class TaskRunner:
             remaining = max(0.0, deadline - time.monotonic())
             if not await self._persistence.stop(remaining):
                 LOG.error("task persistence writer did not drain before shutdown")
+        # the runner is stopped: the snapshot's lifecycle truth (14)
+        self._stopped = True
 
     def _ensure_worker(self) -> None:
         """Lazily spawn the single dispatch worker — the scheduler's
@@ -776,6 +855,7 @@ class TaskRunner:
             if not self._apply_state(record, TaskExecutionState.RUNNING):
                 self._release_permits(record)
                 return
+            self._last_dispatch_at = time.time()  # the health stamp (14)
             record.task = asyncio.get_running_loop().create_task(
                 self._run_execution(record, definition),
                 name=f"task-execution-{record.execution_id}",
@@ -1225,6 +1305,7 @@ class TaskRunner:
         """Record a rejection and build its response (7.3: the verdict
         rides the submission, never an exception)."""
         self._apply_state(record, TaskExecutionState.REJECTED)
+        self._consecutive_rejections += 1  # the admission streak (14)
         LOG.info("task submission rejected: %s (%s)", reason, record.execution_id)
         return TaskSubmission(
             execution_id=record.execution_id,
@@ -1285,6 +1366,7 @@ class TaskRunner:
                 )
         self._publish_state_event(record, to_state, error=error)
         if to_state.is_terminal:
+            self._last_completion_at = time.time()
             record.outcome = TaskOutcome(
                 execution_id=record.execution_id,
                 state=to_state,
@@ -1334,6 +1416,7 @@ class TaskRunner:
         elif state is TaskExecutionState.INTERRUPTED:
             event = TaskExecutionInterrupted(**ids)
         if event is not None:
+            self._last_event_at = time.time()
             try:
                 self._bus.publish_nowait(event)
             except Exception:
