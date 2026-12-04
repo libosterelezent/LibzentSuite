@@ -35,10 +35,13 @@ from typing import TYPE_CHECKING, Any
 from .states import HealthState
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from libzentsuite.core.account_manager import AccountManager
     from libzentsuite.core.event_bus import EventBus
     from libzentsuite.core.plugin_manager import PluginManager
     from libzentsuite.core.rate_limit_manager import RateLimitManager
+    from libzentsuite.core.task_runtime.health import TaskRunnerHealth
     from libzentsuite.core.task_scheduler import TaskScheduler
     from libzentsuite.database.repositories.signals import SignalsRepository
     from libzentsuite.database.repositories.workspaces import WorkspaceRepository
@@ -52,6 +55,7 @@ __all__ = [
     "assess_limiter",
     "assess_plugins",
     "assess_scheduler",
+    "assess_task_runtime",
     "assess_workspace_signals",
     "stalled_runs",
 ]
@@ -138,6 +142,96 @@ def assess_scheduler(scheduler: TaskScheduler) -> Assessment:
             details,
         )
     return Assessment(HealthState.HEALTHY, f"pressure {details['pressure']}", details)
+
+
+def assess_task_runtime(
+    source: Callable[[], TaskRunnerHealth],
+    *,
+    clock: Callable[[], float],
+    queue_depth_threshold: int,
+    persistence_warn_depth: int,
+    rejection_threshold: int,
+    dispatch_stall_s: float,
+) -> Assessment:
+    """The Task Runtime's health, from the runner's snapshot (14).
+
+    The runner reports FACTS; this adapter derives the verdict — the
+    contract's ladder: the intentional lifecycle states (stopping,
+    stopped, and a future starting) are UNAVAILABLE, never a fault; a
+    stalled persistence writer (the fail-closed latch) or accepting
+    work without dispatching is FAILED (the contract's CRITICAL);
+    queue pressure, the persistence queue approaching its bound,
+    repeated admission refusals, or BLOCKED schedules degrade. The
+    dispatch stall needs BOTH an old queued head and no recent
+    dispatch: one without the other is backpressure or a fresh queue,
+    never a dead worker. ``last_event_at`` is a diagnostic — an idle
+    runner is legitimately quiet (14).
+    """
+    snap = source()
+    details: dict[str, Any] = {
+        "state": snap.state,
+        "queue_depth": snap.queue_depth,
+        "running_count": snap.running_count,
+        "scheduled_count": snap.scheduled_count,
+        "blocked_schedule_count": snap.blocked_schedule_count,
+        "consecutive_dispatch_rejections": snap.consecutive_dispatch_rejections,
+        "persistence_queue_depth": snap.persistence_queue_depth,
+        "persistence_healthy": snap.persistence_healthy,
+        "last_event_at": snap.last_event_at.isoformat() if snap.last_event_at else None,
+        "last_dispatch_at": (snap.last_dispatch_at.isoformat() if snap.last_dispatch_at else None),
+        "last_completion_at": (
+            snap.last_completion_at.isoformat() if snap.last_completion_at else None
+        ),
+        "oldest_queued_age_s": snap.oldest_queued_age_s,
+        "oldest_running_age_s": snap.oldest_running_age_s,
+        "observed_at": snap.observed_at.isoformat(),
+    }
+    if snap.state in ("stopping", "stopped"):
+        return Assessment(
+            HealthState.UNAVAILABLE, f"task runtime {snap.state} (intentional)", details
+        )
+    if snap.state == "starting":
+        return Assessment(HealthState.UNAVAILABLE, "task runtime is starting", details)
+    if not snap.persistence_healthy:
+        return Assessment(
+            HealthState.FAILED,
+            "persistence writer stalled: the fail-closed latch is open — "
+            "submissions are refused and dispatch is paused",
+            details,
+        )
+    last_dispatch_age: float | None = (
+        None if snap.last_dispatch_at is None else clock() - snap.last_dispatch_at.timestamp()
+    )
+    oldest_queued = snap.oldest_queued_age_s
+    if (
+        snap.queue_depth > 0
+        and (last_dispatch_age is None or last_dispatch_age > dispatch_stall_s)
+        and oldest_queued is not None
+        and oldest_queued > dispatch_stall_s
+    ):
+        return Assessment(
+            HealthState.FAILED,
+            "accepting work without dispatching: "
+            f"{snap.queue_depth} queued, oldest {oldest_queued:.1f}s old, last dispatch "
+            + ("never" if last_dispatch_age is None else f"{last_dispatch_age:.1f}s ago"),
+            details,
+        )
+    degraded: list[str] = []
+    if snap.queue_depth > queue_depth_threshold:
+        degraded.append(f"queue depth {snap.queue_depth} beyond {queue_depth_threshold}")
+    if snap.persistence_queue_depth >= persistence_warn_depth:
+        degraded.append(f"persistence queue {snap.persistence_queue_depth} approaching the bound")
+    if snap.consecutive_dispatch_rejections >= rejection_threshold:
+        degraded.append(f"{snap.consecutive_dispatch_rejections} consecutive admission refusals")
+    if snap.blocked_schedule_count > 0:
+        degraded.append(f"{snap.blocked_schedule_count} blocked schedule(s)")
+    if degraded:
+        return Assessment(HealthState.DEGRADED, "; ".join(degraded), details)
+    return Assessment(
+        HealthState.HEALTHY,
+        f"{snap.running_count} running, {snap.scheduled_count} scheduled",
+        details,
+    )
 
 
 async def assess_plugins(manager: PluginManager, account_names: list[str]) -> Assessment:

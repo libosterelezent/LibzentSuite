@@ -258,6 +258,25 @@ nothing can ship until that hold is lifted; see
   draining, and the plugin facade carries the same surface with its
   identity pinned. 41 tests (28 over the data layer, 13 over the
   engine).
+- The Task Runtime's Stage 4 — the Overseer integration (the
+  integration addendum section 14): the runtime registers as the
+  Overseer's eighth component (``task_runtime``, depending on database
+  and scheduler) and the runner exposes ``health_source()`` — the
+  frozen 13-field TaskRunnerHealth snapshot (queue and running counts,
+  live and blocked schedules, the admission-refusal streak, the
+  writer's fail-closed latch and queue depth, the dispatch and
+  completion stamps, the queued and running ages), cheap by contract:
+  counters read from memory, never a repository call. The verdict
+  ladder lives in the Overseer's adapter, never re-derived at the
+  source: the intentional lifecycle states map to UNAVAILABLE; a
+  stalled persistence writer or accepting work without dispatching
+  fails the component; queue pressure, the persistence queue
+  approaching its bound, repeated admission refusals, and blocked
+  schedules degrade it. Failure injection pinned end to end: an
+  unhealthy writer lands FAILED with a high-severity incident, blocked
+  schedules land DEGRADED with a medium one, and the boot pass
+  assesses the bound source healthy. 26 new tests (8 over the
+  snapshot's facts, 14 over the ladder, 4 over the binding).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
   guidelines apply to `libzentsuite/**` via the object form; the four
