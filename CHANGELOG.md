@@ -334,6 +334,26 @@ nothing can ship until that hold is lifted; see
   counts, deactivation idempotence and re-enable, and shutdown
   rejection with restart recovery — one schedule, no duplicates, the
   misfire policy applied. 11 canary tests + 3 wiring tests for the
+- The Task Runtime's completion arc continues (sections 17, 19): the
+  canary's LIVE phase passes every category against the real
+  ``build()`` composition — the actual bootstrap, the actual settings
+  path (schema-validated, persisted, ``SettingChanged`` routed to the
+  scoped plugin), three iterations with the event family sharing the
+  execution identity, the durable trail advancing, the Overseer
+  reporting healthy live, then a full shutdown/restart cycle: the
+  schedule row survives, recovery reloads exactly one, and the cadence
+  continues. The wire seam lands as stage 6's enabling surface: the
+  ``wire`` concurrency scope (one bucket per ACCOUNT, deliberately
+  distinct from the account scope so a plugin task holding its account
+  bucket never deadlocks against its own wire work — the lane
+  serializes cross-definition, the outbound scheduler's model) and
+  per-submission priority (``TaskRequest.priority`` overrides the
+  definition's declared priority in the dispatch queue; the wire path
+  carries the caller's LOW/NORMAL/HIGH — the facade never exposes it
+  to plugins). The plugin-author reference gains its task-runtime
+  section: declaring ``TASKS``, the callable and its cancellation
+  checkpoints, ``ctx.tasks`` submit/wait, recurring schedules with
+  the durable-create guarantee and restart semantics.
   setting route.
   snapshot's facts, 14 over the ladder, 4 over the binding).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet

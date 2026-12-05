@@ -134,3 +134,77 @@ Deep dives, examples, and the anti-pattern catalog live in the
 LOCAL-ONLY ``knowledgebase/`` archive (on the machines that built it;
 not present in a fresh clone).
 
+
+The task runtime (``ctx.tasks``)
+--------------------------------
+
+Plugins run recurring or one-shot work through the framework's Task
+Runtime — never their own loops, schedulers, or worker tasks (the
+architecture's one rule: a plugin that owns a loop is a plugin the
+framework cannot drain, pace, or observe).
+
+**Declaring a task.** A plugin contributes task definitions through
+the ``TASKS`` class attribute — the manager registers them before
+``on_enable`` fires and deactivates them when the plugin's last
+active instance unloads::
+
+    class MyPlugin(PluginBase):
+        TASKS = (MY_TASK_DEFINITION,)
+
+A definition (:class:`core.task_runtime.definitions.TaskDefinition`)
+carries the callable, its execution policy (concurrency scope and
+bound, timeout, whether an account scope is required), and — for
+recurring tasks — ``recurrence_allowed=True`` (the capability is OFF
+by default: scheduling a task indefinitely is the plugin author's
+explicit decision).
+
+**The callable.** ``async def callable(ctx, payload)``: ``ctx`` is a
+:class:`core.task_runtime.context.TaskContext` (execution id, plugin,
+task, account, correlation, a cooperative cancellation token, and the
+approved services facade — ``ctx.services.events.publish`` for
+plugin-owned events, ``ctx.services.sends`` for the paced pipeline).
+The callable checks ``ctx.cancellation.raise_if_requested()`` between
+await points; a cancellation is the operator's decision and lands as
+CANCELLED, not a failure. The return value is the typed result; the
+exception is the failure.
+
+**Submitting and waiting.** ``ctx.tasks`` (the
+:class:`core.task_runtime.plugin_api.RunnerTaskFacade`) is the ONLY
+route — the plugin identity is pinned at construction, never
+supplied. One-shot work::
+
+    submission = await ctx.tasks.submit("my_task", payload={"n": 1})
+    outcome = await ctx.tasks.wait(submission.execution_id)
+
+Rejection rides the response (``status="rejected"``, the reason in
+``rejection_reason``) — an unknown task id, a missing account scope,
+an unregistered definition. A ``wait`` on an unknown id raises
+``KeyError`` (you may only await your own submissions); ``get``
+returns ``None`` instead (a query).
+
+**Recurring work.** ``ctx.tasks.schedule(...)`` creates a schedule
+(:class:`core.task_runtime.schedules.Recurrence` — fixed delay by
+default, fixed rate on the schedule's own timeline; failure and
+rejection policies; an optional window with ``ends_at``)::
+
+    submission = await ctx.tasks.schedule(
+        "my_task",
+        payload={"source": "mine"},
+        recurrence=Recurrence(every_s=30.0),
+        schedule_id="my-plugin:my-account:my-task",  # stable id
+    )
+
+The await IS the durable create: the schedule row commits before the
+acceptance returns. ``cancel_schedule`` / ``pause_schedule`` /
+``resume_schedule`` / ``get_schedule`` / ``list_schedules`` manage the
+lifecycle; a terminal schedule id is re-created (the plugin's explicit
+reactivation), a live one is never duplicated. Schedule state survives
+restarts — recovery reloads it, and a schedule whose definition is not
+yet registered BLOCKS until the plugin re-activates (never cancelled,
+never silently run at the wrong version).
+
+**What the framework guarantees.** One occurrence of a recurring task
+at a time (a schedule with an active occurrence holds no timer slot);
+occurrence identity is unique per schedule (a restart never
+double-dispatches — the database's unique index is the guard); the
+overseer watches the runtime's health, not the plugin's.
