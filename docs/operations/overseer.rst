@@ -8,13 +8,14 @@ bounded telemetry trail, and records structured incidents. It observes
 AccessManager, the credential service, or any gate.
 
 It boots with the framework (constructed before any manager, its
-evaluation worker starting right after the scheduler), monitors seven
+evaluation worker starting right after the scheduler), monitors eight
 components — ``database``, ``bus``, ``limiter``, ``scheduler``,
-``plugin_manager``, ``account_manager``, ``workspace_service`` — and
-publishes every health change on the event bus as
-``ComponentHealthChanged``. Task execution and chain execution are
-explicitly out of scope: the future Task Runtime will register as an
-eighth component.
+``plugin_manager``, ``account_manager``, ``workspace_service``,
+``task_runtime`` — and publishes every health change on the event bus
+as ``ComponentHealthChanged``. Chain execution stays explicitly out of
+scope; the Task Runtime is the eighth component, observed through its
+read-only health source (the runner's ``health_source`` snapshot, the
+task-runner addendum's section 14).
 
 Health states
 -------------
@@ -30,7 +31,12 @@ The classification is deliberately simple and documented in one place
 per domain: supervisor death fails the account manager (an unmanaged
 account); any account failure, scheduler queue pressure at CRITICAL,
 dangerous rate-policy configurations, event-bus losses, or database
-write failures degrade the owning component.
+write failures degrade the owning component. For ``task_runtime``: a
+stalled persistence writer (the fail-closed latch) or accepting work
+without dispatching fails the component; queue pressure, the
+persistence queue approaching its bound, repeated admission refusals,
+or blocked schedules degrade it; an intentional stop is
+``unavailable``, never a fault.
 
 Counters are delta-assessed against the previous pass's snapshot: the
 FIRST bus and database assessment of a process establishes the baseline

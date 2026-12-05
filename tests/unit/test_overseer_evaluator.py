@@ -10,17 +10,19 @@ from __future__ import annotations
 import asyncio
 import time
 import unittest
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 from libzentsuite.core.overseer.evaluator import (
+    _RETRY_CAP,
     MONITORED_COMPONENTS,
     HealthEvaluator,
-    _RETRY_CAP,
 )
 from libzentsuite.core.overseer.incidents import Incident, IncidentSeverity
 from libzentsuite.core.overseer.registry import ComponentRegistry
 from libzentsuite.core.overseer.states import HealthState
+from libzentsuite.core.task_runtime.health import TaskRunnerHealth
 
 
 class FakeIncidentRepo:
@@ -166,10 +168,40 @@ class GatedWorkspaceSource:
         self.workspaces = FakeRuns([])
 
 
+class FakeTaskRuntimeSource:
+    """The task_runtime binding: a callable over a swappable snapshot."""
+
+    def __init__(self, snapshot: TaskRunnerHealth) -> None:
+        self.snapshot = snapshot
+
+    def __call__(self) -> TaskRunnerHealth:
+        return self.snapshot
+
+
+def _runtime_snapshot(**overrides: Any) -> TaskRunnerHealth:
+    """A clean section-14 snapshot with per-test overrides."""
+    base: dict[str, Any] = {
+        "state": "running",
+        "queue_depth": 0,
+        "running_count": 0,
+        "scheduled_count": 0,
+        "blocked_schedule_count": 0,
+        "consecutive_dispatch_rejections": 0,
+        "persistence_queue_depth": 0,
+        "persistence_healthy": True,
+        "last_event_at": None,
+        "last_dispatch_at": None,
+        "last_completion_at": None,
+        "oldest_queued_age_s": None,
+        "oldest_running_age_s": None,
+        "observed_at": datetime.now(UTC),
+    }
+    base.update(overrides)
+    return TaskRunnerHealth(**base)
+
+
 class EvaluatorCase(unittest.IsolatedAsyncioTestCase):
-    def _evaluator(
-        self, **kwargs: Any
-    ) -> tuple[HealthEvaluator, FakeIncidentRepo, FakeTelemetry]:
+    def _evaluator(self, **kwargs: Any) -> tuple[HealthEvaluator, FakeIncidentRepo, FakeTelemetry]:
         registry = ComponentRegistry()
         incident_repo = FakeIncidentRepo()
         telemetry = FakeTelemetry()
@@ -183,6 +215,7 @@ class EvaluatorCase(unittest.IsolatedAsyncioTestCase):
         evaluator.bind("bus", FakeBus())
         evaluator.bind("database", telemetry)
         evaluator.bind("workspace_service", FakeWorkspaceSource())
+        evaluator.bind("task_runtime", FakeTaskRuntimeSource(_runtime_snapshot()))
         return evaluator, incident_repo, telemetry
 
 
@@ -209,7 +242,11 @@ class EvaluationPassTests(EvaluatorCase):
     async def test_first_pass_transitions_everything_to_healthy(self) -> None:
         evaluator, incidents, _telemetry = self._evaluator()
         report = await evaluator.evaluate()
-        self.assertEqual(len(report["transitions"]), 7)
+        # every source is bound in this fixture: an observation failure
+        # is a regression, never a reduced expectation (review
+        # 2026-12-04 — derive nothing from observed errors)
+        self.assertEqual(report["errors"], {})
+        self.assertEqual(len(report["transitions"]), len(MONITORED_COMPONENTS))
         self.assertTrue(all(t["to"] == "healthy" for t in report["transitions"]))
         self.assertEqual(report["incidents_opened"], 0)
         self.assertEqual(incidents.entries, [])
@@ -289,16 +326,12 @@ class EvaluationPassTests(EvaluatorCase):
             registry, FakeIncidentRepo(), FakeTelemetry(), clock=lambda: 1000.0
         )
         report = await evaluator.evaluate()
-        self.assertEqual(len(report["errors"]), 7)
+        self.assertEqual(len(report["errors"]), len(MONITORED_COMPONENTS))
         # no verdicts were invented: every component still reads UNKNOWN
         # in the view, with its observation error attached
-        self.assertEqual(len(report["components"]), 7)
-        self.assertTrue(
-            all(c["health"] == "unknown" for c in report["components"].values())
-        )
-        self.assertEqual(
-            report["components"]["bus"]["observation_error"], report["errors"]["bus"]
-        )
+        self.assertEqual(len(report["components"]), len(MONITORED_COMPONENTS))
+        self.assertTrue(all(c["health"] == "unknown" for c in report["components"].values()))
+        self.assertEqual(report["components"]["bus"]["observation_error"], report["errors"]["bus"])
 
     async def test_incident_persistence_failure_does_not_fail_the_pass(self) -> None:
         evaluator, incidents, _ = self._evaluator()
@@ -321,9 +354,7 @@ class EvaluationPassTests(EvaluatorCase):
 class StalledOperationTests(EvaluatorCase):
     async def test_stalled_queue_opens_one_incident_and_dedupes(self) -> None:
         evaluator, incidents, _ = self._evaluator(task_stall_s=60.0)
-        evaluator.bind(
-            "scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0})
-        )
+        evaluator.bind("scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0}))
         first = await evaluator.evaluate()
         self.assertIn("task_queue:", first["stalled"])
         await evaluator.evaluate()  # same stall: no second incident
@@ -333,9 +364,7 @@ class StalledOperationTests(EvaluatorCase):
 
     async def test_cleared_stall_writes_recovery_telemetry(self) -> None:
         evaluator, _incidents, telemetry = self._evaluator(task_stall_s=60.0)
-        evaluator.bind(
-            "scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0})
-        )
+        evaluator.bind("scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0}))
         await evaluator.evaluate()
         evaluator.bind("scheduler", FakeScheduler({"queued": 0, "oldest_queued_age_s": 0.0}))
         report = await evaluator.evaluate()
@@ -483,9 +512,7 @@ class ReviewRoundTwoTests(EvaluatorCase):
     async def test_a_cancelled_write_keeps_what_the_pass_already_deferred(self) -> None:
         evaluator, incidents, _ = self._evaluator(task_stall_s=60.0)
         evaluator.bind("account_manager", FakeAccounts([{"name": "beta", "status": "failed"}]))
-        evaluator.bind(
-            "scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0})
-        )
+        evaluator.bind("scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0}))
         incidents.script = ["fail", "block"]  # the health write fails; the stall write hangs
         task = asyncio.create_task(evaluator.evaluate())
         await incidents.blocked.wait()
@@ -581,9 +608,7 @@ class FailedObservationTests(EvaluatorCase):
 
     async def test_a_failed_observation_retains_the_stall_condition(self) -> None:
         evaluator, incidents, telemetry = self._evaluator(task_stall_s=60.0)
-        evaluator.bind(
-            "scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0})
-        )
+        evaluator.bind("scheduler", FakeScheduler({"queued": 3, "oldest_queued_age_s": 120.0}))
         await evaluator.evaluate()  # the stall opens ONE incident
         scheduler = evaluator._sources["scheduler"]
         scheduler.raise_on_call = True  # the adapter fails this pass
@@ -695,6 +720,56 @@ class ShutdownDrainTests(EvaluatorCase):
         self.assertEqual(evaluator._retry, [])  # cleared: never silently re-dropped
         self.assertEqual(evaluator._retry_dropped, 3)
         self.assertEqual(incidents.entries, [])  # nothing was written
+
+
+class TaskRuntimeBindingTests(EvaluatorCase):
+    """The eighth component: binding, the pass, failure injection."""
+
+    async def test_the_boot_pass_assesses_task_runtime_healthy(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        report = await evaluator.evaluate()
+        self.assertEqual(report["errors"], {})
+        self.assertEqual(report["components"]["task_runtime"]["health"], "healthy")
+        self.assertEqual(report["incidents_opened"], 0)
+        self.assertEqual(incidents.entries, [])
+
+    async def test_failure_injection_a_stalled_writer_fails_and_incidents(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator.bind(
+            "task_runtime",
+            FakeTaskRuntimeSource(_runtime_snapshot(persistence_healthy=False)),
+        )
+        report = await evaluator.evaluate()
+        self.assertEqual(report["components"]["task_runtime"]["health"], "failed")
+        self.assertEqual(report["incidents_opened"], 1)
+        entry = incidents.entries[0]
+        self.assertEqual(entry["severity"], IncidentSeverity.HIGH)
+        self.assertEqual(entry["component_id"], "task_runtime")
+        self.assertIn("fail-closed", entry["detail"])
+
+    async def test_failure_injection_blocked_schedules_degrade_and_incident(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator.bind(
+            "task_runtime",
+            FakeTaskRuntimeSource(_runtime_snapshot(blocked_schedule_count=2)),
+        )
+        report = await evaluator.evaluate()
+        self.assertEqual(report["components"]["task_runtime"]["health"], "degraded")
+        self.assertEqual(report["incidents_opened"], 1)
+        self.assertEqual(incidents.entries[0]["severity"], IncidentSeverity.MEDIUM)
+        self.assertIn("blocked", incidents.entries[0]["detail"])
+
+    async def test_the_intentional_stop_reports_unavailable_without_a_fault_verdict(self) -> None:
+        evaluator, incidents, _ = self._evaluator()
+        evaluator.bind("task_runtime", FakeTaskRuntimeSource(_runtime_snapshot(state="stopped")))
+        report = await evaluator.evaluate()
+        self.assertEqual(report["components"]["task_runtime"]["health"], "unavailable")
+        self.assertIn("intentional", report["components"]["task_runtime"]["reason"])
+        # UNAVAILABLE is medium-severity in the classification map, so
+        # the transition opens the incident the map prescribes
+        self.assertEqual(report["incidents_opened"], 1)
+        self.assertEqual(incidents.entries[0]["severity"], IncidentSeverity.MEDIUM)
+
 
 if __name__ == "__main__":
     unittest.main()

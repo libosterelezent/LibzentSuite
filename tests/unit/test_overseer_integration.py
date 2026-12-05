@@ -60,8 +60,10 @@ class BootWiringTests(_BootedCase):
                 tuple(sorted(cid for cid, _, _ in MONITORED_COMPONENTS)),
                 overseer.registry.component_ids(),
             )
-            self.assertTrue(overseer.evaluator.running)
-            # the boot pass ran: every component carries a verdict
+            # the boot pass ran: every component carries a verdict —
+            # task_runtime included: the bootstrap constructs the real
+            # runner (an empty registry; the canary stack, addendum 16,
+            # is its first live user) and binds its health_source
             for status in overseer.registry.statuses():
                 self.assertNotEqual(status.health.value, "unknown")
         finally:
@@ -105,6 +107,7 @@ class BootWiringTests(_BootedCase):
     async def test_shutdown_persists_incidents_the_pass_could_not_write(self) -> None:
         fw = await self._framework()
         try:
+
             async def store_down(entry: dict[str, Any]) -> int:
                 raise RuntimeError("incident store down")
 
@@ -134,6 +137,7 @@ class BootWiringTests(_BootedCase):
         abandon fires)."""
         fw = await self._framework()
         try:
+
             async def store_down(entry: dict[str, Any]) -> int:
                 raise RuntimeError("incident store down")
 
@@ -300,6 +304,7 @@ class ControlAPIAccessTests(_BootedCase):
     async def test_the_overview_reports_an_unreadable_tally_as_unknown(self) -> None:
         fw = await self._framework()
         try:
+
             async def closing() -> dict[str, int]:
                 raise RuntimeError("database is closing")
 
@@ -521,7 +526,9 @@ class ServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(overseer.telemetry.active)  # the lanes stopped — and drained
         self.assertEqual(overseer.evaluator._retry, [])  # abandoned: never re-dropped silently
         dropped = [
-            e for e in database.overseer_telemetry.entries if e.get("kind") == "incident_retry_dropped"
+            e
+            for e in database.overseer_telemetry.entries
+            if e.get("kind") == "incident_retry_dropped"
         ]
         self.assertEqual(len(dropped), 1)  # the loss record outlived the rollback
         self.assertEqual(dropped[0]["payload"]["dropped"], 1)

@@ -66,7 +66,11 @@ jobs:
       # default; the deploy surface binds explicitly. Revisit if the API
       # gains a public deployment mode.
       - name: Bandit
+        # the production tree, the same set tests.yml's ruff legs
+        # scan: the package (core/adapters/interfaces/database/parsers
+        # folded under libzentsuite/ in the package wave), the
+        # operator tooling, the production plugins
         run: >
           uv run --frozen bandit -q -r
-          main.py core adapters interfaces database benchmark scripts parsers plugins
+          libzentsuite scripts plugins
           -ll --skip B104

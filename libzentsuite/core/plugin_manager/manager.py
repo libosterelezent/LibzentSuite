@@ -39,6 +39,7 @@ from libzentsuite.core.event_bus import (
     PluginLoaded,
     PluginUnloaded,
     ReactionAdded,
+    SettingChanged,
 )
 
 from .loader import PluginLoader
@@ -110,6 +111,7 @@ class PluginManager:
         dispatch_grace_s: float = 1.0,
         ui_registry: Any = None,
         dispatch_inflight_limit: int = 100,
+        task_runner: Any = None,
     ) -> None:
         """``credential_service``/``cooldowns``/``plugin_state`` accept the
         framework's shared services (CredentialService, CooldownService,
@@ -129,6 +131,7 @@ class PluginManager:
         self._bus = bus
         self._logger = logger
         self._settings = settings
+        self._task_runner = task_runner  # TaskRuntime runner (Stage 2; optional)
         self._repo = plugin_repo  # database PluginRepository (optional)
         self._loader = PluginLoader(plugin_dir)
         self.credential_service = credential_service
@@ -199,6 +202,10 @@ class PluginManager:
         self._unsub_edited = bus.subscribe(MessageEdited, self._on_message)
         self._unsub_deleted = bus.subscribe(MessageDeleted, self._on_message)
         self._unsub_reaction = bus.subscribe(ReactionAdded, self._on_message)
+        # 16.3's reconcile seam: setting changes route to the ONE
+        # (account, plugin) their scope names — the plugin's
+        # handle_event decides what its own change means
+        self._unsub_setting = bus.subscribe(SettingChanged, self._on_setting_changed)
         self._discovered = False
         #: C2: the cog host — when wired, attach/detach drives
         #: add_cog/remove_cog per (account, plugin); COG-declaring
@@ -733,6 +740,15 @@ class PluginManager:
             # landing on an await point of activate_account) used to both
             # read ``loaded=False`` and fire on_load twice.
             runtime.loaded = True
+        if self._task_runner is not None:
+            # 16.3's order: definitions register BEFORE on_enable fires
+            # (the hook reads settings and may create a schedule); the
+            # scheduler's registry observer unblocks recovered schedules
+            # the moment this happens (9.3). Idempotent for the shared
+            # class-level definitions a second account's instance
+            # registers again.
+            for task_definition in getattr(runtime.instance, "TASKS", ()) or ():
+                self._task_runner.register_definition(task_definition)
         load_done = False
         try:
             if first_load:
@@ -845,6 +861,7 @@ class PluginManager:
             self._unsub_edited,
             self._unsub_deleted,
             self._unsub_reaction,
+            self._unsub_setting,
         ):
             with contextlib.suppress(Exception):
                 unsub()
@@ -1195,6 +1212,23 @@ class PluginManager:
                 self._bus.publish_nowait(PluginUnloaded(account=account, plugin=runtime.name))
             runtime.active = False
             runtime.loaded = False
+            if self._task_runner is not None and getattr(runtime.instance, "TASKS", ()):
+                # 8.3: the plugin's definitions resolve closed — its live
+                # schedules BLOCK (resumable if it registers again). Only
+                # the LAST active instance deactivates them: another
+                # account's instance may still be rolling on the same
+                # class-level definitions (the registry is per-plugin,
+                # never per-account)
+                others_live = False
+                for other_account, runtimes in self._accounts.items():
+                    if other_account == account:
+                        continue
+                    other = runtimes.get(runtime.name)
+                    if other is not None and other.active:
+                        others_live = True
+                        break
+                if not others_live:
+                    self._task_runner.deactivate_plugin_tasks(runtime.name)
         except BaseException:
             # INTERRUPTED (cancellation, KI/SystemExit, or an unexpected
             # error outside the hook guards): reset the lifecycle flags
@@ -1431,6 +1465,58 @@ class PluginManager:
                     event.account,
                 )
 
+    def _on_setting_changed(self, event: SettingChanged) -> None:
+        """Route one SettingChanged to the (account, plugin) its scope
+        names: only that plugin's handle_event runs, fire-and-forget
+        and isolated like the message dispatch — the plugin decides
+        what its own setting change means (16.3's reconcile)."""
+        parts = str(getattr(event, "scope", "") or "").split("/")
+        if (
+            len(parts) != 3
+            or not parts[0].startswith("account:")
+            or not parts[1].startswith("plugin:")
+        ):
+            return  # a foreign scope shape: never guess the target
+        account = parts[0].split(":", 1)[1]
+        plugin = parts[1].split(":", 1)[1]
+        runtimes = self._accounts.get(account)
+        runtime = runtimes.get(plugin) if runtimes else None
+        if runtime is None or not runtime.active or runtime.instance is None:
+            return
+        asyncio.get_running_loop().create_task(
+            self._dispatch_setting_changed(account, runtime, event),
+            name=f"setting-changed:{account}:{plugin}",
+        )
+
+    async def _dispatch_setting_changed(
+        self, account: str, runtime: PluginRuntime, event: SettingChanged
+    ) -> None:
+        """One scoped SettingChanged through the plugin's handle_event,
+        isolated per the message dispatch's contract (a crash is
+        recorded on the runtime, never fatal)."""
+        # the same gates, re-checked at run time (the fire-and-forget
+        # task may start after a deactivate or detach landed)
+        if not runtime.enabled or not runtime.active or runtime.instance is None:
+            return
+        ctx = runtime.ctx
+        if ctx is None or ctx.services is None:
+            services = self._services.get(account, _no_services)(runtime.name)
+            ctx = runtime.ctx = self._context(account, runtime, services)
+            if ctx.services is None:
+                return
+        try:
+            await runtime.instance.handle_event(ctx, event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            runtime.error_count += 1
+            runtime.last_error = f"SettingChanged: {type(exc).__name__}: {exc}"
+            self._logger.exception(
+                "plugin %s crashed handling its setting change on %s",
+                runtime.name,
+                account,
+            )
+
     # ------------------------------------------------------------ internals
     def _explicit_keys(self, account: str, plugin: str) -> frozenset[str] | None:
         """Setting keys the user set EXPLICITLY in any settings layer.
@@ -1481,6 +1567,14 @@ class PluginManager:
             return factory  # already a factory (the duck-check above)
         return lambda _name: services  # pyright: ignore[reportArgumentType,reportGeneralTypeIssues,reportAttributeAccessIssue,reportAssignmentType,reportCallIssue,reportIndexIssue,reportOperatorIssue,reportOptionalMemberAccess,reportOptionalOperand,reportReturnType]  # dynamic boundary
 
+    def task_services(self, account: str, plugin_id: str) -> Any:
+        """The paced services for one (account, plugin) — the runner's
+        callable-context resolver (9's approved services facade): the
+        SAME per-(account, plugin) pipeline the plugin's cog face
+        rides. The factory resolves lazily at dispatch, so a facade
+        handed out now is never cached dead."""
+        return self._services.get(account, _no_services)(plugin_id)
+
     def _context(
         self,
         account: str,
@@ -1489,7 +1583,14 @@ class PluginManager:
         explicit: frozenset[str] | None = None,
     ) -> Any:
         from libzentsuite.core.plugin_base import PluginContext
+        from libzentsuite.core.task_runtime.plugin_api import RunnerTaskFacade
 
+        tasks: Any = None
+        if self._task_runner is not None:
+            # the context's (account, plugin) IS the authenticated
+            # identity (11.1): the facade pins it, the plugin never
+            # supplies its own
+            tasks = RunnerTaskFacade(self._task_runner, plugin_id=runtime.name, account_id=account)
         return PluginContext(
             account=account,
             plugin=runtime.name,
@@ -1497,6 +1598,7 @@ class PluginManager:
             services=services,
             logger=logging.getLogger(f"libzent.{account}.{runtime.name}"),
             explicit_settings=explicit,
+            tasks=tasks,
         )
 
     async def invoke_handler(

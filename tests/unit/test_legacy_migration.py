@@ -45,9 +45,10 @@ class LegacyMigrationTests(unittest.IsolatedAsyncioTestCase):
         # migrations 5..14: backfill, assignments, profiles, legacy
         # drop, fleet state, the v10 fold, the v11 drops, the two-level
         # model's v12 store + v13 cooldown profile + v14 active pointer
-        # (+ v15/v16, v17's primary-bot-id retirement, and v18's overseer
-        # incidents+telemetry = 14 total)
-        self.assertEqual(applied, 14)
+        # (+ v15/v16, v17's primary-bot-id retirement, v18's overseer
+        # incidents+telemetry, v19 task runtime, v20's trail index
+        # rebuild, and v21's task schedules = 17 total)
+        self.assertEqual(applied, 17)
         # the fold carried the pointer + projection
         account_a = await db.accounts.get("a")
         assert account_a is not None

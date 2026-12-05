@@ -61,6 +61,9 @@ from .plugin_manager import PluginManager
 from .plugin_state import PluginStateService
 from .rate_limit_manager import RateLimitManager
 from .settings_manager import SettingsManager
+from .task_runtime.persistence import TaskExecutionWriter
+from .task_runtime.registry import TaskRegistry
+from .task_runtime.runner import TaskRunner
 from .task_scheduler import TaskScheduler
 from .workspace.service import WorkspaceService
 from .workspace.signals import SignalOutbox
@@ -1026,6 +1029,19 @@ async def _assemble(
     cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
     overseer.bind("scheduler", scheduler)
 
+    # the Task Runtime (13.1's startup order): persistence, the bus,
+    # and the schedule store all exist by now; the registry starts
+    # EMPTY — plugins register definitions through the Stage-2 seam as
+    # they load, and nothing dispatches until a submission arrives
+    # (lazy workers, zero boot cost). The canary stack (section 16)
+    # is the first live user.
+    task_runner = TaskRunner(
+        TaskRegistry(),
+        bus,
+        persistence=TaskExecutionWriter(database.task_executions),
+        schedule_repository=database.task_schedules,
+    )
+
     plugins = PluginManager(
         bus,
         ServiceLogger(logs, "plugins"),
@@ -1035,11 +1051,18 @@ async def _assemble(
         credential_service=credential_service,
         cooldowns=cooldowns,
         plugin_state=plugin_state,
+        task_runner=task_runner,
     )
     # C2: the cog host rides the plugin manager (host_cog/unhost_cog
     # drive add_cog/remove_cog per (account, plugin))
     plugins.cog_host = cog_host
+    # 9: the runner's callable contexts resolve the SAME paced
+    # per-(account, plugin) pipeline the cog face rides
+    task_runner.bind_services(plugins.task_services)
     cleanups.append(("plugins", plugins.close))
+    # appended after the plugins' entry, so the REVERSED teardown stops
+    # the runner first: submissions fail-closed while the rest drains (13.2)
+    cleanups.append(("task runner", task_runner.stop))
     plugins.discover()
     # Plugin dashboard UIs register at BOOT (discovery time) so plugin
     # pages are visible in the dashboard immediately — not only after an
@@ -1049,6 +1072,13 @@ async def _assemble(
     # settings view — bound now that the manager exists
     _workspace_gate_reader.bind_plugins(plugins)
     overseer.bind("plugin_manager", plugins)
+    # the Task Runtime's health source (14): the eighth component,
+    # bound before the evaluator's worker starts below
+    overseer.bind("task_runtime", task_runner.health_source)
+    # 9.3/13.1: recover the persisted schedules — ones whose
+    # definitions are not registered yet BLOCK and resume through the
+    # registry observer when the owning plugin activates
+    await task_runner.start()
     # the dispatch guard needs the scheduler (and its halt state) —
     # wired here, after both sides of the seam exist
     scheduler.set_dispatch_guard(WorkspaceDispatchGuard(workspaces))

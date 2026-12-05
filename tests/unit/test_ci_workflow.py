@@ -275,3 +275,45 @@ class TestWorkflowSteps(unittest.TestCase):
         for line in spares:
             with self.subTest(line=line):
                 self.assertNotRegex(line, _BARE_PYTHON3)
+
+
+SECURITY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "security.yml"
+
+
+class SecurityWorkflowTests(unittest.TestCase):
+    """The security legs' contracts: the Bandit scan list must name
+    paths that EXIST and cover the production package — a restructure
+    without its workflow update ships a security leg that scans
+    nothing (the package wave folded core/adapters/interfaces/
+    database/parsers under ``libzentsuite/`` and the list kept naming
+    the old top-level dirs; the owner caught it)."""
+
+    def _bandit_scan_list(self) -> list[str]:
+        security = yaml.safe_load(SECURITY_WORKFLOW.read_text(encoding="utf-8"))
+        steps = security["jobs"]["static-security"]["steps"]
+        runs = [str(s["run"]) for s in steps if "bandit" in str(s.get("run", ""))]
+        self.assertEqual(len(runs), 1, "one bandit step, exactly")
+        words = " ".join(runs[0].split())
+        self.assertIn("-r", words)
+        after = words.split("-r", 1)[1].split()
+        scanned: list[str] = []
+        for word in after:
+            if word.startswith("-"):
+                break
+            scanned.append(word)
+        return scanned
+
+    def test_the_bandit_scan_list_names_existing_paths(self) -> None:
+        scanned = self._bandit_scan_list()
+        self.assertTrue(scanned, "the bandit scan list must not be empty")
+        for name in scanned:
+            with self.subTest(path=name):
+                self.assertTrue(
+                    (REPO_ROOT / name).exists(),
+                    f"security.yml scans {name!r}, which does not exist in the tree",
+                )
+
+    def test_the_bandit_scan_covers_the_production_package(self) -> None:
+        scanned = self._bandit_scan_list()
+        self.assertIn("libzentsuite", scanned)
+        self.assertIn("plugins", scanned)

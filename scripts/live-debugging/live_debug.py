@@ -956,10 +956,14 @@ async def phase_boot(h: Harness) -> None:
     """The real bootstrap over the simulator: discovery + status."""
     manifests = await h.step("plugin manifests", h.api.plugins_manifests)
     names = sorted(m.get("name") for m in manifests or [])
+    # PRESENCE, not the exact roster: the production ping and the
+    # toolkit fixtures must be discovered — an operator's local
+    # drop-in plugins (the ping docstring's own model) ride along
+    # legitimately and never fail this expectation
     h.expect(
-        names == ["ldp_follower", "ldp_worker", "ping"],
+        {"ldp_follower", "ldp_worker", "ping"} <= set(names),
         what="discovered plugins (production ping + toolkit fixtures)",
-        expectation="['ldp_follower', 'ldp_worker', 'ping']",
+        expectation="ldp_follower, ldp_worker, ping (others may ride along)",
         actual=str(names),
     )
     # side-car isolation (PR review 2026-11-18): plugin-data.db and

@@ -51,10 +51,16 @@ Overseer half has LANDED (phases 1-4, 2026-12-02): the component
 registry, health evaluation, incidents + telemetry persistence
 (migration v18), security monitoring, correlation ids, and the
 bootstrap/ControlAPI wiring — see `docs/operations/overseer.rst`.
-What remains of this item is the Task Runner — the future executor
-that registers with the Overseer (its eighth component) and replaces
-the scheduler's task dispatch with a richer, observable runtime. The
-scheduler stays until the runner proves itself.
+The Task Runner's core has landed (2026-12-04, phases B-E of
+docs/plans/task-runner-design-contract.md, plus the phase-F
+foundation — the migration-v19 `task_executions` trail and the
+lifecycle events): the definition, execution, and step-type
+contracts, the registry, and the central runner — the one dispatch
+authority, 160 deterministic tests. What remains is the wiring
+wave: the runner joins the bootstrap, persists executions to the
+trail, and registers with the Overseer (its eighth component) —
+then it replaces the scheduler's task dispatch. The scheduler
+stays until the runner proves itself.
 
 ### 2 — Game-agnostic plugin packs (the plugin surface's consumers)
 

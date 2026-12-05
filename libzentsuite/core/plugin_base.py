@@ -32,6 +32,7 @@ if TYPE_CHECKING:  # runtime duck-typing avoids import cycles / hard deps
     from .event_bus import Event, MessageReceived
     from .expect import ExpectWindow
     from .settings_manager import Setting as Setting
+    from .task_runtime.definitions import TaskDefinition
 
 
 class PluginBase(abc.ABC):  # noqa: B024 -- contract marker; every hook is optional by design
@@ -51,6 +52,13 @@ class PluginBase(abc.ABC):  # noqa: B024 -- contract marker; every hook is optio
     description: ClassVar[str] = ""
     #: everything the plugin supports; resolved per account by SettingsManager
     settings: ClassVar[Sequence[Setting]] = ()
+    #: task definitions the plugin contributes (16.2): the manager
+    #: registers them into the Task Runtime's registry BEFORE on_enable
+    #: fires (16.3's order: register, then read settings and act) and
+    #: deactivates them when the last active instance unloads — the
+    #: entries resolve closed until the plugin registers again. Empty
+    #: by default: contributing a task is a deliberate capability
+    TASKS: ClassVar[tuple[TaskDefinition, ...]] = ()
     #: self-commands the plugin declares — the CONVERGED form: a real
     #: library Cog class carrying the command face (typed converter
     #: params, command groups, native help). The loader validates it
@@ -124,6 +132,12 @@ class PluginContext:
     #: runtime (e.g. an auto-disable latch) consult this to avoid
     #: clobbering an explicit user re-enable on the next load.
     explicit_settings: frozenset[str] | None = None
+    #: the plugin-facing task facade — the ONE route into the Task
+    #: Runtime (section 11: submit/wait/get/cancel, the identity pinned
+    #: to this context's (account, plugin)). None means the runner is
+    #: not wired on this stack (Stage 2): a plugin that needs it fails
+    #: closed, it never invents a submission path.
+    tasks: Any | None = None
 
     def __repr__(self) -> str:
         return f"<PluginContext {self.account}:{self.plugin} settings={sorted(self.settings)}>"
