@@ -293,6 +293,15 @@ class TaskScheduler:
             created_at=now,
             next_run=start,
         )
+        # CLAIM the id synchronously — the terminal guard above and
+        # this write share one synchronous window (no await between
+        # them), so a concurrent schedule() for the same id either
+        # sees the terminal predecessor (and re-creates) or sees THIS
+        # live instance (and is refused) — the double-reconcile race
+        # once built two live instances whose occurrence numbering
+        # restarted over history, and the duplicate-dispatch guard
+        # fired on legitimate rows. A create failure below un-claims.
+        self._schedules[final_id] = live
         if self._repository is not None:
             # the durable create (4 + 10.3, the submit precedent): the
             # row commits BEFORE the acceptance response; a terminal
@@ -317,6 +326,8 @@ class TaskScheduler:
             try:
                 await self._repository.create(entry)
             except Exception as exc:
+                # the refusal is total: un-claim, nothing went live
+                self._schedules.pop(final_id, None)
                 LOG.exception("schedule create failed for %s", live.schedule_id)
                 return ScheduleSubmission(
                     accepted=False,
@@ -325,7 +336,6 @@ class TaskScheduler:
                     next_run_at=None,
                     rejection_reason=f"the schedule could not be persisted: {exc}",
                 )
-        self._schedules[final_id] = live
         self._publish(TaskScheduleCreated, live)
         self._push(live)  # may complete instantly: a past window ends it
         self._ensure_timer()
@@ -609,7 +619,6 @@ class TaskScheduler:
         records the result and owns the next slot. A refused admission
         applies the schedule's rejection policy here.
         """
-        self._publish(TaskScheduleDue, live)
         try:
             resolved = self._registry.resolve_reference(live.reference)
         except VersionMismatch as exc:
@@ -640,6 +649,9 @@ class TaskScheduler:
             self._publish(TaskScheduleBlocked, live, reason=reason)
             return
         live.occurrence_count += 1
+        # the Due event carries the occurrence ABOUT to run (17.3:
+        # the schedule events carry the id AND the occurrence number)
+        self._publish(TaskScheduleDue, live)
         submission = await self._runner.submit(
             resolved.plugin_id,
             resolved.id,
@@ -722,6 +734,27 @@ class TaskScheduler:
                 else:
                     slot = now
             live.next_run = slot
+        # 17.4's durable advance: the outcome record carries the row's
+        # operational fields — the last execution, its outcome, the
+        # next slot — so the persisted schedule stays the recovery
+        # truth, not a creation-time snapshot. Fire-and-forget (15.2);
+        # the revision guard refuses a concurrent write (the state
+        # transition stream) rather than clobbering, and the NEXT
+        # occurrence's record lands at the fresh revision — the
+        # at-least-once posture (9.4)
+        if self._repository is not None:
+            revision = live.revision
+            live.revision += 1
+            outcome_write = self._repository.record_outcome(
+                live.schedule_id,
+                last_execution_id=execution_id,
+                last_outcome_state=outcome.state.value,
+                last_dispatched_at=_iso(now),
+                next_run_at=_iso(live.next_run),
+                consecutive_rejections=live.consecutive_rejections,
+                revision=revision,
+            )
+            asyncio.get_running_loop().create_task(_swallow(outcome_write, live.schedule_id))
         self._push(live)
 
     def _on_rejection(self, live: _LiveSchedule, reason: str) -> None:

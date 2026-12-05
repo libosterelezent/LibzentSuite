@@ -304,6 +304,37 @@ nothing can ship until that hold is lifted; see
   pipeline the cog face rides, resolved per (account, plugin) and
   late-bound at bootstrap; no resolver or no account scope means no
   send lane, fail-closed. 11 new tests.
+- The Task Runtime's Stage 5 — the ping canary, complete (the
+  addendum's sections 16-17): the production ping plugin carries the
+  ``heartbeat`` task (16.2's exact definition — one log line, one
+  plugin-owned ``PingHeartbeat`` event, one small typed result, zero
+  Discord outbound operations by construction) on a per-account
+  schedule its ``heartbeat_enabled`` setting reconciles (16.3:
+  default OFF, exactly one stable-id schedule, paused-resume on
+  re-init, cadence changes re-create, deactivation cancels and stays
+  visible). The manager routes ``SettingChanged`` to the ONE
+  (account, plugin) its scope names — the reconcile seam (a setting
+  change never auto-activates a deactivated plugin; an active
+  plugin's own change is its to interpret). Three scheduler/writer
+  defects the canary's acceptance surfaced, each fixed at the root:
+  a double-reconcile race built two live schedule instances (the
+  occurrence numbering restarted over history and the duplicate-
+  dispatch guard fired on legitimate rows — the id is now CLAIMED
+  synchronously before the durable create, un-claimed on refusal);
+  the writer's drain worker only spawned on start()/flush (rows sat
+  'queued' until shutdown — the lazy lane now completes on the
+  enqueue path); and the durable schedule row froze at creation (the
+  outcome record now advances next_run_at, the last execution, and
+  the counts — 17.4's receipt). The 17-category acceptance suite
+  runs the REAL production plugin against a real runner, real v21
+  persistence, a real bus, and the real manager: registration and
+  settings, execution with the zero-outbound assertion, the event
+  family sharing the execution identity, three-iteration persistence
+  with distinct rows and a drained writer, the Overseer verdict with
+  counts, deactivation idempotence and re-enable, and shutdown
+  rejection with restart recovery — one schedule, no duplicates, the
+  misfire policy applied. 11 canary tests + 3 wiring tests for the
+  setting route.
   snapshot's facts, 14 over the ladder, 4 over the binding).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture

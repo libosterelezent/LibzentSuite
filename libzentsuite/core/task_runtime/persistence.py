@@ -236,6 +236,12 @@ class TaskExecutionWriter:
                 self._recovery_depth,
             )
             return False
+        # the lazy lane (the flush's own "never started still drains"
+        # intent, completed): the first queued command spawns the drain
+        # worker — no stack can enqueue transitions that then sit
+        # undrained because nobody called start() (the canary's 17.4
+        # caught exactly that: rows stuck 'queued' until shutdown)
+        self._ensure_worker()
         return True
 
     async def flush(self, timeout: float) -> bool:

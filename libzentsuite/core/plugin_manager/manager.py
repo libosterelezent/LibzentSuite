@@ -39,6 +39,7 @@ from libzentsuite.core.event_bus import (
     PluginLoaded,
     PluginUnloaded,
     ReactionAdded,
+    SettingChanged,
 )
 
 from .loader import PluginLoader
@@ -201,6 +202,10 @@ class PluginManager:
         self._unsub_edited = bus.subscribe(MessageEdited, self._on_message)
         self._unsub_deleted = bus.subscribe(MessageDeleted, self._on_message)
         self._unsub_reaction = bus.subscribe(ReactionAdded, self._on_message)
+        # 16.3's reconcile seam: setting changes route to the ONE
+        # (account, plugin) their scope names — the plugin's
+        # handle_event decides what its own change means
+        self._unsub_setting = bus.subscribe(SettingChanged, self._on_setting_changed)
         self._discovered = False
         #: C2: the cog host — when wired, attach/detach drives
         #: add_cog/remove_cog per (account, plugin); COG-declaring
@@ -856,6 +861,7 @@ class PluginManager:
             self._unsub_edited,
             self._unsub_deleted,
             self._unsub_reaction,
+            self._unsub_setting,
         ):
             with contextlib.suppress(Exception):
                 unsub()
@@ -1458,6 +1464,58 @@ class PluginManager:
                     type(event).__name__,
                     event.account,
                 )
+
+    def _on_setting_changed(self, event: SettingChanged) -> None:
+        """Route one SettingChanged to the (account, plugin) its scope
+        names: only that plugin's handle_event runs, fire-and-forget
+        and isolated like the message dispatch — the plugin decides
+        what its own setting change means (16.3's reconcile)."""
+        parts = str(getattr(event, "scope", "") or "").split("/")
+        if (
+            len(parts) != 3
+            or not parts[0].startswith("account:")
+            or not parts[1].startswith("plugin:")
+        ):
+            return  # a foreign scope shape: never guess the target
+        account = parts[0].split(":", 1)[1]
+        plugin = parts[1].split(":", 1)[1]
+        runtimes = self._accounts.get(account)
+        runtime = runtimes.get(plugin) if runtimes else None
+        if runtime is None or not runtime.active or runtime.instance is None:
+            return
+        asyncio.get_running_loop().create_task(
+            self._dispatch_setting_changed(account, runtime, event),
+            name=f"setting-changed:{account}:{plugin}",
+        )
+
+    async def _dispatch_setting_changed(
+        self, account: str, runtime: PluginRuntime, event: SettingChanged
+    ) -> None:
+        """One scoped SettingChanged through the plugin's handle_event,
+        isolated per the message dispatch's contract (a crash is
+        recorded on the runtime, never fatal)."""
+        # the same gates, re-checked at run time (the fire-and-forget
+        # task may start after a deactivate or detach landed)
+        if not runtime.enabled or not runtime.active or runtime.instance is None:
+            return
+        ctx = runtime.ctx
+        if ctx is None or ctx.services is None:
+            services = self._services.get(account, _no_services)(runtime.name)
+            ctx = runtime.ctx = self._context(account, runtime, services)
+            if ctx.services is None:
+                return
+        try:
+            await runtime.instance.handle_event(ctx, event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            runtime.error_count += 1
+            runtime.last_error = f"SettingChanged: {type(exc).__name__}: {exc}"
+            self._logger.exception(
+                "plugin %s crashed handling its setting change on %s",
+                runtime.name,
+                account,
+            )
 
     # ------------------------------------------------------------ internals
     def _explicit_keys(self, account: str, plugin: str) -> frozenset[str] | None:
