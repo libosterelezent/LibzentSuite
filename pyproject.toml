@@ -205,7 +205,9 @@ timeout_method = "thread"
 # click-cancellation isolation fix (2026-11-19); keeping addopts bare
 
 [tool.pyright]
-include = ["libzentsuite"]
+# the production tree, the same three paths the CI pyright
+# ratchet scans (tests.yml) — bare runs see what the runner sees
+include = ["libzentsuite", "scripts", "plugins"]
 exclude = ["dump", "**/__pycache__", ".venv"]
 pythonVersion = "3.13"
 typeCheckingMode = "basic"
