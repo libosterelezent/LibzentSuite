@@ -25,6 +25,8 @@ from unittest import mock
 
 from libzentsuite.core.event_bus import Event, EventBus, MessageReceived, TaskCancelled, TaskCompleted
 from libzentsuite.core.priority import Priority
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
 from libzentsuite.core.task_scheduler.scheduler import LOW_STARVATION_S
 from tests.unit.test_task_scheduler import (
@@ -61,14 +63,18 @@ class _HugeCooldownLimiter:
 
 class TestCancelWhileInAcquire(unittest.IsolatedAsyncioTestCase):
     def _scheduler(self, limiter: Any, sender: Any) -> TaskScheduler:
+        bus = EventBus()
+        runner = TaskRunner(TaskRegistry(), bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             limiter,
             sender,
             FakeAudit(),
             default_timeout=5.0,
             history_repo=FakeHistoryRepo(),
+            task_runner=runner,
         )
         scheduler.start()
         self.addAsyncCleanup(scheduler.stop, drain=False, timeout=2.0)
@@ -144,14 +150,18 @@ class TestBudgetExpiryTerminal(unittest.IsolatedAsyncioTestCase):
             calls.append(task.id)
             await asyncio.sleep(0.5)  # blows the 0.05s attempt budget
 
+        bus = EventBus()
+        runner = TaskRunner(TaskRegistry(), bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
             slow_sender,
             FakeAudit(),
             default_timeout=0.05,
             history_repo=FakeHistoryRepo(),
+            task_runner=runner,
         )
         scheduler.start()
         self.addAsyncCleanup(scheduler.stop, drain=False, timeout=2.0)
@@ -301,14 +311,18 @@ class TestPy310IsolationPath(unittest.IsolatedAsyncioTestCase):
 # ------------------------------------------------------- (e) LOW aging
 class TestLowAging(unittest.IsolatedAsyncioTestCase):
     def _scheduler(self) -> TaskScheduler:
+        bus = EventBus()
+        runner = TaskRunner(TaskRegistry(), bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
             self._sender,
             FakeAudit(),
             default_timeout=5.0,
             history_repo=FakeHistoryRepo(),
+            task_runner=runner,
         )
         scheduler.start()
         self.addAsyncCleanup(scheduler.stop, drain=False, timeout=5.0)

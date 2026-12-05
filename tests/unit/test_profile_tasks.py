@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from libzentsuite.core.account_manager import DiscordCache
 from libzentsuite.core.account_manager.services import AccountPluginServices
 from libzentsuite.core.event_bus import EventBus
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
 from libzentsuite.database.db import Database
 
@@ -49,7 +51,12 @@ class TaskAttribution(unittest.IsolatedAsyncioTestCase):
         async def parked_sender(task: Task) -> None:  # never completes: tasks stay live
             await asyncio.Event().wait()
 
-        self.sched = TaskScheduler(EventBus(), _SilentLogger(), None, parked_sender, audit=None)
+        bus = EventBus()
+        runner = TaskRunner(TaskRegistry(), bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        self.sched = TaskScheduler(
+            bus, _SilentLogger(), None, parked_sender, audit=None, task_runner=runner
+        )
         self.sched.start()
 
     async def asyncTearDown(self) -> None:

@@ -18,6 +18,8 @@ from libzentsuite.core.event_bus import EventBus
 from libzentsuite.core.plugin_state import PluginStateService
 from libzentsuite.core.rate_limit_manager.engine import ManualClock, RateLimitManager
 from libzentsuite.core.settings_manager import Setting, SettingsManager
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler.scheduler import TaskScheduler
 from libzentsuite.database.db import Database
 
@@ -220,13 +222,15 @@ class LogsSeverityCase(unittest.IsolatedAsyncioTestCase):
 # ---------------------------------------------------------------------------
 class StopJoinerRace(unittest.IsolatedAsyncioTestCase):
     def _scheduler(self, sender: Any, repo: Any) -> TaskScheduler:
+        bus = EventBus()
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             _LOG,
             _InstantLimiter(),
             sender,
             None,
             history_repo=repo,
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         scheduler.start()
         return scheduler

@@ -27,6 +27,8 @@ from libzentsuite.core.event_bus import (
     TaskStarted,
 )
 from libzentsuite.core.priority import Priority
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
 
 if TYPE_CHECKING:
@@ -221,6 +223,11 @@ class SchedulerTestBase(unittest.IsolatedAsyncioTestCase):
         self.sender = FakeSender()
         self.audit = FakeAudit()
         self.repo = FakeHistoryRepo()
+        # stage 6: the scheduler is the admission facade; the Task Runtime
+        # executes the wire. A real runner (in-memory, no persistence) —
+        # the equivalence oracle rides the true dispatch path.
+        self.task_runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(self.task_runner.stop, 2.0)
         self.scheduler = TaskScheduler(
             self.bus,
             FakeLogger(),
@@ -230,6 +237,7 @@ class SchedulerTestBase(unittest.IsolatedAsyncioTestCase):
             default_timeout=5.0,
             retry_backoff=0.5,
             history_repo=self.repo,
+            task_runner=self.task_runner,
         )
         self.sleeps: list[float] = []
         self.patched_sleep = self.scheduler._sleep
@@ -893,10 +901,11 @@ class TestExactlyOnceRaces(SchedulerTestBase):
 # delay anymore — there is no backoff sleep to interrupt. Cancel
 # lands at the standard checkpoints after the grant/sender.)
 class TestWorkerDeath(SchedulerTestBase):
-    async def test_lane_death_orphans_queue_but_submit_respawns(self) -> None:
-        """A lane task dying outside stop() (crash shape): the in-flight task
-        is driven terminal by the worker's own handler, queued tasks wait,
-        and the NEXT submit proves the pump is resurrected, not dead."""
+    async def test_chain_death_never_wedges_the_queue(self) -> None:
+        """An admission chain dying outside stop() (crash shape, stage 6):
+        the in-flight task is driven terminal by the chain's own handler,
+        and the dying chain's re-arm drains the queued work — the queue is
+        never stranded, with or without a further submit."""
         hold = asyncio.Event()
         self.sender.hold = hold
         t1 = self.scheduler.submit("alpha", "p", "message", channel_id=1)
@@ -904,16 +913,22 @@ class TestWorkerDeath(SchedulerTestBase):
             await self.wait_until(lambda: t1.status == "running")
         )  # t1 held inside the sender
         t2 = self.scheduler.submit("alpha", "p", "message", channel_id=2)
-        lane = self.scheduler._lanes["alpha"]
-        lane.cancel()  # simulate worker death (NOT a scheduler stop)
-        self.assertTrue(await self.wait_until(lambda: t1.status == "cancelled" and lane.done()))
+        (chain,) = tuple(self.scheduler._bridges["alpha"])
+        chain.cancel()  # simulate chain death (NOT a scheduler stop)
+        self.assertTrue(await self.wait_until(lambda: t1.status == "cancelled" and chain.done()))
         self.assertEqual(t1.status, "cancelled")  # in-flight task terminal
-        self.assertEqual(t2.status, "queued")  # orphaned until a new submit
+        # the re-armed chain already submitted t2's wire execution, but
+        # the wire lane is still HELD by t1's in-flight send - the
+        # serialization backstop parks t2 behind it (never two in-flight
+        # requests per account, even across a chain death)
+        await self.settle()
+        self.assertEqual(t2.status, "queued")
 
         hold.set()
+        self.assertTrue(await self.wait_until(lambda: t2.status == "completed"))
+        self.assertEqual(t2.status, "completed")
         t3 = self.scheduler.submit("alpha", "p", "message", channel_id=3)
         self.assertTrue(await self.wait_until(lambda: t3.status == "completed"))
-        self.assertEqual(t2.status, "completed")  # respawned lane drains it
         self.assertEqual(t3.status, "completed")
         self.assertEqual([t.id for t in self.sender.calls], [t1.id, t2.id, t3.id])
 
@@ -1023,7 +1038,11 @@ class TestHistoryAndStats(SchedulerTestBase):
         self.assertEqual([r["id"] for r in await self.scheduler.history()], [task.id])
 
     async def test_history_memory_fallback_without_repo(self) -> None:
-        scheduler = TaskScheduler(self.bus, FakeLogger(), FakeLimiter(), FakeSender(), None)
+        runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        scheduler = TaskScheduler(
+            self.bus, FakeLogger(), FakeLimiter(), FakeSender(), None, task_runner=runner
+        )
         scheduler.start()
         try:
             task = scheduler.submit("alpha", "p", "message")
@@ -1448,6 +1467,8 @@ class TestRestoreSequence(SchedulerTestBase):
                 return 41
 
         repo = MaxIdRepo()
+        runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
         scheduler = TaskScheduler(
             self.bus,
             FakeLogger(),
@@ -1455,6 +1476,7 @@ class TestRestoreSequence(SchedulerTestBase):
             self.sender,
             None,
             history_repo=repo,
+            task_runner=runner,
         )
         scheduler.start()
         try:
@@ -1475,6 +1497,8 @@ class TestRestoreSequence(SchedulerTestBase):
                 raise RuntimeError("history db locked")
 
         repo = BrokenMaxId()
+        runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
         scheduler = TaskScheduler(
             self.bus,
             FakeLogger(),
@@ -1482,6 +1506,7 @@ class TestRestoreSequence(SchedulerTestBase):
             self.sender,
             None,
             history_repo=repo,
+            task_runner=runner,
         )
         scheduler.start()
         try:

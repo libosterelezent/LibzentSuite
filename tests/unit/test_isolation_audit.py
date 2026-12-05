@@ -43,6 +43,8 @@ from libzentsuite.core.errors import AccountError
 from libzentsuite.core.event_bus import AccountConnected, AccountFailed, EventBus
 from libzentsuite.core.logging_service import LogService, ServiceLogger
 from libzentsuite.core.rate_limit_manager.engine import RateLimitManager
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import TaskScheduler
 from tests.unit.helpers import FakeClientFactory, make_manager, make_task
 from tests.unit.test_account_manager import _fast_reconnect_settings
@@ -65,43 +67,51 @@ LOG = logging.getLogger("t-isolation")
 
 # --------------------------------------------------------------------- K1
 class SchedulerCleanupAccountTests(unittest.IsolatedAsyncioTestCase):
-    async def test_cleanup_tears_down_only_that_accounts_lane(self) -> None:
+    async def test_cleanup_tears_down_only_that_accounts_chain(self) -> None:
+        bus = EventBus()
+        sender = FakeSender()
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
-            FakeSender(),
+            sender,
             FakeAudit(),
             default_timeout=5.0,
             retry_backoff=0.5,
             history_repo=FakeHistoryRepo(),
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         scheduler.start()
         try:
+            # hold both sends in flight: both accounts carry a LIVE chain
+            hold = asyncio.Event()
+            sender.hold = hold
             for account in ("alpha", "beta"):
                 scheduler.submit(account, "p", "message", channel_id=1, content="x")
-            await asyncio.sleep(0.1)  # both lanes spawn + drain the task
-            self.assertIn("alpha", scheduler._lanes)
-            self.assertIn("beta", scheduler._lanes)
+            await asyncio.sleep(0.1)  # both chains spawn; the sends are held
+            self.assertIn("alpha", scheduler._bridges)
+            self.assertIn("beta", scheduler._bridges)
 
             await scheduler.cleanup_account("alpha")
 
-            self.assertNotIn("alpha", scheduler._lanes)
-            self.assertNotIn("alpha", scheduler._lane_events)
+            self.assertNotIn("alpha", scheduler._bridges)  # the chain reaped
             self.assertNotIn("alpha", scheduler._queues)
-            self.assertIn("beta", scheduler._lanes)  # sibling untouched
+            self.assertIn("beta", scheduler._bridges)  # sibling untouched
+            hold.set()
         finally:
             await scheduler.stop(drain=False)
 
     async def test_cleanup_is_idempotent_and_safe_for_unknown(self) -> None:
+        bus = EventBus()
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
             FakeSender(),
             FakeAudit(),
             default_timeout=5.0,
             history_repo=FakeHistoryRepo(),
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         scheduler.start()
         try:

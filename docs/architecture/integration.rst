@@ -72,7 +72,8 @@ Ground rules
      - schema validation and settings resolution
      - UI rendering or component state
    * - ``core/task_scheduler/``
-     - task queue, per-account lanes, retries, cancellation, history lifecycle
+     - task admission, per-account wire serialization, retries, cancellation,
+       history lifecycle
      - choosing which member is eligible or bypassing pacing
    * - ``core/rate_limit_manager/``
      - action pacing, workspace clocks, cooldowns/server 429s, warnings
@@ -118,7 +119,7 @@ Ground rules
 
     PluginServices request
         -> TaskScheduler.submit(...)                    [queued, prioritized]
-        -> one in-flight action per account (lane concurrency = 1)
+        -> one in-flight action per account (the admission chain's rule)
         -> dispatch guard (workspace policy: allow / block + retry_at)
         -> RateLimitManager.acquire(action, account, plugin, priority)
         -> final account/cache/policy validation

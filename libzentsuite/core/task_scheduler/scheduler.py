@@ -1,8 +1,11 @@
-"""TaskScheduler — centralized queue, per-account lanes, retry/timeout/cancel.
+"""TaskScheduler — admission, pacing, and the terminal trail for outbound work.
 
-The ONE place outbound work is dispatched (INTEGRATION "Send pipeline"):
+The outbound wire's dispatch authority is the Task Runtime (the stage-6
+handover): this scheduler admits, orders, and paces; the runner executes.
+The pipeline is unchanged in shape:
 
-    submit() -> per-account worker lane (concurrency = 1 per account)
+    submit() -> per-account priority heap (admission + ordering)
+             -> admission chain: ONE runner wire execution per account
              -> limiter.acquire(action, account, plugin, priority)
              -> sender(task)                       [AccountManager.send_hook]
              -> audit record + task history        [terminal transition]
@@ -11,13 +14,15 @@ Ported discipline (from the audited ``git show HEAD:core/send_engine.py``):
 a token bucket paces the RATE of actions but does not prevent two Discord
 requests being IN FLIGHT for one account at the same moment — concurrent
 API calls are exactly what flags selfbot accounts. Each account therefore
-gets ONE serialized worker ("lane"): a task is popped from that account's
-priority heap, granted, sent, and only then does the lane pick the next one.
+gets ONE serialized admission chain: a task is popped from that account's
+priority heap, submitted to the runner as a wire execution, granted, sent,
+and only then does the chain admit the next one. The runner's wire bucket
+(concurrency scope "wire", one per account) is the serialization backstop.
 
 Worker model (decision):
-  * Lanes are spawned lazily on the first submit for an account and live
-    until stop(); strong references are kept so no worker is ever GC'd
-    mid-flight.
+  * Admission chains are spawned lazily on the first submit for an account
+    and live until the heap drains; strong references are kept so no chain
+    is ever GC'd mid-flight.
   * Within one account the heap orders by (priority, submission seq), so a
     HIGH task submitted after a LOW one still runs first.
 
@@ -78,6 +83,9 @@ from libzentsuite.core.event_bus import (
     TaskStarted,
 )
 from libzentsuite.core.priority import Priority
+from libzentsuite.core.task_runtime.context import TaskCancelledError
+from libzentsuite.core.task_runtime.definitions import TaskDefinition, TaskExecutionPolicy
+from libzentsuite.core.task_runtime.execution import TaskExecutionState
 
 from .tasks import (
     STATUS_CANCELLED,
@@ -91,7 +99,9 @@ from .tasks import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
+
+    from libzentsuite.core.task_runtime.context import TaskContext
 
 #: how many finished-task rows/dicts we keep in memory for tasks()/history()
 _FINISHED_KEEP = 500
@@ -139,6 +149,11 @@ _PRE_WIRE_ERROR_KINDS = frozenset(
         "CacheInvalid",  # cache validation failed (pre-wire)
     }
 )
+
+
+#: the runner task id for wire actions (stage 6): one definition per
+#: plugin, registered lazily by the scheduler's admission chain
+WIRE_TASK_ID = "wire.send"
 
 
 class _AcquireCancelled(Exception):
@@ -239,6 +254,10 @@ class TaskScheduler:
             written via ``await`` on the worker/stop paths and via a
             scheduled tail from the sync cancel paths (spec §29: no
             synchronous SQLite anywhere).
+        task_runner: the Task Runtime's runner (stage 6) — the wire
+            dispatch authority. Late-bindable via ``set_task_runner``
+            (the bootstrap constructs the scheduler first); without it
+            submit() fails closed.
     """
 
     def __init__(
@@ -254,6 +273,7 @@ class TaskScheduler:
         max_backoff: float = 30.0,
         history_repo: Any = None,
         dispatch_guard: Callable[[Task], Awaitable[Any]] | None = None,
+        task_runner: Any = None,
     ) -> None:
         for label, value in (
             ("default_timeout", default_timeout),
@@ -294,20 +314,29 @@ class TaskScheduler:
         self._queues: dict[
             str, list[tuple[int, int, Task]]
         ] = {}  # account -> heap of (prio, id, task)
-        self._lane_events: dict[str, asyncio.Event] = {}
-        self._lanes: dict[str, asyncio.Task[None]] = {}
         # LOW anti-starvation bookkeeping (see LOW_STARVATION_S): queued
         # LOW tasks per account in submission order + pops since a LOW
         # task last ran. The heap itself stays the sole ordering authority.
         self._low_lanes: dict[str, deque[Task]] = {}
         self._pops_since_low: dict[str, int] = {}
-        self._worker_refs: set[asyncio.Task[None]] = set()  # strong refs to spawned lane tasks
         self._tail_refs: set[asyncio.Task[None]] = set()  # strong refs to scheduled finish tails
         self._acquire_refs: set[asyncio.Task[None]] = set()  # strong refs to preemptible acquires
         self._inflight_tails = 0  # finish tails running now (drain barrier)
         self._gate = _GrantGate()
         self._started = False
         self._stopping = False
+        # STAGE 6 (the handover): the task runtime owns wire DISPATCH -
+        # this scheduler admits (the heaps + the aging rule stay: they
+        # are pacing policy) and paces; the runner executes. One
+        # admission chain per account replaces the lane worker; the
+        # runner's wire bucket (concurrency scope 'wire') is the
+        # serialization backstop. task_runner may arrive late
+        # (set_task_runner, the bootstrap's W4 precedent).
+        self._runner = task_runner
+        self._wire_defs: dict[str, TaskDefinition] = {}  # plugin -> wire def
+        self._admitted: dict[str, int] = {}  # account -> live chains
+        self._bridges: dict[str, set[asyncio.Task[None]]] = {}  # account -> chains
+        self._execution_of: dict[int, str] = {}  # task id -> execution id
         # FINAL-PHASE (G2/R3): submit-depth observability + soft pressure
         # (NO cap — admission control was evidence-rejected: every producer
         # is an ack-awaiting sequential loop, structurally bounded by the
@@ -531,18 +560,21 @@ class TaskScheduler:
                 await asyncio.sleep(0.005)
             for task in list(self._tasks.values()):
                 await self._finish(task, STATUS_CANCELLED)
-            for lane in list(self._lanes.values()):
-                if not lane.done():
-                    lane.cancel()
-            if self._lanes:
-                # bounded: a lane whose finish tail parks on a stuck DB
+            for bridge in self._live_bridges():
+                if not bridge.done():
+                    bridge.cancel()
+            live = self._live_bridges()
+            if live:
+                # bounded: a chain whose finish tail parks on a stuck DB
                 # write must not hang stop() forever ("stop() never
                 # hangs" contract); the tails below are joined bounded
-                _, stuck = await asyncio.wait(list(self._lanes.values()), timeout=5.0)
-                for lane in stuck:
-                    label = lane.get_name() if hasattr(lane, "get_name") else repr(lane)
+                _, stuck = await asyncio.wait(live, timeout=5.0)
+                for bridge in stuck:
+                    label = bridge.get_name() if hasattr(bridge, "get_name") else repr(bridge)
                     self._log(
-                        "warning", "scheduler", f"lane {label} did not settle within 5s of stop"
+                        "warning",
+                        "scheduler",
+                        f"admission chain {label} did not settle within 5s of stop",
                     )
             # join every pending finish tail (sync-cancel, lane and sweep
             # tails alike; bounded — each tail is at most one awaited
@@ -594,16 +626,14 @@ class TaskScheduler:
         a retry stop() or an explicit start() re-arms.
         """
         self._stop_failed = True
-        self._sweeping = True  # lanes must not start new sends mid-abort
-        for lane in list(self._lanes.values()):
-            if not lane.done():
-                lane.cancel()
+        self._sweeping = True  # chains must not start new sends mid-abort
+        for bridge in self._live_bridges():
+            if not bridge.done():
+                bridge.cancel()
         try:
-            if self._lanes:
-                await asyncio.wait(
-                    [asyncio.shield(t) for t in list(self._lanes.values()) if not t.done()],
-                    timeout=2.0,
-                )
+            live = [asyncio.shield(t) for t in self._live_bridges()]
+            if live:
+                await asyncio.wait(live, timeout=2.0)
         except Exception:
             pass
         for task in list(self._tasks.values()):
@@ -615,13 +645,13 @@ class TaskScheduler:
             await asyncio.wait(pending_tails, timeout=5.0)
 
     async def cleanup_account(self, account: str) -> None:
-        """Tear down ONE account's lane bookkeeping (called on removal).
+        """Tear down ONE account's dispatch bookkeeping (called on removal).
 
-        Cancels + reaps the serialized worker lane and drops the account's
-        queue/event/lane entries so a removed account leaves nothing behind
+        Cancels + reaps the account's admission chains and drops the
+        account's queue entries so a removed account leaves nothing behind
         (isolation audit K1: this method previously did not exist and the
         account manager's tolerant ``getattr`` call silently no-oped,
-        leaking a parked lane task plus dict entries per removed account
+        leaking a parked worker task plus dict entries per removed account
         for the rest of the process lifetime).
 
         Idempotent; safe when the account never submitted a task. Other
@@ -630,17 +660,18 @@ class TaskScheduler:
         ``cancel_matching(account=...)`` first so no live task is dropped
         mid-flight.
         """
-        lane = self._lanes.pop(account, None)
-        self._lane_events.pop(account, None)
         self._queues.pop(account, None)
         self._low_lanes.pop(account, None)
         self._pops_since_low.pop(account, None)
-        if lane is None or lane.done():
+        bridges = self._bridges.pop(account, set())
+        live = [t for t in bridges if not t.done()]
+        if not live:
             return
-        lane.cancel()
+        for bridge in live:
+            bridge.cancel()
         # pragma: no cover - reap is best-effort
         with suppress(Exception):
-            await asyncio.wait({lane}, timeout=2.0)
+            await asyncio.wait(live, timeout=2.0)
 
     # ------------------------------------------------------------- submit
     def submit(
@@ -761,28 +792,216 @@ class TaskScheduler:
         )
         return task
 
+    def set_task_runner(self, runner: Any) -> None:
+        """Late-bind the Task Runtime (stage 6, the W4 precedent: the
+        bootstrap constructs the scheduler before the runner — the
+        bind lands right after the runner exists, before start()).
+        Without a runner the scheduler is inert: submit() fails closed
+        (an unwired wire path must never queue work silently)."""
+        self._runner = runner
+
     def _ensure_lane(self, account: str) -> None:
-        """Spawn this account's serialized worker lane if it is not alive."""
-        lane = self._lanes.get(account)
-        if lane is not None and not lane.done():
-            self._lane_events[account].set()
+        """Admit this account's heap head when no admission chain is
+        live (the lane spawn's replacement, stage 6): ONE runner
+        execution per account at a time — the chain admits the next
+        head when the outcome lands, the runner's wire bucket is the
+        serialization backstop."""
+        if self._admitted.get(account, 0) > 0:
             return
-        event = self._lane_events.get(account)
-        if event is None:
-            event = asyncio.Event()
-            self._lane_events[account] = event
+        if self._runner is None:
+            raise SchedulerError("the task runtime is not wired: the scheduler cannot dispatch")
+        if self._sweeping or self._stopping or self._stopped:
+            return  # the estop barrier: no new admissions (the lane's rule)
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError as exc:  # pragma: no cover - sync-context misuse
             raise SchedulerError(
                 "submit() must be called from a running event loop "
-                "(the scheduler drives its lanes with asyncio tasks)"
+                "(the scheduler drives its admissions with asyncio tasks)"
             ) from exc
-        lane = loop.create_task(self._lane(account), name=f"scheduler-lane-{account}")
-        self._lanes[account] = lane
-        self._worker_refs.add(lane)
-        lane.add_done_callback(self._worker_refs.discard)
-        event.set()  # there is work by construction
+        # claim the slot BEFORE the task exists: a second submit in the
+        # same tick must find it taken (the lane's spawn was equally
+        # synchronous about the "a lane exists" fact)
+        self._admitted[account] = self._admitted.get(account, 0) + 1
+        bridge = loop.create_task(self._admission_cycle(account), name=f"scheduler-admit-{account}")
+        group = self._bridges.setdefault(account, set())
+        group.add(bridge)  # strong ref: a chain is never GC'd mid-flight
+
+        def _reap(done: asyncio.Task[None], group: set[asyncio.Task[None]] = group) -> None:
+            group.discard(done)
+            if not group:
+                self._bridges.pop(account, None)
+
+        bridge.add_done_callback(_reap)
+
+    async def _admission_cycle(self, account: str) -> None:
+        """One account's admission chain (the lane worker's
+        replacement): pop the heap head — the LOW anti-starvation rule
+        rides the pop, unchanged — submit it to the runner as a wire
+        execution, await the outcome, admit the next head. The
+        per-account serialization is the chain itself (one live
+        execution at a time), exactly the lane's model. The account's
+        chain slot was claimed at spawn time (``_ensure_lane``); this
+        coroutine only releases it."""
+        try:
+            while True:
+                heap = self._queues.get(account)
+                if not heap or self._sweeping:
+                    return  # drained (or the estop barrier holds)
+                task = self._pop_next(account, heap)
+                if task.status != STATUS_QUEUED or task.cancelled:
+                    continue  # cancelled while queued: already terminal
+                try:
+                    await self._admit_one(account, task)
+                except asyncio.CancelledError:
+                    # the account teardown or stop() cancelled the chain:
+                    # the task in hand lands cancelled (the lane's rule)
+                    with suppress(Exception):
+                        await self._finish(task, STATUS_CANCELLED)
+                    raise
+                except Exception as exc:
+                    # the chain must never die (the lane's containment):
+                    # the stranded task reaches terminal, the next head runs
+                    detail = f"{type(exc).__name__}: {exc}"
+                    self._log(
+                        "error",
+                        "scheduler",
+                        f"admission chain {account!r} error on task {task.id}"
+                        f" (contained): {detail}",
+                    )
+                    with suppress(Exception):
+                        await self._finish(task, STATUS_FAILED, error=detail)
+        finally:
+            remaining = self._admitted.get(account, 0) - 1
+            if remaining > 0:
+                self._admitted[account] = remaining
+            else:
+                self._admitted.pop(account, None)
+            # work that arrived while this chain drained: admit it (the
+            # lane's event-wake semantics — the heap is re-checked after
+            # the count drops, so no submission is stranded)
+            if (
+                self._queues.get(account)
+                and self._runner is not None
+                and not self._sweeping
+                and not self._stopping
+                and not self._stopped
+            ):
+                self._ensure_lane(account)
+
+    async def _admit_one(self, account: str, task: Task) -> None:
+        """Submit one popped task to the runner as a wire execution and
+        await its outcome. The callable (``_wire_execute``) drives the
+        task's own attempt loop — guard, gate, acquire, sender,
+        classification — unchanged; the shim reaches terminal inside
+        it, so the outcome needs no translation here."""
+        self._wire_definition(task.plugin)  # lazy registration, cached
+        submission = await self._runner.submit(
+            task.plugin,
+            WIRE_TASK_ID,
+            account_id=account,
+            payload={"scheduler_task_id": task.id, "action": task.action},
+            priority=int(task.priority),
+            requested_by="scheduler",
+            correlation_id=task.correlation_id or None,
+        )
+        if submission.status is TaskExecutionState.REJECTED:
+            # TaskSubmission carries no reason (7.3: the verdict rides the
+            # response); the runner's log holds the detail
+            await self._finish(
+                task, STATUS_FAILED, error="the task runtime refused the wire execution"
+            )
+            return
+        execution_id = submission.execution_id
+        self._execution_of[task.id] = execution_id
+        try:
+            outcome = await self._runner.wait(execution_id)
+        except asyncio.CancelledError:
+            # the chain itself is torn down (stop/account cleanup): ask
+            # the execution to follow, so the durable trail agrees with
+            # the shim the cycle's handler is about to finish CANCELLED
+            self._runner.cancel(execution_id)
+            raise
+        finally:
+            self._execution_of.pop(task.id, None)
+        # the runner absorbs the callable's failures into the execution's
+        # outcome — the lane's worker-error containment moved HERE: a
+        # shim the callable left non-terminal must still land terminal
+        if not task.is_terminal:
+            if outcome.state is TaskExecutionState.FAILED:
+                await self._finish(task, STATUS_FAILED, error=outcome.error)
+            elif outcome.state is TaskExecutionState.TIMED_OUT:
+                await self._finish(task, STATUS_TIMED_OUT, error=outcome.error)
+            elif outcome.state in (TaskExecutionState.CANCELLED, TaskExecutionState.INTERRUPTED):
+                await self._finish(task, STATUS_CANCELLED)
+
+    def _wire_definition(self, plugin: str) -> TaskDefinition:
+        """The plugin's wire definition (lazy, cached): wire-scoped,
+        one lane per account, the account REQUIRED (a send without an
+        account is not a send). Registered through the runner's own
+        idempotent seam — a plugin declaring a colliding task id
+        surfaces as a contained admission failure, never a silent
+        shadow."""
+        definition = self._wire_defs.get(plugin)
+        if definition is not None:
+            return definition
+        definition = TaskDefinition(
+            id=WIRE_TASK_ID,
+            name="Wire send",
+            callable=self._wire_execute,
+            plugin_id=plugin,
+            execution_policy=TaskExecutionPolicy(
+                concurrency_scope="wire",
+                max_concurrency=1,
+                requires_account=True,
+                # the limiter is the send authority (the pacing invariant);
+                # the runner's caps bound plugin-declared work, not the wire
+                exempt_from_runner_bounds=True,
+            ),
+        )
+        self._runner.register_definition(definition)
+        self._wire_defs[plugin] = definition
+        return definition
+
+    def _live_bridges(self) -> list[asyncio.Task[None]]:
+        """Every live admission chain, flattened (stop/abort teardown)."""
+        return [t for group in self._bridges.values() for t in group if not t.done()]
+
+    async def _wire_execute(self, ctx: TaskContext, payload: Mapping[str, Any]) -> Any:
+        """One wire action AS a runner execution (stage 6): the task's
+        own attempt loop runs unchanged — the scheduler's worker body
+        is the callable's body. The runner contributes the queue slot,
+        the cancellation token, the execution trail, and its drain;
+        the shim's checkpoints and the acquire's preemption machinery
+        observe the cancel flags exactly as they did in the lane."""
+        task = self._tasks.get(int(payload.get("scheduler_task_id", 0) or 0))
+        if task is None or task.status not in (STATUS_QUEUED, STATUS_RUNNING):
+            return None  # cancelled while queued: the shim is already terminal
+        ctx.cancellation.raise_if_requested()  # the token checkpoint
+        try:
+            await self._run_task(task)
+        except TaskCancelledError:
+            # the runner's cooperative cancellation: the shim lands
+            # cancelled, the runner records CANCELLED (the lane's
+            # cancel semantics, driven by the token instead)
+            with suppress(Exception):
+                await self._finish(task, STATUS_CANCELLED)
+            raise
+        except asyncio.CancelledError:
+            # the runner's hard teardown: same landing
+            with suppress(Exception):
+                await self._finish(task, STATUS_CANCELLED)
+            raise
+        if task.status == STATUS_CANCELLED:
+            # the shim landed CANCELLED inside its own attempt loop (an
+            # operator cancel observed at the checkpoints): mirror it -
+            # the execution's trail must agree with the shim
+            raise TaskCancelledError("the wire task was cancelled")
+        if task.status in (STATUS_FAILED, STATUS_TIMED_OUT):
+            # same mirroring for the shim's own terminal landings: the
+            # runner records FAILED carrying the shim's explanation
+            raise RuntimeError(task.error or f"the wire task ended {task.status}")
+        return None
 
     # ------------------------------------------------------------- cancel
     def _flag_cancel(self, task: Task) -> None:
@@ -958,7 +1177,9 @@ class TaskScheduler:
             "cancelled": self._counts[STATUS_CANCELLED],
             "timed_out": self._counts[STATUS_TIMED_OUT],
             "avg_duration_s": round(sum(durations) / len(durations), 3) if durations else 0.0,
-            "workers": sum(1 for t in self._lanes.values() if not t.done()),
+            # accounts with a live admission chain (the lane count's
+            # successor: one chain per account at a time, by construction)
+            "workers": len(self._admitted),
             # G2 additions
             "queued_depth_hwm": self._depth_hwm,
             "oldest_queued_age_s": round(pressure["oldest_queued_age_s"], 3),
@@ -1066,57 +1287,6 @@ class TaskScheduler:
         else:
             self._pops_since_low[account] = self._pops_since_low.get(account, 0) + 1
         return task
-
-    async def _lane(self, account: str) -> None:
-        """One account's serialized execution lane (concurrency = 1).
-
-        Drains the account's priority heap one task at a time: a task must
-        fully terminate (including retries/backoff) before the next one for
-        this account starts — never two in-flight requests per account.
-        """
-        event = self._lane_events[account]
-        heap = self._queues[account]
-        while True:
-            if not heap:
-                await event.wait()
-                event.clear()
-                continue
-            if self._sweeping:
-                # estop/drain-timeout sweep in progress: new task starts are
-                # forbidden — the sweep will drive this task CANCELLED itself
-                await event.wait()
-                event.clear()
-                continue
-            task = self._pop_next(account, heap)
-            if task.status != STATUS_QUEUED or task.cancelled:
-                continue  # cancelled while queued: already terminal
-            try:
-                await self._run_task(task)
-            except asyncio.CancelledError:
-                raise  # stop() is tearing the lane down
-            except Exception as exc:  # belt and braces: the lane must never die
-                detail = f"{type(exc).__name__}: {exc}"
-                tb = exc.__traceback__
-                if tb is not None:
-                    while tb.tb_next is not None:
-                        tb = tb.tb_next
-                    code = tb.tb_frame.f_code
-                    detail += (
-                        f" @ {code.co_filename.rsplit('/', 1)[-1]}:{tb.tb_lineno} in {code.co_name}"
-                    )
-                self._log(
-                    "error",
-                    "scheduler",
-                    f"lane {account!r} worker error on task {task.id} (contained): {detail}",
-                )
-                try:  # the stranded task must still reach a terminal state
-                    await self._finish(task, STATUS_FAILED, error=detail)
-                except Exception:
-                    self._log(
-                        "error",
-                        "scheduler",
-                        f"task {task.id} terminal fallback failed after lane error: {detail}",
-                    )
 
     async def _sleep(self, seconds: float) -> None:
         """Retry-backoff seam (patched to instant in unit tests)."""

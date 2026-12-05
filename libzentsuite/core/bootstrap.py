@@ -1026,7 +1026,6 @@ async def _assemble(
     # every boot, colliding with old rows; the swallowed insert error meant
     # a restarted process archived none of its tasks)
     await scheduler.restore_sequence()
-    cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
     overseer.bind("scheduler", scheduler)
 
     # the Task Runtime (13.1's startup order): persistence, the bus,
@@ -1041,6 +1040,14 @@ async def _assemble(
         persistence=TaskExecutionWriter(database.task_executions),
         schedule_repository=database.task_schedules,
     )
+    # stage 6 (the handover): the runner is the wire dispatch authority -
+    # bind it the moment it exists, before any submit can arrive. Its
+    # teardown entry rides FIRST so the REVERSED shutdown stops it LAST:
+    # the wire dispatch must outlive the admission facade and the plugin
+    # drain (the pre-handover order stopped the runner first - nothing on
+    # the wire needed it then).
+    scheduler.set_task_runner(task_runner)
+    cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
 
     plugins = PluginManager(
         bus,
@@ -1059,10 +1066,13 @@ async def _assemble(
     # 9: the runner's callable contexts resolve the SAME paced
     # per-(account, plugin) pipeline the cog face rides
     task_runner.bind_services(plugins.task_services)
-    cleanups.append(("plugins", plugins.close))
-    # appended after the plugins' entry, so the REVERSED teardown stops
-    # the runner first: submissions fail-closed while the rest drains (13.2)
+    # the runner's teardown entry rides BEFORE the plugins' so the REVERSED
+    # shutdown stops it LAST: plugin task submissions fail closed (13.2)
+    # while the plugin drain's own SENDS still ride a live wire (the
+    # scheduler + runner both up); only then does the scheduler stop the
+    # wire and the runner retire the dispatch itself.
     cleanups.append(("task runner", task_runner.stop))
+    cleanups.append(("plugins", plugins.close))
     plugins.discover()
     # Plugin dashboard UIs register at BOOT (discovery time) so plugin
     # pages are visible in the dashboard immediately — not only after an

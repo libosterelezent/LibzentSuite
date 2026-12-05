@@ -19,6 +19,8 @@ from libzentsuite.core.account_manager.services import AccountPluginServices
 from libzentsuite.core.errors import AccountError, DatabaseError
 from libzentsuite.core.event_bus import EventBus, MessageReceived
 from libzentsuite.core.plugin_state import PluginStateService
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
 from libzentsuite.database.db import Database
 from tests.unit.helpers import FakeScheduler, default_snapshot, make_manager
@@ -44,7 +46,13 @@ class SchedulerStopSingleFlight(_TmpCase):
             await asyncio.sleep(10)  # drains time out in tests below
 
         sched = TaskScheduler(
-            bus, FakeLogger(), FakeLimiter(), slow_sender, FakeAudit(), default_timeout=5.0
+            bus,
+            FakeLogger(),
+            FakeLimiter(),
+            slow_sender,
+            FakeAudit(),
+            default_timeout=5.0,
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         sched.start()
         sched.submit("alpha", "p", "message", channel_id=1, content="x")
@@ -77,7 +85,15 @@ class SchedulerStopSingleFlight(_TmpCase):
             await asyncio.sleep(0.15)  # would die instantly under timeout=0
             ran.set()
 
-        sched = TaskScheduler(EventBus(), FakeLogger(), FakeLimiter(), slow_but_fine, FakeAudit())
+        bus = EventBus()
+        sched = TaskScheduler(
+            bus,
+            FakeLogger(),
+            FakeLimiter(),
+            slow_but_fine,
+            FakeAudit(),
+            task_runner=TaskRunner(TaskRegistry(), bus),
+        )
         sched.start()
         sched.submit("alpha", "p", "poke", timeout=0)
         await asyncio.wait_for(ran.wait(), timeout=2.0)

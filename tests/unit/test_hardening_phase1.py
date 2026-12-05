@@ -209,19 +209,23 @@ class TestDatabaseLayer(_TmpCase):
 
 class TestTaskIdsSurviveRestart(_TmpCase):
     async def _boot(self, db_name: str, restore: bool, n: int) -> list[Any]:
+        from libzentsuite.core.task_runtime.registry import TaskRegistry
+        from libzentsuite.core.task_runtime.runner import TaskRunner
         from libzentsuite.core.task_scheduler import TaskScheduler
         from tests.unit.test_task_scheduler import FakeAudit, FakeLimiter, FakeLogger, FakeSender
 
         db = Database(self.dir / db_name)
         await db.connect()
+        bus = EventBus()
         sched = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
             FakeSender(),
             FakeAudit(),
             default_timeout=5.0,
             history_repo=db.tasks,
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         if restore:
             await sched.restore_sequence()

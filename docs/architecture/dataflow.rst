@@ -19,7 +19,7 @@ Outbound action (message / dm / reaction / button / edit / delete / reply / forw
 .. code-block:: text
 
    PluginServices.send_message() → scheduler.submit()      [TaskQueued]
-      → per-account worker lane (concurrency = 1)
+      → admission chain: ONE Task Runtime wire execution per account
       → RateLimitManager.acquire(): lane → server cooldowns →
         pacing (per-task (account,action) + group shared clock) → jitter
       → AccountManager.send_hook() (cache validation; DM resolved
@@ -32,7 +32,7 @@ Read (search / history / pins / profile / mutual friends)
 .. code-block:: text
 
    PluginServices.search_messages() → RateLimitManager.acquire('read')
-      → adapter call — NO scheduler lane (reads return data, not a
+      → adapter call — no scheduler dispatch (reads return data, not a
       task id, so the caller owns the retry); a read 429 is reported
       to the limiter and the next read waits it out
 

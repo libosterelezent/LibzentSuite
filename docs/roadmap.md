@@ -60,7 +60,11 @@ authority, 160 deterministic tests. What remains is the wiring
 wave: the runner joins the bootstrap, persists executions to the
 trail, and registers with the Overseer (its eighth component) —
 then it replaces the scheduler's task dispatch. The scheduler
-stays until the runner proves itself.
+stays until the runner proves itself. THE HANDOVER HAS LANDED
+(2026-12-05, addendum stage 6): the canary passed live first, the
+runner took the wire's dispatch, and the scheduler became the
+admission facade — see the [Unreleased] changelog and
+`docs/architecture/dataflow.rst`.
 
 ### 2 — Game-agnostic plugin packs (the plugin surface's consumers)
 

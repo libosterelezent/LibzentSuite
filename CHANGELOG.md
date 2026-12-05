@@ -334,6 +334,7 @@ nothing can ship until that hold is lifted; see
   counts, deactivation idempotence and re-enable, and shutdown
   rejection with restart recovery — one schedule, no duplicates, the
   misfire policy applied. 11 canary tests + 3 wiring tests for the
+  setting route.
 - The Task Runtime's completion arc continues (sections 17, 19): the
   canary's LIVE phase passes every category against the real
   ``build()`` composition — the actual bootstrap, the actual settings
@@ -354,7 +355,44 @@ nothing can ship until that hold is lifted; see
   section: declaring ``TASKS``, the callable and its cancellation
   checkpoints, ``ctx.tasks`` submit/wait, recurring schedules with
   the durable-create guarantee and restart semantics.
-  setting route.
+- Stage 6, the scheduler handover: the Task Runtime is now the wire's
+  dispatch authority and the outbound scheduler is its admission
+  facade — submit() queues into the per-account heaps exactly as
+  before, an admission chain per account drives ONE wire execution at
+  a time through the runner (the ``wire`` concurrency scope is the
+  serialization backstop; ``exempt_from_runner_bounds`` keeps the
+  limiter the send authority — the pacing invariant — so the runner's
+  caps bound plugin-declared work, never the wire), and the callable
+  is the scheduler's own attempt loop unchanged: guard, gate, acquire,
+  sender, classification, the audit/history tails. The lane worker,
+  its spawn/teardown machinery, and the ghost-task shapes are gone;
+  stop()/estop/cleanup semantics, stats/pressure, and the LOW
+  anti-starvation rule are preserved — the 60-test scheduler suite,
+  the account-manager/services/hardening batteries, and the live
+  real-bootstrap canary all pass unchanged through the facade. The
+  bootstrap binds the runner at construction and stops it LAST (the
+  wire dispatch outlives the plugin drain); a scheduler without a
+  runner fails closed on submit. (This entry also restores the Stage 4
+  entry's head, lost to an earlier edit in this wave: the Overseer
+  integration below is that entry, whole again.)
+- The Task Runtime's Stage 4 — the Overseer integration (the
+  integration addendum section 14): the runtime registers as the
+  Overseer's eighth component (``task_runtime``, depending on database
+  and scheduler) and the runner exposes ``health_source()`` — the
+  frozen 13-field TaskRunnerHealth snapshot (queue and running counts,
+  live and blocked schedules, the admission-refusal streak, the
+  writer's fail-closed latch and queue depth, the dispatch and
+  completion stamps, the queued and running ages), cheap by contract:
+  counters read from memory, never a repository call. The verdict
+  ladder lives in the Overseer's adapter, never re-derived at the
+  source: the intentional lifecycle states map to UNAVAILABLE; a
+  stalled persistence writer or accepting work without dispatching
+  fails the component; queue pressure, the persistence queue
+  approaching its bound, repeated admission refusals, and blocked
+  schedules degrade it. Failure injection pinned end to end: an
+  unhealthy writer lands FAILED with a high-severity incident, blocked
+  schedules land DEGRADED with a medium one, and the boot pass
+  assesses the bound source healthy. 26 new tests (8 over the
   snapshot's facts, 14 over the ladder, 4 over the binding).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
