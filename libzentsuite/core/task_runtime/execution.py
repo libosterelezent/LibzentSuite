@@ -199,6 +199,13 @@ class TaskRequest:
     #: deduplication key for idempotent resubmission (section 13)
     idempotency_key: str | None = None
 
+    #: a per-submission priority override for the dispatch queue:
+    #: None rides the definition's declared priority. The wire path
+    #: (the scheduler handover, stage 6) is the first consumer —
+    #: outbound sends carry the caller's priority, not a fixed one.
+    #: Plugins never set it: the facade does not expose it.
+    priority: int | None = None
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "plugin_id", require_id(self.plugin_id, "plugin_id"))
         object.__setattr__(self, "task_id", require_id(self.task_id, "task_id"))

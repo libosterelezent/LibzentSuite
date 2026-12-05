@@ -280,6 +280,13 @@ def _policy_scope_key(scope: str, record: _Execution) -> tuple[str, str | tuple[
         return ("plugin", record.request.plugin_id)
     if scope == "account":
         return ("account", record.request.account_id or "")
+    if scope == "wire":
+        # the outbound send lane: one bucket per ACCOUNT, never merged
+        # with the account-scope task buckets — a task holding its
+        # account bucket and a wire execution holding the lane are
+        # independent resources (the deadlock the separate scope
+        # exists to prevent)
+        return ("wire", record.request.account_id or "")
     return ("plugin_account", (record.request.plugin_id, record.request.account_id or ""))
 
 
@@ -366,6 +373,7 @@ class TaskRunner:
         retry_policy: RetryPolicy | None = None,
         schedule_id: str | None = None,
         occurrence_number: int | None = None,
+        priority: int | None = None,
     ) -> TaskSubmission:
         """Submit one request; the answer is ADMISSION, never the output (7.4).
 
@@ -398,6 +406,7 @@ class TaskRunner:
             requested_by=requested_by,
             correlation_id=correlation_id,
             idempotency_key=idempotency_key,
+            priority=priority,
         )
         record = _Execution(
             execution_id=uuid.uuid4().hex,
@@ -441,7 +450,9 @@ class TaskRunner:
                 LOG.exception("durable acceptance failed for %s", record.execution_id)
                 return self._reject(record, f"persistence refused the execution: {exc}")
         entry = _QueueEntry(
-            priority=definition.execution_policy.priority,
+            priority=record.request.priority
+            if record.request.priority is not None
+            else definition.execution_policy.priority,
             seq=next(self._seq),
             record=record,
         )

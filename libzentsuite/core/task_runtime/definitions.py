@@ -54,8 +54,13 @@ def require_id(value: str, what: str) -> str:
 
 #: the scopes a definition may bound its own concurrency in (section
 #: 8.1). Global and workspace-execution limits are runner-owned
-#: settings, not per-definition declarations.
-CONCURRENCY_SCOPES = frozenset({"plugin", "account", "plugin_account", "definition"})
+#: settings, not per-definition declarations. ``wire`` is the
+#: outbound send lane: one bucket PER ACCOUNT, deliberately distinct
+#: from ``account`` (a task holding its account bucket must never
+#: block the wire lane — its own sends queue BEHIND running wire
+#: work, never deadlock against it); the scheduler handover (stage 6)
+#: is its first consumer.
+CONCURRENCY_SCOPES = frozenset({"plugin", "account", "plugin_account", "definition", "wire"})
 
 
 @dataclass(frozen=True, slots=True)

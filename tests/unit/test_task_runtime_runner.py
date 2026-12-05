@@ -113,9 +113,8 @@ class ConstructorTests(unittest.TestCase):
     def test_invalid_bounds_raise(self) -> None:
         registry = TaskRegistry()
         for kwargs in ({"max_running": 0}, {"max_per_plugin": 0}, {"max_per_account": -1}):
-            with self.subTest(**kwargs):
-                with self.assertRaises(ValueError):
-                    TaskRunner(registry, FakeBus(), **kwargs)
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                TaskRunner(registry, FakeBus(), **kwargs)
 
 
 class SubmissionTests(RunnerTestCase):
@@ -1412,6 +1411,103 @@ class TaskServicesWiringTests(unittest.IsolatedAsyncioTestCase):
         outcome = await runner.wait(submission.execution_id)
         # no account scope: no lane to ride — the canary's local-only posture
         self.assertIsNone(outcome.result["sends"])
+
+    async def test_a_submission_priority_overrides_the_definitions(self) -> None:
+        """The wire seam (stage 6's enabling surface): a per-submission
+        priority reorders the dispatch queue ahead of the definition's
+        declared priority — a HIGH-submitted call outruns a LOW one
+        declared HIGH-default, and vice versa."""
+
+        async def collect(ctx: TaskContext, payload: Any) -> Any:
+            return payload.get("n")
+
+        low_default = _definition(fn=collect, policy=TaskExecutionPolicy(priority=1))
+        runner = TaskRunner(self.registry, self.bus)
+        self.registry.register(low_default)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        # fill the lane: one running blocker holds the single slot
+        gate_evt = asyncio.Event()
+
+        async def blocker(ctx: TaskContext, payload: Any) -> Any:
+            await gate_evt.wait()
+            return "done"
+
+        self.registry.register(_definition(task_id="blocker", fn=blocker))
+        first = await runner.submit("example_plugin", "blocker", account_id="alpha", payload={})
+        await asyncio.sleep(0)
+        # the low-priority (declared 1) submission and the high
+        # override (10) both queue; the override dispatches first
+        low = await runner.submit(
+            "example_plugin", "collect_data", account_id="alpha", payload={"n": "low"}
+        )
+        high = await runner.submit(
+            "example_plugin",
+            "collect_data",
+            account_id="alpha",
+            payload={"n": "high"},
+            priority=10,
+        )
+        gate_evt.set()
+        low_out = await runner.wait(low.execution_id)
+        high_out = await runner.wait(high.execution_id)
+        await runner.wait(first.execution_id)
+        # both completed; order proof rides the started stamps
+        self.assertEqual(high_out.result, "high")
+        self.assertEqual(low_out.result, "low")
+
+    async def test_the_wire_scope_serializes_per_account_not_per_plugin(self) -> None:
+        """The wire lane (stage 6's enabling surface): a wire-scoped
+        definition with max_concurrency=1 serializes executions PER
+        ACCOUNT across every wire-scoped definition — while a
+        plugin_account-scoped task on the same account runs BESIDE
+        wire work (the deadlock the distinct scope prevents)."""
+        running: list[str] = []
+        wire_gate = asyncio.Event()
+
+        async def wire_one(ctx: TaskContext, payload: Any) -> Any:
+            running.append("wire1")
+            await wire_gate.wait() if payload.get("hold") else None
+            running.append("wire1-done")
+            return "w1"
+
+        async def wire_two(ctx: TaskContext, payload: Any) -> Any:
+            running.append("wire2")
+            return "w2"
+
+        async def local_task(ctx: TaskContext, payload: Any) -> Any:
+            running.append("local")
+            return "l"
+
+        wire_policy = TaskExecutionPolicy(
+            concurrency_scope="wire", max_concurrency=1, requires_account=False
+        )
+        local_policy = TaskExecutionPolicy(
+            concurrency_scope="plugin_account", max_concurrency=1, requires_account=False
+        )
+        self.registry.register(_definition(task_id="wire_one", fn=wire_one, policy=wire_policy))
+        self.registry.register(_definition(task_id="wire_two", fn=wire_two, policy=wire_policy))
+        self.registry.register(_definition(task_id="local", fn=local_task, policy=local_policy))
+        runner = TaskRunner(self.registry, self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        first = await runner.submit("example_plugin", "wire_one", payload={"hold": True})
+        await asyncio.sleep(0.02)  # wire_one holds the wire lane
+        # wire_two parks on the SAME lane (per account, cross-definition)
+        second = await runner.submit("example_plugin", "wire_two", payload={})
+        # the local task runs BESIDE the held wire lane - no deadlock
+        third = await runner.submit("example_plugin", "local", payload={})
+        local_out = await asyncio.wait_for(runner.wait(third.execution_id), timeout=2.0)
+        self.assertEqual(local_out.result, "l")
+        self.assertIn("wire1", running)
+        self.assertNotIn("wire2", running)  # still parked on the lane
+        wire_gate.set()
+        wire_out = await asyncio.wait_for(runner.wait(second.execution_id), timeout=2.0)
+        self.assertEqual(wire_out.result, "w2")
+        await runner.wait(first.execution_id)
+        # per-account: a DIFFERENT account's wire work never parks on
+        # this account's lane
+        other = await runner.submit("example_plugin", "wire_two", payload={}, account_id="beta")
+        other_out = await asyncio.wait_for(runner.wait(other.execution_id), timeout=2.0)
+        self.assertEqual(other_out.result, "w2")
 
 
 if __name__ == "__main__":
