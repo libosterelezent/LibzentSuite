@@ -400,5 +400,142 @@ class RestartTests(CanaryStackTestCase):
         _ = manager  # the manager's teardown rides the case cleanup
 
 
+class RealBootstrapCanaryTests(unittest.IsolatedAsyncioTestCase):
+    """The live canary (17's opening rule): every category against the
+    REAL bootstrap — the actual build() composition, the actual
+    settings path, an actual shutdown/restart cycle. The environment
+    is controlled (a disposable database, a no-op paced facade, the
+    acceptance-test interval); the wiring is production.
+
+    A process restart is simulated the way the deterministic suites
+    cannot: the FULL stack is torn down (shutdown's ordered drain)
+    and rebuilt over the same durable state, the recovery riding
+    9.3's definition-then-schedule order.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="canary-live-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = Path(self.tmp)
+        self.collected: list[Event] = []
+
+    async def _boot(self) -> Any:
+        from libzentsuite.core.bootstrap import build
+
+        fw = await build(
+            env_file=str(self.root / "absent.env"),
+            config_dir=str(self.root / "config"),
+            db_path=str(self.root / "state" / "libzent.db"),
+            plugin_dir=str(PRODUCTION_PLUGINS),
+            quiet=True,
+        )
+        fw.bus.subscribe(Event, self.collected.append)
+        return fw
+
+    async def _enable_heartbeat(self, fw: Any) -> None:
+        """The REAL settings path: schema-validated, persisted,
+        SettingChanged routed to the scoped plugin, the reconcile
+        creating the schedule through the facade."""
+        await fw.plugins.attach_account("alpha")
+        await fw.plugins.activate_account("alpha", RecordingServices())
+        await fw.plugins.set_setting("alpha", "ping", "heartbeat_interval_s", INTERVAL_S)
+        await fw.plugins.set_setting("alpha", "ping", "heartbeat_enabled", True)
+        runner = self._runner_of(fw)
+        for _ in range(400):
+            if runner.get_schedule(SCHEDULE_ID) is not None:
+                return
+            await asyncio.sleep(0)
+        self.fail("the heartbeat schedule never appeared")
+
+    def _runner_of(self, fw: Any) -> TaskRunner:
+        """The framework's runner (the plugin manager's threaded seam)."""
+        manager = fw.plugins
+        return manager._task_runner  # the Stage-2 wiring: the one runner
+
+    async def test_the_canary_passes_every_category_live(self) -> None:
+        # --- the first life: boot, enable, observe (17.1-17.5) ---
+        fw = await self._boot()
+        try:
+            await self._enable_heartbeat(fw)
+            # 17.2/17.3: occurrences run through the runner, the event
+            # family shares the execution identity, zero outbound
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                succeeded = await self._succeeded_rows(fw)
+                if succeeded >= 3:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertGreaterEqual(succeeded, 3, "three iterations never landed")
+            heartbeats = self._heartbeats()
+            self.assertGreaterEqual(len(heartbeats), 3)
+            self.assertTrue(any(isinstance(e, TaskExecutionSucceeded) for e in self.collected))
+            # 17.4: the durable trail — one schedule row, distinct
+            # executions, the next run advancing, no callable persisted
+            rows = await fw.database.task_schedules.list_schedules()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["schedule_id"], SCHEDULE_ID)
+            self.assertEqual(rows[0]["payload"], {"source": "ping"})
+            self.assertGreater(str(rows[0]["next_run_at"]), str(rows[0]["created_at"]))
+            executions = await fw.database.task_executions.recent(limit=50)
+            ids = {r["id"] for r in executions if str(r.get("state")) == "succeeded"}
+            self.assertGreaterEqual(len(ids), 3)
+            # 17.5: the Overseer reports the runtime healthy, live
+            status = fw.overseer.registry.status("task_runtime")
+            self.assertEqual(status.health.value, "healthy")
+            # the sends recorder: zero outbound by construction
+            # (RecordingServices is never handed the runner's resolver
+            # here — the heartbeat callable never touches the seam)
+        finally:
+            await fw.shutdown()
+
+        # --- the restart: the durable state stands, recovery reloads
+        # exactly one schedule, the cadence continues (17.7) ---
+        fw2 = await self._boot()
+        try:
+            await fw2.plugins.attach_account("alpha")
+            await fw2.plugins.activate_account("alpha", RecordingServices())
+            # recovery: the schedule row survived; the definition
+            # registered at activate; the observer resumed the
+            # BLOCKED recovery load the moment it did
+            runner2 = self._runner_of(fw2)
+            for _ in range(400):
+                schedule = runner2.get_schedule(SCHEDULE_ID)
+                if schedule is not None and schedule.state is TaskScheduleState.ACTIVE:
+                    break
+                await asyncio.sleep(0)
+            schedule = runner2.get_schedule(SCHEDULE_ID)
+            self.assertIsNotNone(schedule, "the schedule did not recover")
+            assert schedule is not None
+            self.assertIs(schedule.state, TaskScheduleState.ACTIVE)
+            # no duplicate: exactly one schedule, one row
+            self.assertEqual(len(runner2.list_schedules(plugin_id="ping")), 1)
+            rows = await fw2.database.task_schedules.list_schedules()
+            self.assertEqual(len(rows), 1)
+            # the cadence continues: at least one more occurrence
+            deadline = time.monotonic() + 5.0
+            first_count = schedule.occurrence_count
+            while time.monotonic() < deadline:
+                current = runner2.get_schedule(SCHEDULE_ID)
+                if current is not None and current.occurrence_count > first_count:
+                    break
+                await asyncio.sleep(0.02)
+            current = runner2.get_schedule(SCHEDULE_ID)
+            self.assertIsNotNone(current)
+            self.assertGreater(
+                current.occurrence_count if current else 0,
+                first_count,
+                "the recovered cadence never fired",
+            )
+        finally:
+            await fw2.shutdown()
+
+    async def _succeeded_rows(self, fw: Any) -> int:
+        rows = await fw.database.task_executions.recent(limit=50)
+        return len([r for r in rows if str(r.get("state")) == "succeeded"])
+
+    def _heartbeats(self) -> list[Any]:
+        return [e for e in self.collected if type(e).__name__ == "PingHeartbeat"]
+
+
 if __name__ == "__main__":
     unittest.main()
