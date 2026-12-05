@@ -91,6 +91,19 @@ class TaskExecutionPolicy:
     #: account-specific execution gets its own validated context)
     requires_account: bool = True
 
+    #: skip the runner-owned bounds (global, per-plugin, per-account)
+    #: entirely — the policy scope's own ``max_concurrency`` remains.
+    #: Reserved for the framework's wire lane (the stage-6 handover):
+    #: wire executions are the CONTINUATION of work already admitted
+    #: and paced by the outbound pipeline (the limiter is the send
+    #: authority — the pacing invariant), so counting them against the
+    #: runner's caps would both throttle the outbound envelope the
+    #: lane model never had and deadlock a plugin task holding a
+    #: global slot while awaiting the send ack that needs one. Plugin
+    #: definitions leave it False: the runner's caps are exactly what
+    #: bounds plugin-declared work.
+    exempt_from_runner_bounds: bool = False
+
     def __post_init__(self) -> None:
         if self.max_concurrency is not None and int(self.max_concurrency) < 1:
             raise ValueError(f"max_concurrency must be >= 1 or None, got {self.max_concurrency!r}")
@@ -101,6 +114,10 @@ class TaskExecutionPolicy:
             )
         if self.timeout is not None and float(self.timeout) <= 0:
             raise ValueError(f"timeout must be > 0 seconds or None, got {self.timeout!r}")
+        if not isinstance(self.exempt_from_runner_bounds, bool):
+            raise ValueError(
+                f"exempt_from_runner_bounds must be a bool, got {self.exempt_from_runner_bounds!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)

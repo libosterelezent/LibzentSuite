@@ -1163,9 +1163,19 @@ class TaskRunner:
 
     def _runner_level_buckets(self, record: _Execution) -> list[_ScopeBucket]:
         """The runner-owned bounds: the plugin bound, the account
-        bound, and the global — fixed at construction, never stale."""
+        bound, and the global — fixed at construction, never stale.
+
+        ``exempt_from_runner_bounds`` skips all three: the framework's
+        wire lane (stage 6) declares it because its pacing authority
+        is the outbound limiter, not the runner's caps — and a wire
+        execution counted against the global bound would deadlock a
+        plugin task holding the last slot while awaiting the send ack
+        that needs it. The policy scope's own bound still applies.
+        """
         definition = record.definition
         assert definition is not None  # the caller checked
+        if definition.execution_policy.exempt_from_runner_bounds:
+            return []
         buckets: list[_ScopeBucket] = []
         if self._max_per_plugin is not None:
             bucket = self._plugin_buckets.get(definition.plugin_id)

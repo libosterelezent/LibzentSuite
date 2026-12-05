@@ -1509,6 +1509,53 @@ class TaskServicesWiringTests(unittest.IsolatedAsyncioTestCase):
         other_out = await asyncio.wait_for(runner.wait(other.execution_id), timeout=2.0)
         self.assertEqual(other_out.result, "w2")
 
+    async def test_exempt_wire_work_dispatches_beside_a_saturated_global_bound(self) -> None:
+        """The stage-6 deadlock guard: with max_running=1 and a plugin
+        task holding the only global slot, a wire-lane execution
+        (exempt_from_runner_bounds) still dispatches — the plugin task
+        awaiting its send ack cannot wedge the wire. A NON-exempt
+        definition parks behind the blocker, proving the cap still
+        binds plugin-declared work."""
+
+        async def blocker(ctx: TaskContext, payload: Any) -> Any:
+            await gate_evt.wait()
+            return "done"
+
+        async def wire(ctx: TaskContext, payload: Any) -> Any:
+            return "sent"
+
+        async def plain(ctx: TaskContext, payload: Any) -> Any:
+            return "plain"
+
+        gate_evt = asyncio.Event()
+        wire_policy = TaskExecutionPolicy(
+            concurrency_scope="wire",
+            max_concurrency=1,
+            requires_account=True,
+            exempt_from_runner_bounds=True,
+        )
+        self.registry.register(_definition(task_id="blocker", fn=blocker))
+        self.registry.register(_definition(task_id="wire_send", fn=wire, policy=wire_policy))
+        self.registry.register(_definition(task_id="plain", fn=plain))
+        runner = TaskRunner(self.registry, self.bus, max_running=1)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        held = await runner.submit("example_plugin", "blocker", account_id="alpha", payload={})
+        await asyncio.sleep(0.02)  # the blocker holds the only global slot
+        # the wire execution dispatches BESIDE the saturated bound
+        wire_sub = await runner.submit(
+            "example_plugin", "wire_send", account_id="alpha", payload={}
+        )
+        wire_out = await asyncio.wait_for(runner.wait(wire_sub.execution_id), timeout=2.0)
+        self.assertEqual(wire_out.state, TaskExecutionState.SUCCEEDED)
+        # non-exempt work still parks behind the global bound
+        plain_sub = await runner.submit("example_plugin", "plain", account_id="alpha", payload={})
+        await asyncio.sleep(0.02)
+        self.assertIs(runner.get_status(plain_sub.execution_id), TaskExecutionState.QUEUED)
+        gate_evt.set()
+        await asyncio.wait_for(runner.wait(held.execution_id), timeout=2.0)
+        plain_out = await asyncio.wait_for(runner.wait(plain_sub.execution_id), timeout=2.0)
+        self.assertEqual(plain_out.state, TaskExecutionState.SUCCEEDED)
+
 
 if __name__ == "__main__":
     unittest.main()
