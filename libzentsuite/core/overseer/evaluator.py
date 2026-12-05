@@ -378,8 +378,11 @@ class HealthEvaluator:
             # DB-boundary telemetry errors (the opt-in boundary probe)
             # merge into the pipeline counters: one health view of the
             # store from both instrumentation layers
-            requests = TELEMETRY.snapshot().get("requests", {})
-            stats["db_errors"] = int(requests.get("errors", 0) or 0)
+            # a dict named "requests" trips bandit's B113 heuristic
+            # (an HTTP call without a timeout) - it is the telemetry's
+            # request COUNTERS; the name now says so
+            request_stats = TELEMETRY.snapshot().get("requests", {})
+            stats["db_errors"] = int(request_stats.get("errors", 0) or 0)
             return assess_database(stats, self._baselines.get("database"))
         if component_id == "workspace_service":
             signals = await assess_workspace_signals(
