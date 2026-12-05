@@ -198,6 +198,8 @@ def _load_stack_modules() -> SimpleNamespace:
         from libzentsuite.core.plugin_manager import PluginManager
         from libzentsuite.core.plugin_state import PluginStateService
         from libzentsuite.core.rate_limit_manager import MIN_ACTION_INTERVAL, RateLimitManager
+        from libzentsuite.core.task_runtime.registry import TaskRegistry
+        from libzentsuite.core.task_runtime.runner import TaskRunner
         from libzentsuite.core.task_scheduler import TaskScheduler
         from libzentsuite.core.workspace.service import WorkspaceService
         from libzentsuite.database.db import Database
@@ -216,6 +218,8 @@ def _load_stack_modules() -> SimpleNamespace:
         PluginStateService=PluginStateService,
         RateLimitManager=RateLimitManager,
         WorkspaceService=WorkspaceService,
+        TaskRegistry=TaskRegistry,
+        TaskRunner=TaskRunner,
         TaskScheduler=TaskScheduler,
         Database=Database,
         floor=float(MIN_ACTION_INTERVAL),
@@ -405,6 +409,9 @@ class SimulationRunner:
             async def sender(task: Any) -> Any:
                 return await box["send"](task)
 
+            # STAGE 6 (the handover): the runner is the wire dispatch
+            # authority — the sim stack matches the production bootstrap
+            wire_runner = mods.TaskRunner(mods.TaskRegistry(), bus)
             scheduler = mods.TaskScheduler(
                 bus,
                 log_scheduler,
@@ -412,6 +419,7 @@ class SimulationRunner:
                 sender,
                 audit=audit,
                 history_repo=db.tasks,
+                task_runner=wire_runner,
             )
             # production parity: task ids continue after the archived ones
             # (one :memory: high-water read at boot — no timing impact)
@@ -684,6 +692,10 @@ class SimulationRunner:
                     await scheduler.stop(drain=True)
                 except Exception as exc:
                     failures.append(f"scheduler stop failed: {exc}")
+            # STAGE 6: the wire dispatch (the runner) retires after the
+            # admission facade — the production order
+            with contextlib.suppress(Exception):
+                await wire_runner.stop(timeout=5.0)
             # bounded (2s default); teardown must never hang here
             with contextlib.suppress(Exception):
                 await bus.drain()
