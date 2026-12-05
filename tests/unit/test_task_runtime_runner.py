@@ -1198,9 +1198,26 @@ class PersistenceWiringTests(RunnerTestCase):
             self.created: list[dict[str, Any]] = []
             self.commands: list[Any] = []
             self.fail_create = fail_create
-            self.healthy = True
+            self._healthy = True
+            self._recovered = asyncio.Event()
+            self._recovered.set()  # healthy by construction
             self.stopped = False
             self.flushed = False
+
+        @property
+        def healthy(self) -> bool:
+            return self._healthy
+
+        @healthy.setter
+        def healthy(self, value: bool) -> None:
+            self._healthy = value
+            if value:
+                self._recovered.set()
+            else:
+                self._recovered.clear()
+
+        async def wait_recovered(self) -> None:
+            await self._recovered.wait()
 
         async def create(self, entry: dict[str, Any]) -> None:
             if self.fail_create is not None:
@@ -1262,6 +1279,22 @@ class PersistenceWiringTests(RunnerTestCase):
         submission = await runner.submit("example_plugin", "collect_data", account_id="a")
         self.assertIs(submission.status, TaskExecutionState.REJECTED)
         self.assertEqual(len(persistence.created), 1)  # the second never reached create
+
+    async def test_the_dispatch_pause_parks_until_the_writer_recovers(self) -> None:
+        """10.3's dispatch pause, event-driven: an accepted-but-undispatched
+        entry parks while the writer is fail-closed and dispatches the
+        moment the latch clears — no poll, no spin, no lost entry."""
+        persistence = self.FakePersistence()
+        self.registry.register(_definition())
+        runner = TaskRunner(self.registry, self.bus, persistence=persistence)
+        self.runner = runner
+        submission = await runner.submit("example_plugin", "collect_data", account_id="a")
+        persistence.healthy = False  # same tick: nothing has dispatched yet
+        await asyncio.sleep(0.05)
+        self.assertIs(runner.get_status(submission.execution_id), TaskExecutionState.QUEUED)
+        persistence.healthy = True  # the recovery wake
+        outcome = await asyncio.wait_for(runner.wait(submission.execution_id), timeout=2.0)
+        self.assertIs(outcome.state, TaskExecutionState.SUCCEEDED)
 
     async def test_stop_drains_the_writer(self) -> None:
         persistence = self.FakePersistence()

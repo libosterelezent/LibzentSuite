@@ -120,6 +120,16 @@ class TaskExecutionPersistence(Protocol):
         """False once the queue has overflowed (the fail-closed latch)."""
         ...
 
+    async def wait_recovered(self) -> None:
+        """Await the fail-closed latch clearing (10.3's dispatch pause).
+
+        Returns immediately when the writer is healthy; parks on the
+        recovery wake otherwise — the runner's dispatch worker calls
+        this instead of polling, so the pause costs nothing while it
+        holds and reacts the instant the hysteresis clears.
+        """
+        ...
+
     async def start(self) -> None:
         """Spawn the drain worker; idempotent."""
         ...
@@ -200,6 +210,11 @@ class TaskExecutionWriter:
         self._worker: asyncio.Task[None] | None = None
         self._closed = False
         self._overflowed = False
+        #: the recovery wake: set while healthy, cleared when the latch
+        #: trips, set again when the hysteresis clears — the runner's
+        #: dispatch worker parks on it (10.3), never polls it
+        self._recovered = asyncio.Event()
+        self._recovered.set()
         self._wake_sent = False
         self._dropped_commands = 0
 
@@ -229,6 +244,7 @@ class TaskExecutionWriter:
             self._queue.put_nowait(command)
         except asyncio.QueueFull:
             self._overflowed = True
+            self._recovered.clear()  # park the dispatch pause (10.3)
             LOG.critical(
                 "task persistence writer queue is full (%d commands);"
                 " failing closed until drained below %d",
@@ -279,6 +295,12 @@ class TaskExecutionWriter:
         cancelled mid-write) — the visible cost of never stalling the
         drain on a bad row."""
         return self._dropped_commands
+
+    async def wait_recovered(self) -> None:
+        """The recovery wake (10.3): parks until the hysteresis latch
+        clears — the dispatch worker's pause, event-driven, never a
+        poll. Returns immediately when healthy."""
+        await self._recovered.wait()
 
     async def start(self) -> None:
         """Spawn the single drain worker; idempotent (the runner's
@@ -380,6 +402,7 @@ class TaskExecutionWriter:
         it clears strictly below half, not at it."""
         if self._overflowed and self._queue.qsize() < self._recovery_depth:
             self._overflowed = False
+            self._recovered.set()  # wake the parked dispatch pause
             LOG.info(
                 "task persistence writer drained below %d commands; accepting again",
                 self._recovery_depth,

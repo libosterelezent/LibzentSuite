@@ -40,8 +40,26 @@ class FakePersistence:
 
     def __init__(self, *, healthy: bool = True, queue_depth: int = 0) -> None:
         self.created: list[dict[str, Any]] = []
-        self.healthy = healthy
+        self._healthy = healthy
+        self._recovered = asyncio.Event()
+        if healthy:
+            self._recovered.set()
         self.queue_depth = queue_depth
+
+    @property
+    def healthy(self) -> bool:
+        return self._healthy
+
+    @healthy.setter
+    def healthy(self, value: bool) -> None:
+        self._healthy = value
+        if value:
+            self._recovered.set()
+        else:
+            self._recovered.clear()
+
+    async def wait_recovered(self) -> None:
+        await self._recovered.wait()
 
     async def create(self, entry: dict[str, Any]) -> None:
         self.created.append(entry)

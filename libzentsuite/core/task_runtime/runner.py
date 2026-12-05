@@ -901,13 +901,12 @@ class TaskRunner:
             # fail-closed dispatch pause (10.3): an unhealthy writer
             # means transitions are being dropped — new dispatch would
             # produce untracked executions. The entry returns to the
-            # queue and the worker yields briefly; the poll exists ONLY
-            # on this exceptional path (never the hot one — 15.1 holds)
-            # and retires for an event if the writer ever grows a
-            # recovery wake (a protocol change - its fakes must grow
-            # with it; deliberately not this wave)
+            # queue and the worker parks on the writer's recovery wake —
+            # the poll retired for the event (15.1's no-busy-wait holds
+            # on the exceptional path too; the wake fires the instant
+            # the hysteresis clears)
             self._queue.put_nowait(entry)
-            await asyncio.sleep(0.05)
+            await self._persistence.wait_recovered()
             return
         definition = record.definition
         if definition is None:  # unreachable: only accepted records enqueue
