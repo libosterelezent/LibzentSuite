@@ -52,6 +52,11 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # the property tests (Hypothesis) run DETERMINISTICALLY on the
+    # runner: the ci profile derandomizes examples and lifts the
+    # per-example deadline (tests/conftest.py)
+    env:
+      HYPOTHESIS_PROFILE: ci
     # every step below is bash: a Windows runner defaults to pwsh, where
     # $(...), && and [ ] all fail. `bash` there is the Git for Windows
     # shell the local gate was validated in.

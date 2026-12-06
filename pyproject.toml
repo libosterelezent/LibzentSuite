@@ -114,6 +114,9 @@ dev = [
     # undeclared before, so the committed hook config never ran
     "pre-commit>=4.0",
     "psutil>=7.2.2",
+    # property-based tests (tests/unit/test_property_*.py; the ci
+    # profile derandomizes them on the runner)
+    "hypothesis>=6.170",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-cov>=6.0.0",
