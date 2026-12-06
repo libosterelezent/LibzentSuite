@@ -20,9 +20,12 @@ The full phase map (this wave):
   (events.py) and the task_executions repository (migration v19,
   database/repositories/task_executions.py)
 
-The wiring into the bootstrap, the Overseer registration (the eighth
-component), and the services facade (ctx.services.tasks) are the next
-wave — this package is the complete, tested, standalone subsystem.
+The wiring is landed, not pending: the bootstrap constructs the ONE
+runner and stops it last (the stage-6 handover: the scheduler's wire
+dispatch runs through it), the Overseer binds it as its eighth
+component, and plugins submit through the ``ctx.tasks`` facade
+(plugin_api.RunnerTaskFacade) — the package itself stays standalone:
+nothing here imports the bootstrap or the interfaces.
 """
 
 from .context import CancellationToken, TaskCancelledError, TaskContext

@@ -16,8 +16,8 @@ like the services pair-keying:
   forward); a reference NEWER than the registry is a version
   mismatch the caller must surface, never a silent substitution.
 
-Registration reaches plugins through the services facade
-(``ctx.services.tasks``, phase D); this registry is the core-side
+Registration reaches plugins through the ``ctx.tasks`` facade
+(``plugin_api.RunnerTaskFacade``); this registry is the core-side
 owner the facade delegates to.
 """
 
