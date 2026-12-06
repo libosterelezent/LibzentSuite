@@ -8,6 +8,7 @@ fast — assertions land on counts and states, never on timing.
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -217,7 +218,14 @@ class ScheduleLifecycleTests(SchedulerTestCase):
         await asyncio.sleep(0.15)
         self.assertEqual(len(calls), paused_count)  # paused: no dispatch
         runner.resume_schedule(submission.schedule_id or "")
-        await asyncio.sleep(0.06)
+        # resumed dispatch, polled to a bound: a fixed 0.06s wall-clock
+        # window flakes on a loaded debug-mode loop (the occurrence's
+        # timer + dispatch latency is loop-speed dependent - the
+        # property under test is "resumed means more calls", not "within
+        # 60 milliseconds")
+        deadline = time.monotonic() + 2.0
+        while len(calls) == paused_count and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
         self.assertGreater(len(calls), paused_count)  # resumed
 
     async def test_the_failure_policy_pauses_on_failure(self) -> None:
