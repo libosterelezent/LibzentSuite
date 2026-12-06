@@ -210,4 +210,3 @@ A discovered plugin runs on an account only via a DIRECT assignment
 (previewed, then applied by copy with provenance) ship reusable
 settings bundles. Test offline with the simulator
 (``python3 main.py --sim-list``).
-
