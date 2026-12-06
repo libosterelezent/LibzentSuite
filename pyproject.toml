@@ -98,6 +98,9 @@ include = [
 # runtime lock; NOT runtime dependencies.
 dev = [
     "bandit>=1.9.4",
+    # workflow security audit (the security.yml zizmor leg) and the
+    # import-graph contracts (pyproject [tool.importlinter])
+    "import-linter>=2.17",
     # the --aiomonitor debug flag's console (localhost-bound, off by
     # default): an operator debug tool, never a runtime requirement.
     # attach() gates on the SO_REUSEPORT capability (monitor.py) —
@@ -119,6 +122,9 @@ dev = [
     "pytest-xdist>=3.8.0",
     "pyyaml>=6.0.4",
     "ruff==0.17.2",
+    # the workflow security auditor (the security.yml zizmor leg;
+    # the actions-lock scheme documents why ref-pinning is accepted)
+    "zizmor>=1.33",
 ]
 
 docs = [
@@ -236,3 +242,56 @@ typeCheckingMode = "basic"
 # flet is the optional [ui] extra — absent from the dev environment,
 # same per-module exception mypy had
 reportMissingImports = false
+
+[tool.importlinter]
+# Import contracts from docs/architecture/boundaries.rst (the rows
+# that still hold) — run with `uv run --frozen lint-imports`. The
+# composition-root and facade exceptions are the documented design;
+# known live violations are deliberate: they are reported, not
+# suppressed (the boundaries doc needs an owner decision).
+root_packages = ["libzentsuite"]
+include_external_packages = false
+# the boundaries doc forbids RUNTIME adapter imports; TYPE_CHECKING
+# imports (the DTO types) are runtime-free and sanctioned
+include_type_checking_imports = false
+
+[[tool.importlinter.contracts]]
+name = "Core machines never import the adapters"
+type = "forbidden"
+source_modules = ["libzentsuite.core"]
+forbidden_modules = ["libzentsuite.adapters"]
+# bootstrap is the composition root: it wires the adapters by design
+# (lazy function-level imports); TYPE_CHECKING imports do not count
+ignore_imports = [
+    "libzentsuite.core.bootstrap -> libzentsuite.adapters.model",
+    "libzentsuite.core.bootstrap -> libzentsuite.adapters.discord",
+    "libzentsuite.core.bootstrap -> libzentsuite.adapters.simulator",
+]
+
+[[tool.importlinter.contracts]]
+name = "Interfaces go through the ControlAPI facade"
+type = "forbidden"
+source_modules = ["libzentsuite.interfaces"]
+forbidden_modules = ["libzentsuite.core"]
+ignore_imports = [
+    "libzentsuite.interfaces.api.app -> libzentsuite.core.api",
+    "libzentsuite.interfaces.cli.repl -> libzentsuite.core.errors",
+]
+
+[[tool.importlinter.contracts]]
+name = "The database layer is a leaf (core.errors only)"
+type = "forbidden"
+source_modules = ["libzentsuite.database"]
+forbidden_modules = [
+    "libzentsuite.core.account_manager",
+    "libzentsuite.core.api",
+    "libzentsuite.core.bootstrap",
+    "libzentsuite.core.event_bus",
+    "libzentsuite.core.logging_service",
+    "libzentsuite.core.overseer",
+    "libzentsuite.core.plugin_manager",
+    "libzentsuite.core.rate_limit_manager",
+    "libzentsuite.core.settings_manager",
+    "libzentsuite.core.task_scheduler",
+    "libzentsuite.core.workspace",
+]

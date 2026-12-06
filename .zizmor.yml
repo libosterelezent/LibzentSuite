@@ -1,0 +1,11 @@
+# zizmor configuration — the workflow security audit (the security.yml
+# leg runs `uv run --frozen zizmor .`). Findings are fixed where the
+# fix is safe; the disabled audit below carries its justification in
+# this comment (the field itself is boolean).
+rules:
+  self-repository:
+    # health.yml's reusable self-call uses GitHub's documented LOCAL
+    # form (./.github/workflows/...): an explicit owner/repo@ref couples
+    # the workflow to the repository name and pins a ref where the
+    # caller's own ref is the correct semantics.
+    disable: true
