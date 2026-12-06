@@ -17,6 +17,21 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
+- The observability surface: an OpenTelemetry export (the ``[otel]`` extra
+  arms it, ``LZ_OTEL_EXPORT`` gates it — off by default; an observable
+  component-health gauge and correlation-id-tagged transition records,
+  built through a hard attribute allow-list so account identifiers,
+  message content, and credentials never ride; smoke-verified against
+  the real SDK in console mode), the ``--aiomonitor`` debug console
+  (opt-in, localhost-only, capability-gated: aiomonitor 0.7 deadlocks
+  at attach without SO_REUSEPORT, so the probe turns that into a
+  reported no-op), a docs dependency group + a warnings-as-errors
+  Sphinx CI leg, and an operations guide (py-spy and memray profiling
+  — memray carries the explicit non-Windows marker — the console, the
+  export, and read-only Datasette exploration on a credentials-dropped
+  database copy). The docs build is clean after repairing 34 pre-fold
+  autodoc paths, an orphaned plans toctree, the dead design section,
+  and six RST-defective docstrings.
 - The commit gate runs at last: pre-commit joins the dev group (the
   committed `.pre-commit-config.yaml` never had its tool — nothing
   installed a hook, so the gate never ran) and its ruff lint+format
@@ -252,6 +267,13 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The entrypoint references healed: 20 live docs, docstring, and
+  ``.env.example`` references still named ``main.py`` (folded into
+  ``libzentsuite/__main__.py`` with the package wave) — including the
+  live-debugging toolkit's subprocess call, which exec'd the dead
+  file path. The README's layout tree shows the folded package now,
+  and bench_hot's docstring stopped describing the retired
+  dashboard's serializer.
 - The API token gate fails closed: a missing configuration no longer
   serves every route unauthenticated, the compare is timing-safe
   (secrets.compare_digest), and /api/ws authenticates on the
