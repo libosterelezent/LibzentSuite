@@ -1,0 +1,242 @@
+"""OpenTelemetry export — the Overseer's observability bridge (opt-in).
+
+Two gates keep it inert: the ``[otel]`` extra (the SDK imports happen
+only after the gate opens — without the extra, the bridge reports the
+fix and the stack runs untouched) and ``LZ_OTEL_EXPORT`` (``off`` by
+default; ``console`` for debug records on stderr, ``otlp`` for the
+OTLP/HTTP exporter reading the standard ``OTEL_EXPORTER_OTLP_*``
+endpoint variables).
+
+What exports is deliberately narrow: component health (an observable
+gauge per registered component) and health-transition log records
+carrying the correlation id.
+
+THE RED LINE: the event-to-record conversion goes through one
+allow-list, built field by field — component_id, from_state,
+to_state, and the correlation id when set. Nothing else enters:
+``reason`` (free-form adapter prose that may name accounts) is
+dropped, the bridge subscribes to ComponentHealthChanged ONLY (no
+message-content event is ever an input), and no credential surface is
+imported. Pinned by tests: a synthetic event carrying account-shaped
+extra fields must produce exactly the allow-listed attributes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import time
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from opentelemetry.metrics import Observation
+
+    from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
+    from libzentsuite.core.overseer.service import Overseer
+
+__all__ = [
+    "ALLOWED_ATTRIBUTES",
+    "OTEL_EXPORT_ENV",
+    "OverseerOtelBridge",
+    "build_bridge",
+    "export_mode",
+    "record_attributes",
+]
+
+#: the env knob: ``off`` (default) | ``console`` | ``otlp``
+OTEL_EXPORT_ENV = "LZ_OTEL_EXPORT"
+
+#: every attribute an exported record may carry — the red line
+ALLOWED_ATTRIBUTES = frozenset({"component_id", "from_state", "to_state", "correlation_id"})
+
+#: the export modes, as accepted by :func:`export_mode`
+_MODES = frozenset({"off", "console", "otlp"})
+
+#: HealthState severity -> OTel severity number (the log signal)
+_SEVERITY = {
+    0: "INFO",
+    1: "WARN",
+    2: "ERROR",
+    3: "FATAL",
+}
+
+
+def export_mode(env: Mapping[str, str] | None = None) -> str:
+    """``LZ_OTEL_EXPORT`` resolved to a known mode; unknown -> off."""
+    raw = (os.environ if env is None else env).get(OTEL_EXPORT_ENV, "off")
+    mode = raw.strip().lower()
+    return mode if mode in _MODES else "off"
+
+
+def record_attributes(event: Any) -> dict[str, str]:
+    """The allow-listed view of one health-transition event.
+
+    Built field by field — never by iterating the event — so nothing
+    outside :data:`ALLOWED_ATTRIBUTES` can reach a record. The
+    correlation id rides only when set (the Event base defaults it to
+    the empty string).
+    """
+    attributes = {
+        "component_id": str(getattr(event, "component_id", "") or ""),
+        "from_state": str(getattr(event, "from_state", "") or ""),
+        "to_state": str(getattr(event, "to_state", "") or ""),
+    }
+    correlation_id = str(getattr(event, "correlation_id", "") or "")
+    if correlation_id:
+        attributes["correlation_id"] = correlation_id
+    return attributes
+
+
+def build_bridge(
+    overseer: Overseer,
+    bus: EventBus,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> OverseerOtelBridge | None:
+    """The composition root's gate: ``None`` unless a real mode is on.
+
+    The availability probe imports the SDK the mode needs — the OFF
+    path (the default) imports nothing at all.
+    """
+    mode = export_mode(env)
+    if mode == "off":
+        return None
+    import importlib.util
+
+    modules = (
+        "opentelemetry.sdk.logs",
+        "opentelemetry.sdk.metrics",
+    )
+    if mode == "otlp":
+        modules += (
+            "opentelemetry.exporter.otlp.proto.http.log_exporter",
+            "opentelemetry.exporter.otlp.proto.http.metric_exporter",
+        )
+    try:
+        # find_spec: availability without importing (a missing parent
+        # raises, a missing leaf returns None — both land here)
+        for module in modules:
+            if importlib.util.find_spec(module) is None:
+                raise ImportError(module)
+    except ImportError:
+        print(
+            "warning: LZ_OTEL_EXPORT is set but the [otel] extra is not "
+            "installed (uv sync --extra otel); exporting stays off",
+            file=sys.stderr,
+        )
+        return None
+    return OverseerOtelBridge(overseer, bus, mode=mode)
+
+
+class OverseerOtelBridge:
+    """The wired bridge: bus subscription in, gauge + log records out."""
+
+    def __init__(self, overseer: Overseer, bus: EventBus, *, mode: str) -> None:
+        self._overseer = overseer
+        self._bus = bus
+        self._mode = mode
+        self._unsubscribe: Callable[[], None] | None = None
+        self._logger_provider: Any = None
+        self._meter_provider: Any = None
+        self._logger: Any = None
+
+    async def start(self) -> None:
+        """Set up the providers and subscribe (the SDK imports happen here)."""
+        from libzentsuite.core.overseer.states import HEALTH_SEVERITY, HealthState
+
+        log_exporter = self._log_exporter()
+        metric_reader = self._metric_reader()
+
+        from opentelemetry.logs import set_logger_provider
+        from opentelemetry.sdk.logs import LoggerProvider
+        from opentelemetry.sdk.logs.export import SimpleLogRecordProcessor
+        from opentelemetry.sdk.metrics import MeterProvider
+
+        self._logger_provider = LoggerProvider(shutdown_on_exit=False)
+        self._logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
+        set_logger_provider(self._logger_provider)
+        self._meter_provider = MeterProvider(metric_readers=[metric_reader])
+
+        from opentelemetry.logs import get_logger
+
+        self._logger = get_logger("libzentsuite.overseer")
+        meter = self._meter_provider.get_meter("libzentsuite.overseer")
+
+        def gauge_observations(options: object) -> list[Observation]:
+            from opentelemetry.metrics import Observation
+
+            return [
+                Observation(
+                    float(HEALTH_SEVERITY.get(HealthState(status.health), 0)),
+                    {
+                        "component_id": status.component_id,
+                        "state": str(status.health),
+                        "kind": status.kind,
+                    },
+                )
+                for status in self._overseer.registry.statuses()
+            ]
+
+        meter.create_observable_gauge(
+            "libzentsuite_overseer_component_health",
+            callbacks=[gauge_observations],
+            description="Per-component health severity (0 healthy .. 3 failed)",
+            unit="{severity}",
+        )
+        from libzentsuite.core.event_bus import ComponentHealthChanged
+
+        self._unsubscribe = self._bus.subscribe(ComponentHealthChanged, self._on_health_changed)
+
+    async def aclose(self) -> None:
+        """Detach, then flush (shutdown blocks — it runs off the loop)."""
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+            self._unsubscribe = None
+        if self._logger_provider is not None:
+            await asyncio.to_thread(self._logger_provider.shutdown)
+            self._logger_provider = None
+        if self._meter_provider is not None:
+            await asyncio.to_thread(self._meter_provider.shutdown)
+            self._meter_provider = None
+
+    def _on_health_changed(self, event: ComponentHealthChanged) -> None:
+        """One transition -> one allow-listed log record."""
+        from libzentsuite.core.overseer.states import HEALTH_SEVERITY, HealthState
+
+        attributes = record_attributes(event)
+        severity = _SEVERITY.get(HEALTH_SEVERITY.get(HealthState(event.to_state), 0), "INFO")
+        if self._logger is None:  # pragma: no cover - defensive, pre-start
+            return
+        self._logger.emit(
+            timestamp=time.time_ns(),
+            severity_text=severity,
+            body=f"component health {attributes['from_state']} -> {attributes['to_state']}",
+            attributes=attributes,
+        )
+
+    def _log_exporter(self) -> Any:
+        if self._mode == "console":
+            from opentelemetry.sdk.logs.export import ConsoleLogRecordExporter
+
+            return ConsoleLogRecordExporter()
+        from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+
+        return OTLPLogExporter()
+
+    def _metric_reader(self) -> Any:
+        if self._mode == "console":
+            from opentelemetry.sdk.metrics.export import (
+                ConsoleMetricExporter,
+                PeriodicExportingMetricReader,
+            )
+
+            return PeriodicExportingMetricReader(ConsoleMetricExporter())
+        from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
+            OTLPMetricExporter,
+        )
+        from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+
+        return PeriodicExportingMetricReader(OTLPMetricExporter())

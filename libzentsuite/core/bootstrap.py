@@ -817,6 +817,15 @@ async def _assemble(
     overseer = Overseer(database, bus)
     await overseer.start_persistence()
     cleanups.append(("overseer", overseer.aclose))
+    # the OTel bridge (opt-in: the [otel] extra + LZ_OTEL_EXPORT) —
+    # the off default imports nothing; a missing extra degrades to a
+    # reported no-op (the bridge's own gates)
+    from .overseer.otel import build_bridge
+
+    otel_bridge = build_bridge(overseer, bus)
+    if otel_bridge is not None:
+        await otel_bridge.start()
+        cleanups.append(("otel bridge", otel_bridge.aclose))
     overseer.bind("bus", bus)
     overseer.bind("database", overseer.telemetry)
 
