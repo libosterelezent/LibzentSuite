@@ -17,10 +17,16 @@ always share a worker — two classes from the same module may not):
    scripts/run_tests.sh                 # the locked environment, serial
    scripts/run_tests.sh -n auto         # parallel
    scripts/preflight.sh                 # ruff + pyright (seconds; the runner does the suite)
+   uv run --frozen pre-commit install   # once per clone: the commit-time gate
    python3 -m libzentsuite --sim export_basic   # one scenario, end to end
 
 The two shell scripts are bash: on Windows run them from Git Bash (they come
 with Git for Windows).
+
+The commit gate (pre-commit) blocks secrets, whitespace drift, and
+lint regressions at ``git commit`` time. Enable it once per clone
+with ``uv run --frozen pre-commit install``; its ruff hooks carry
+the same production-tree scope the CI ruff legs scan.
 
 One suite, every platform
 -------------------------

@@ -72,6 +72,10 @@ committed at the repo root); `requirements.txt` is a generated
 pip-compatible export of it — regenerate with `uv export`, never hand-edit.
 Development and CI tooling (ruff, pyright, pytest + xdist) lives in the `dev`
 dependency group, which `uv sync --frozen` installs.
+The commit gate is pre-commit — whitespace hygiene, secret blocking
+(gitleaks + a private-key probe), and ruff lint+format scoped to the
+production tree (`libzentsuite scripts plugins`, mirroring CI). Enable
+it once per clone: `uv run --frozen pre-commit install`.
 
 
 > **Platforms** — the project is platform-independent: no platform-only modules, and one suite that runs green on every OS. CI runs it on Windows

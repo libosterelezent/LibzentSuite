@@ -17,6 +17,15 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
+- The commit gate runs at last: pre-commit joins the dev group (the
+  committed `.pre-commit-config.yaml` never had its tool — nothing
+  installed a hook, so the gate never ran) and its ruff lint+format
+  hooks carry the exact CI scan scope (`libzentsuite scripts plugins`
+  — tests are deliberately not format-clean, and an unscoped hook
+  would reformat whole test files instead of the lines their authors
+  touched). Whitespace hygiene, yaml/toml/merge-conflict checks,
+  gitleaks, and a new detect-private-key hook complete the gate; the
+  first all-files pass landed final newlines on five committed files.
 - The Overseer — the suite's monitoring infrastructure
   (`docs/plans/overseer-future-planned-lifecycle-upgrade.md`, phase 1-4
   landed; task execution and chain execution remain explicit
@@ -238,6 +247,11 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The local gate sees the whole production tree: the preflight ruff
+  and pyright legs and the `[tool.pyright]` include carried only
+  `libzentsuite/` while CI scans `libzentsuite scripts plugins` — an
+  edit under `scripts/` or `plugins/` could pass the local gate and
+  fail the runner. The gate, the include, and CI now share one scope.
 - The workspace reconciler now stops on `Framework.shutdown()`. Its
   slot in the ordered teardown list carried a comment but never the
   step — the 30 s loop (outbox sweeps, deletion resumption, interrupted
