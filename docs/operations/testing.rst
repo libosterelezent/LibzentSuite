@@ -34,8 +34,10 @@ One suite, every platform
 The suite is platform-independent. A test that depends on an OS capability
 — POSIX permission bits, symlink creation — probes for that capability and
 skips with the reason where it is missing, so the same suite is green on
-Linux and on native Windows. CI runs it on Windows (the owner's
-platform) on 3.13; the preflight (ruff + pyright) runs locally in seconds, and the CI runner validates the suite.
+Linux and on native Windows. CI runs it on both platforms — Windows
+(the owner's platform, the leg the ruleset waits on) and Linux — on
+3.13; the preflight (ruff + pyright) runs locally in seconds, and the CI
+runner validates the suite.
 The probes live in ``tests/unit/helpers.py``
 (``can_symlink``, ``enforces_file_modes``) and test the capability rather
 than the platform's name: they skip exactly where the OS cannot do the

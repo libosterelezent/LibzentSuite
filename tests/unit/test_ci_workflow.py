@@ -6,7 +6,8 @@ The CI workflow's contracts that nothing online enforces.
 * the check name. master's ruleset requires it BY NAME
   (``unittest (3.13)``): a renamed leg never reports, and every pull
   request to master then waits on a check that does not exist.
-* the leg runs on Windows, the owner's platform, under bash.
+* the required (Windows) leg runs on the owner's platform under bash; the
+  Linux leg carries the platform proof, distinct by label.
 * one step per name, and no bare ``python3``. A duplicated step ran pyright
   twice per leg, and ``python3`` is whichever interpreter the runner has.
 
@@ -122,13 +123,17 @@ class TestWorkflowMatrix(unittest.TestCase):
     def test_leg_names_are_unique(self) -> None:
         self.assertEqual(sorted(self.names), sorted(set(self.names)))
 
-    def test_legs_are_exactly_the_required_contexts(self) -> None:
-        self.assertEqual(
-            sorted(self.names),
-            sorted(RULESET_CONTEXTS),
-            "master's ruleset requires this context by name: a renamed "
-            "leg never reports and every PR to master then blocks",
-        )
+    def test_every_required_context_exists_by_name(self) -> None:
+        # containment, not exclusivity: the Windows leg carries the
+        # ruleset-required name LITERALLY; other legs (the Linux matrix
+        # entry) must not displace it — a renamed required leg never
+        # reports and every PR to master then blocks
+        for context in RULESET_CONTEXTS:
+            self.assertIn(
+                context,
+                self.names,
+                f"master's ruleset requires {context!r} by name",
+            )
 
     def test_the_leg_runs_ci_python(self) -> None:
         self.assertEqual(
@@ -136,10 +141,13 @@ class TestWorkflowMatrix(unittest.TestCase):
             {CI_PYTHON},
         )
 
-    def test_the_leg_runs_on_windows(self) -> None:
+    def test_the_required_leg_runs_on_windows(self) -> None:
+        # the owner's platform coverage rides the REQUIRED leg (the one
+        # the ruleset waits on); other legs may run anywhere
+        required = [leg for leg, name in zip(self.legs, self.names) if name in RULESET_CONTEXTS]
         self.assertTrue(
-            all(leg["os"].startswith("windows") for leg in self.legs),
-            f"leg on windows, saw: {[leg['os'] for leg in self.legs]}",
+            required and all(leg["os"].startswith("windows") for leg in required),
+            f"the required leg on windows, saw: {[leg['os'] for leg in required]}",
         )
 
     def test_legs_match_the_live_ruleset(self) -> None:

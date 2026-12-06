@@ -79,7 +79,7 @@ it once per clone: `uv run --frozen pre-commit install`.
 
 
 > **Platforms** — the project is platform-independent: no platform-only modules, and one suite that runs green on every OS. CI runs it on Windows
-> (3.13) under bash; the preflight (`scripts/preflight.sh`, ruff + pyright) runs locally in seconds. Seven capability-bound
+> (3.13, the leg the branch ruleset waits on) and Linux under bash; the preflight (`scripts/preflight.sh`, ruff + pyright) runs locally in seconds. Seven capability-bound
 > tests skip with their reason (POSIX permission bits, symlinks without
 > Developer Mode). The commands below write `python3` for an ACTIVATED
 > project environment — `uv sync` installs it but does not activate it,

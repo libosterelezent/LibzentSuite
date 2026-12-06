@@ -36,10 +36,11 @@ jobs:
           uv build
           ls -1 dist/
 
-  # The job name is load-bearing. master's ruleset requires the context
-  # BY NAME ("unittest (3.13)"): the leg carries its name LITERALLY in
-  # the matrix — no expression logic between the matrix and the name a
-  # ruleset depends on.
+  # The WINDOWS leg's name is load-bearing. master's ruleset requires
+  # the context BY NAME ("unittest (3.13)"): that leg carries its name
+  # LITERALLY in the matrix — no expression logic between the matrix
+  # and the name a ruleset depends on. The Linux leg carries a distinct
+  # label (the suite runs green on both platforms; names stay unique).
   unittest:
     name: unittest (${{ matrix.python-version }}${{ matrix.label }})
     strategy:
@@ -47,6 +48,7 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, python-version: "3.13", label: "" }
+          - { os: ubuntu-latest, python-version: "3.13", label: " linux" }
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
