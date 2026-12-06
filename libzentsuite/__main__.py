@@ -81,8 +81,10 @@ async def run_app(args: argparse.Namespace, argv: list[str]) -> int:
             "DEBUG MODE: libzent tree at DEBUG, discord at INFO, DB worker telemetry enabled"
         )
     # attach BEFORE build: a hanging boot is exactly what the console
-    # is for; a failed attach never blocks the boot (monitor.py contract)
-    monitor = attach_aiomonitor(getattr(args, "aiomonitor", False))
+    # is for; a failed attach never blocks the boot (monitor.py
+    # contract — the await is bounded, so a wedged attach cannot hold
+    # the app either)
+    monitor = await attach_aiomonitor(getattr(args, "aiomonitor", False))
     try:
         framework = await build(
             env_file=args.env,

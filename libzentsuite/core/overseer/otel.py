@@ -150,19 +150,27 @@ class OverseerOtelBridge:
         log_exporter = self._log_exporter()
         metric_reader = self._metric_reader()
 
-        from opentelemetry.logs import set_logger_provider
         from opentelemetry.sdk.logs import LoggerProvider
-        from opentelemetry.sdk.logs.export import SimpleLogRecordProcessor
+        from opentelemetry.sdk.logs.export import (
+            BatchLogRecordProcessor,
+            SimpleLogRecordProcessor,
+        )
         from opentelemetry.sdk.metrics import MeterProvider
 
+        # the otlp processor BATCHES off-thread: the bus invokes handlers on
+        # the event loop, and a Simple processor exports synchronously — a
+        # slow collector must never stall the loop (the console mode prints
+        # to stderr, fast enough to stay simple and immediate)
+        processor_cls = (
+            SimpleLogRecordProcessor if self._mode == "console" else BatchLogRecordProcessor
+        )
         self._logger_provider = LoggerProvider(shutdown_on_exit=False)
-        self._logger_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
-        set_logger_provider(self._logger_provider)
+        self._logger_provider.add_log_record_processor(processor_cls(log_exporter))
+        # the provider stays LOCAL (the SDK allows one global assignment
+        # per process; a second bridge would otherwise log into a stopped
+        # provider) — the logger comes from the provider itself
         self._meter_provider = MeterProvider(metric_readers=[metric_reader])
-
-        from opentelemetry.logs import get_logger
-
-        self._logger = get_logger("libzentsuite.overseer")
+        self._logger = self._logger_provider.get_logger("libzentsuite.overseer")
         meter = self._meter_provider.get_meter("libzentsuite.overseer")
 
         def gauge_observations(options: object) -> list[Observation]:
@@ -221,7 +229,7 @@ class OverseerOtelBridge:
         if self._mode == "console":
             from opentelemetry.sdk.logs.export import ConsoleLogRecordExporter
 
-            return ConsoleLogRecordExporter()
+            return ConsoleLogRecordExporter(out=sys.stderr)
         from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 
         return OTLPLogExporter()
@@ -233,7 +241,7 @@ class OverseerOtelBridge:
                 PeriodicExportingMetricReader,
             )
 
-            return PeriodicExportingMetricReader(ConsoleMetricExporter())
+            return PeriodicExportingMetricReader(ConsoleMetricExporter(out=sys.stderr))
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
             OTLPMetricExporter,
         )

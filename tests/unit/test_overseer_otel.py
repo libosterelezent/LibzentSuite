@@ -144,11 +144,13 @@ def _install_otel_stubs() -> dict[str, Any]:
         sys.modules[name] = module
         return module
 
+    logger_provider.get_logger = lambda name: _FakeLogger(emitted)
     _module("opentelemetry.sdk.logs", LoggerProvider=lambda **kw: logger_provider)
     _module(
         "opentelemetry.sdk.logs.export",
         SimpleLogRecordProcessor=lambda exporter: ("processor", exporter),
-        ConsoleLogRecordExporter=lambda: ("log exporter",),
+        BatchLogRecordProcessor=lambda exporter: ("processor", exporter),
+        ConsoleLogRecordExporter=lambda **kw: ("log exporter",),
     )
     _module(
         "opentelemetry.logs",
@@ -159,7 +161,7 @@ def _install_otel_stubs() -> dict[str, Any]:
     _module(
         "opentelemetry.sdk.metrics.export",
         PeriodicExportingMetricReader=lambda exporter: ("reader", exporter),
-        ConsoleMetricExporter=lambda: ("metric exporter",),
+        ConsoleMetricExporter=lambda **kw: ("metric exporter",),
     )
     _module("opentelemetry.metrics", Observation=_FakeObservation)
     return {
@@ -186,7 +188,11 @@ class BuildBridgeTests(unittest.TestCase):
             self.assertIsNone(build_bridge(fake, EventBus()))  # type: ignore[arg-type]
 
     def test_missing_extra_degrades_to_a_reported_no_op(self) -> None:
-        if importlib.util.find_spec("opentelemetry.sdk.logs") is not None:
+        try:
+            installed = importlib.util.find_spec("opentelemetry.sdk.logs") is not None
+        except ModuleNotFoundError:  # an absent parent raises before returning None
+            installed = False
+        if installed:
             self.skipTest("the [otel] extra is installed on this machine")
         fake = NS(registry=NS(statuses=lambda: ()))
         stderr = io.StringIO()

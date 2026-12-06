@@ -39,7 +39,8 @@ the test suite's probes follow):
 .. code-block:: bash
 
    uv tool install memray                        # once, on Linux/macOS
-   memray run -- python -m libzentsuite --bench log_burst --records 20000
+   memray run -o memray-log_burst.bin -m libzentsuite -- \\
+       --bench log_burst --records 20000
    memray flamegraph memray-log_burst.bin        # allocation flamegraph
 
 Remember the benchmark's own rule: baselines are per platform

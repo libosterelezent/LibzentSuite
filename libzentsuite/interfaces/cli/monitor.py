@@ -47,12 +47,17 @@ def reuse_port_supported() -> bool:
 MONITOR_HOST = "127.0.0.1"
 
 
-def attach_aiomonitor(enabled: bool) -> Any | None:
+async def attach_aiomonitor(enabled: bool, *, timeout_s: float = 5.0) -> Any | None:
     """Start the aiomonitor console on the running event loop.
 
     Returns the monitor handle for :func:`detach_aiomonitor`, or
-    ``None`` when the flag is off, the package is missing, or the
-    console cannot bind. Every ``None`` case lets the app continue.
+    ``None`` when the flag is off, the package is missing, the
+    SO_REUSEPORT capability is absent, or the console does not come up
+    within ``timeout_s``: aiomonitor 0.7 waits forever on a UI thread
+    that died before signaling readiness (a web-UI port another process
+    owns), and that background failure cannot surface as an exception —
+    the bounded wait is what keeps a hung attach from hanging the app.
+    Every ``None`` case lets the app continue.
     """
     if not enabled:
         return None
@@ -75,8 +80,11 @@ def attach_aiomonitor(enabled: bool) -> Any | None:
         return None
     loop = asyncio.get_running_loop()
     try:
-        return aiomonitor.start_monitor(loop, host=MONITOR_HOST)
-    except OSError as exc:
+        return await asyncio.wait_for(
+            asyncio.to_thread(aiomonitor.start_monitor, loop, host=MONITOR_HOST),
+            timeout=timeout_s,
+        )
+    except (TimeoutError, OSError) as exc:
         print(f"warning: --aiomonitor could not start: {exc}", file=sys.stderr)
         return None
 

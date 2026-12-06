@@ -1,5 +1,6 @@
 """The --aiomonitor flag's contract: opt-in, localhost-bound, cleanly
-torn down, inert when off, capability-gated (SO_REUSEPORT), and never
+torn down, inert when off, capability-gated (SO_REUSEPORT), bounded
+at attach (a wedged UI thread cannot hang the app), and never
 boot-blocking when missing."""
 
 from __future__ import annotations
@@ -8,6 +9,7 @@ import asyncio
 import contextlib
 import io
 import sys
+import threading
 import types
 import unittest
 from typing import Any
@@ -54,7 +56,7 @@ class AttachAiomonitorTests(unittest.TestCase):
 
     def test_off_by_default_attaches_nothing(self) -> None:
         async def scenario() -> None:
-            self.assertIsNone(attach_aiomonitor(False))
+            self.assertIsNone(await attach_aiomonitor(False))
             self.assertEqual(self.calls, [])
 
         asyncio.run(scenario())
@@ -62,7 +64,7 @@ class AttachAiomonitorTests(unittest.TestCase):
     def test_the_flag_binds_localhost_on_the_running_loop(self) -> None:
         async def scenario() -> tuple[Any, Any]:
             loop = asyncio.get_running_loop()
-            return attach_aiomonitor(True), loop
+            return await attach_aiomonitor(True), loop
 
         with mock.patch(f"{_MONITOR}.reuse_port_supported", return_value=True):
             monitor, loop = asyncio.run(scenario())
@@ -78,12 +80,34 @@ class AttachAiomonitorTests(unittest.TestCase):
 
         async def scenario() -> Any:
             with contextlib.redirect_stderr(stderr):
-                return attach_aiomonitor(True)
+                return await attach_aiomonitor(True)
 
         with mock.patch(f"{_MONITOR}.reuse_port_supported", return_value=False):
             self.assertIsNone(asyncio.run(scenario()))
         self.assertIn("SO_REUSEPORT", stderr.getvalue())
         self.assertEqual(self.calls, [])
+
+    def test_a_wedged_attach_is_bounded_not_hanging(self) -> None:
+        # the web-UI thread can die before signaling readiness (a port
+        # another process owns) — start_monitor then blocks forever; the
+        # bounded wait must turn that into a reported no-op
+        release = threading.Event()
+
+        def start_monitor(loop: Any, *, host: str = "127.0.0.1", **kwargs: Any) -> Any:
+            release.wait(timeout=10)  # a wedged attach
+            return _FakeMonitor()
+
+        self.module.start_monitor = start_monitor  # type: ignore[attr-defined]
+        stderr = io.StringIO()
+
+        async def scenario() -> Any:
+            with contextlib.redirect_stderr(stderr):
+                return await attach_aiomonitor(True, timeout_s=0.05)
+
+        with mock.patch(f"{_MONITOR}.reuse_port_supported", return_value=True):
+            self.assertIsNone(asyncio.run(scenario()))
+        self.assertIn("could not start", stderr.getvalue())
+        release.set()  # let the worker thread finish before the executor joins
 
     def test_detach_is_inert_for_none(self) -> None:
         detach_aiomonitor(None)  # the flag-off path: no raise, no effect
@@ -95,7 +119,7 @@ class AttachAiomonitorTests(unittest.TestCase):
 
         async def scenario() -> Any:
             with contextlib.redirect_stderr(stderr):
-                return attach_aiomonitor(True)
+                return await attach_aiomonitor(True)
 
         with mock.patch(f"{_MONITOR}.reuse_port_supported", return_value=True):
             self.assertIsNone(asyncio.run(scenario()))
@@ -111,7 +135,7 @@ class AttachAiomonitorTests(unittest.TestCase):
 
         async def scenario() -> Any:
             with contextlib.redirect_stderr(stderr):
-                return attach_aiomonitor(True)
+                return await attach_aiomonitor(True)
 
         with mock.patch(f"{_MONITOR}.reuse_port_supported", return_value=True):
             self.assertIsNone(asyncio.run(scenario()))
