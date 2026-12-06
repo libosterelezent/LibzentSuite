@@ -152,6 +152,11 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- The Discord fork dependency is pinned: the pyproject declaration
+  carried the fork's moving default branch while the lock resolved
+  one commit — the declaration now pins the locked SHA (a8873b510ad1),
+  with nothing else moving in the re-resolve and requirements.txt
+  re-exported byte-identical.
 - CodeRabbit review configuration migrated to V3 (`version: 3`,
   CLI-validated): the seven per-path review instructions moved to
   `.coderabbit/instructions/*.md`, the knowledge-base scopes to the web
@@ -247,6 +252,24 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The API token gate fails closed: a missing configuration no longer
+  serves every route unauthenticated, the compare is timing-safe
+  (secrets.compare_digest), and /api/ws authenticates on the
+  X-API-Token header BEFORE the handshake completes — a missing,
+  wrong, or unconfigured token rejects the handshake itself (the
+  token never rides the query string; the flet design contract's
+  mandated seam). The token matrix (missing/wrong/correct, HTTP and
+  WebSocket, plus the unconfigured case) is pinned in
+  test_fastapi.AuthGateTests.
+- The security workflow's bandit leg scans the real production tree
+  again (libzentsuite scripts plugins — the list still named the
+  pre-fold layout, so the leg scanned nothing) and the medium the
+  broken scan had been missing is gone at the root: evaluator's
+  telemetry dict named requests tripped B113's HTTP heuristic; it is
+  request_stats now, no suppression. test_ci_workflow gains the
+  stale-list guard (a scan path that stops existing fails the suite)
+  and test_workflow_scan_paths generalizes it to every workflow scan
+  surface — ruff, pyright, pytest, coverage, bandit.
 - The local gate sees the whole production tree: the preflight ruff
   and pyright legs and the `[tool.pyright]` include carried only
   `libzentsuite/` while CI scans `libzentsuite scripts plugins` — an
