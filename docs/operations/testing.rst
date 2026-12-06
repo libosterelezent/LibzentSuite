@@ -65,6 +65,30 @@ thread method): a hang fails by name with every thread's stack dumped,
 instead of a leg dying at its ceiling with no attribution.
 
 Soak tests are opt-in: ``LZ_SOAK=1`` (fleet soak) and ``LZ_CHAOS=1`` (chaos
+
+The property and tooling surfaces
+----------------------------------------
+
+Property-based tests live in ``tests/unit/test_property_*.py`` (rate
+engine, workspace transitions, signal delivery) and
+``tests/unit/test_schemathesis.py`` (the FastAPI schema conformance
+and the token gate). They run in the normal suite; on CI the
+derandomized ``ci`` profile keeps them deterministic
+(``HYPOTHESIS_PROFILE=ci`` on the legs — set it locally too when you
+want reproducible examples).
+
+The audit tools, each one command:
+
+.. code-block:: bash
+
+   uv run --frozen lint-imports              # import contracts
+   uv run --frozen zizmor -c .zizmor.yml .   # workflow security audit
+
+import-linter enforces the boundaries that still hold from
+``docs/architecture/boundaries.rst`` (three live violations are
+deliberately reported, not suppressed — awaiting an owner decision).
+zizmor runs in the security workflow; the config is passed explicitly
+because cwd-auto discovery does not pick it up in every mode.
 matrix).
 
 Suite inventory and techniques: ``knowledgebase/TESTING.md`` (if you

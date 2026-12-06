@@ -17,6 +17,18 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
+- The dev toolchain grows teeth: zizmor audits the workflows from a new
+  security.yml leg (its findings fixed — the Dependabot cooldown,
+  persist-credentials: false on every checkout — or justified in
+  .zizmor.yml), import-linter enforces the boundaries that still hold
+  (three live violations reported for an owner decision), Hypothesis
+  property tests pin the rate engine's strictest-wins/floor-holds
+  composition, the workspace transition tables, and the signal
+  outbox's at-least-once delivery (deterministic on CI via the ci
+  profile), and Schemathesis drives the FastAPI app's own schema —
+  no credential ever gets a 2xx, and valid traffic never gets a 5xx.
+  The test matrix gains the Linux leg (the Windows leg keeps the
+  ruleset-required ``unittest (3.13)`` name verbatim).
 - The observability surface: an OpenTelemetry export (the ``[otel]`` extra
   arms it, ``LZ_OTEL_EXPORT`` gates it — off by default; an observable
   component-health gauge and correlation-id-tagged transition records,
