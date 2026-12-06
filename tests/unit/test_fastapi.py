@@ -91,6 +91,22 @@ def _stub_api() -> NS:
     ) -> dict[str, Any] | None:
         return {"name": profile, "settings": {"x": 1}} if profile == "main" else None
 
+    async def _account_plugin_profile_update(
+        name: str,
+        plugin: str,
+        profile: str,
+        description: str | None = None,
+        settings: dict[str, Any] | None = None,
+        schema_version: int | None = None,
+        surface: str = "api",
+    ) -> dict[str, Any]:
+        return {
+            "name": profile,
+            "description": description,
+            "settings": settings or {},
+            "schema_version": schema_version,
+        }
+
     async def _account_plugin_profile_delete(
         name: str,
         plugin: str,
@@ -150,6 +166,7 @@ def _stub_api() -> NS:
         plugins_manifests=_plugins_manifests,
         account_plugin_profiles=_account_plugin_profiles,
         account_plugin_profile_create=_account_plugin_profile_create,
+        account_plugin_profile_update=_account_plugin_profile_update,
         account_plugin_profile_get=_account_plugin_profile_get,
         account_plugin_profile_delete=_account_plugin_profile_delete,
         accounts_plugins_list=_accounts_plugins_list,

@@ -125,6 +125,9 @@ dev = [
     "pytest-xdist>=3.8.0",
     "pyyaml>=6.0.4",
     "ruff==0.17.2",
+    # property-based API tests over the FastAPI app's OpenAPI schema
+    # (tests/unit/test_schemathesis.py, in-process over the sim stack)
+    "schemathesis>=4.35",
     # the workflow security auditor (the security.yml zizmor leg;
     # the actions-lock scheme documents why ref-pinning is accepted)
     "zizmor>=1.33",
