@@ -3,7 +3,12 @@ name: security
 # The free-tier security surface (owner decision 2026-11-15):
 # secret scanning (gitleaks, full history), dependency audit (pip-audit
 # against the exact uv lock), static analysis (bandit, medium+).
-# CodeQL waits for GHAS / public-visibility unlock.
+# CodeQL is live via GitHub default setup (public repo; weekly + PR
+# analysis, python and actions) — deliberately not a workflow here:
+# one engine, no duplicate. Its four seed alerts — path-injection x3,
+# bad-tag-filter x1 — all pointed into the dashboard interface that
+# the removal refactor (0882506) deleted, and closed with it; the
+# flows were traversal-guarded even before that. Zero open.
 on:
   pull_request:
   schedule:
