@@ -375,6 +375,25 @@ nothing can ship until that hold is lifted; see
   runner fails closed on submit. (This entry also restores the Stage 4
   entry's head, lost to an earlier edit in this wave: the Overseer
   integration below is that entry, whole again.)
+- The handover's review rounds (two CodeRabbit passes over the pending
+  range, fifteen findings total): the estop now forces the wire
+  EXECUTION — not just its admission bridge — so a sender blocked under
+  ``timeout=0`` cannot hold the account's wire lane after "halted"
+  (the runner's ``cancel`` grew a framework-only ``force`` seam: the
+  wire callable IS the scheduler's attempt loop, so a hard cancel is
+  exactly the old lane's estop semantics; plugin callables never
+  receive it — their cancellation stays the checkpoint contract). The
+  wire callable refuses a payload naming a task the execution does not
+  own (the wire id lives under the plugin's key, so the plugin's own
+  facade could submit it — the account and plugin are the runner-pinned
+  identity, never the payload's say-so). A bridge torn down mid-durable-
+  create leaves no SUBMITTED zombie: the runner's submit lands the
+  abandoned record REJECTED. The wire policy's no-deadline is explicit
+  (``timeout=None`` — the shim's own timeout governs the sender, a
+  policy deadline would cancel a legitimate 429 park). The remaining
+  findings were refuted by the code: the bootstrap and the simulator
+  both bind the runner before any submission, and the persistence
+  protocol's recovery wake is implemented and pinned by its own test.
 - The Task Runtime's Stage 4 — the Overseer integration (the
   integration addendum section 14): the runtime registers as the
   Overseer's eighth component (``task_runtime``, depending on database

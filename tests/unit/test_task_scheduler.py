@@ -28,6 +28,7 @@ from libzentsuite.core.event_bus import (
 )
 from libzentsuite.core.priority import Priority
 from libzentsuite.core.task_runtime.definitions import TaskDefinition, TaskExecutionPolicy
+from libzentsuite.core.task_runtime.execution import TaskExecutionState
 from libzentsuite.core.task_runtime.registry import TaskRegistry
 from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
@@ -953,6 +954,95 @@ class TestWireLaneReview(SchedulerTestBase):
         # task never completes at all: the slot was never released)
         self.assertTrue(await self.wait_until(lambda: "alpha" not in self.scheduler._admitted))
 
+    async def test_a_foreign_wire_submission_is_refused(self) -> None:
+        """The wire id is registered under the plugin's key, so a
+        submission through the plugin's own task facade could name any
+        task id it likes: the callable must refuse a task this execution
+        does not own - never run another account's send under its permit."""
+        hold = asyncio.Event()
+        self.sender.hold = hold
+        real = self.scheduler.submit("gamma", "p", "message")  # registers the wire def
+        self.assertTrue(await self.wait_until(lambda: real.status == "running"))
+        rogue = await self.task_runner.submit(
+            "p",
+            "wire.send",
+            account_id="beta",
+            payload={"scheduler_task_id": real.id, "action": "message"},
+        )
+        outcome = await asyncio.wait_for(self.task_runner.wait(rogue.execution_id), timeout=2.0)
+        self.assertIs(outcome.state, TaskExecutionState.FAILED)
+        self.assertIn("does not own task", outcome.error)
+        hold.set()
+        await self.wait_finished(real)
+        self.assertEqual(real.status, "completed")
+
+    async def test_estop_force_cancels_a_stuck_sender_and_frees_the_wire(self) -> None:
+        """A sender blocked under timeout=0 (no deadline): the estop must
+        force the wire EXECUTION itself - the old lane's force - or the
+        account's wire permit stays held and a re-armed account queues
+        behind the zombie forever."""
+        hold = asyncio.Event()
+        self.sender.hold = hold  # the send never returns
+        task = self.scheduler.submit("alpha", "p", "message", timeout=0)
+        self.assertTrue(
+            await self.wait_until(lambda: task.status == "running" and self.sender.calls)
+        )
+        await self.scheduler.stop(drain=False, timeout=1.0)
+        self.assertEqual(task.status, "cancelled")
+        self.sender.hold = None  # the zombie is gone; the lane is free
+        self.scheduler.start()  # the estop resume path
+        nxt = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(nxt)  # must NOT park behind the zombie
+        self.assertEqual(nxt.status, "completed")
+
+    async def test_a_bridge_cancelled_mid_submission_leaves_no_zombie(self) -> None:
+        """A chain torn down while runner.submit still awaits the durable
+        create: the record must land REJECTED, never a SUBMITTED zombie
+        on a runner that will never dispatch it."""
+        gate = asyncio.Event()
+
+        class GatedPersistence:
+            """The create parks - the cancellation window opens."""
+
+            healthy = True
+            stopped = False
+
+            async def create(self, entry: Any) -> None:
+                await gate.wait()
+
+            def enqueue_nowait(self, command: Any) -> bool:
+                return True
+
+            async def flush(self, timeout: float) -> bool:
+                return True
+
+            @property
+            def queue_depth(self) -> int:
+                return 0
+
+            async def wait_recovered(self) -> None:
+                return None
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self, timeout: float) -> bool:
+                self.stopped = True
+                return True
+
+        runner = TaskRunner(TaskRegistry(), self.bus, persistence=GatedPersistence())
+        self.addAsyncCleanup(runner.stop, 2.0)
+        self.scheduler.set_task_runner(runner)
+        task = self.scheduler.submit("alpha", "p", "message")
+        await self.settle()  # the chain reaches the parked create
+        (chain,) = tuple(self.scheduler._bridges["alpha"])
+        chain.cancel()  # mid-submission: the create is still parked
+        self.assertTrue(await self.wait_until(lambda: task.status == "cancelled"))
+        records = list(runner._records.values())
+        self.assertTrue(records)
+        for record in records:
+            self.assertIs(record.state, TaskExecutionState.REJECTED)
+
     async def test_the_wire_definition_survives_the_plugin_lifecycle(self) -> None:
         """A plugin unload deactivates its registry entries - the wire
         definition rides along. The next send must re-activate it, not
@@ -987,12 +1077,12 @@ class TestWorkerDeath(SchedulerTestBase):
         chain.cancel()  # simulate chain death (NOT a scheduler stop)
         self.assertTrue(await self.wait_until(lambda: t1.status == "cancelled" and chain.done()))
         self.assertEqual(t1.status, "cancelled")  # in-flight task terminal
-        # the re-armed chain already submitted t2's wire execution, but
-        # the wire lane is still HELD by t1's in-flight send - the
-        # serialization backstop parks t2 behind it (never two in-flight
-        # requests per account, even across a chain death)
-        await self.settle()
-        self.assertEqual(t2.status, "queued")
+        # the teardown's force-cancel ends t1's wire EXECUTION too (the
+        # review round's fix): the wire lane frees immediately and the
+        # re-armed chain admits t2 into the still-held sender - never two
+        # in-flight requests per account, and never a zombie permit
+        # outliving the chain that owned it
+        self.assertTrue(await self.wait_until(lambda: t2.status == "running"))
 
         hold.set()
         self.assertTrue(await self.wait_until(lambda: t2.status == "completed"))

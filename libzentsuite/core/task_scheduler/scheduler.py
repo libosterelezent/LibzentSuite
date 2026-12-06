@@ -560,6 +560,13 @@ class TaskScheduler:
                 await asyncio.sleep(0.005)
             for task in list(self._tasks.values()):
                 await self._finish(task, STATUS_CANCELLED)
+                execution_id = self._execution_of.get(task.id)
+                if execution_id is not None:
+                    # force the wire EXECUTION too (review round): the shim
+                    # is terminal, but a sender blocked under timeout=0
+                    # holds the account's wire permit — the old lane's
+                    # estop force must survive the handover
+                    self._runner.cancel(execution_id, force=True)
             for bridge in self._live_bridges():
                 if not bridge.done():
                     bridge.cancel()
@@ -640,6 +647,10 @@ class TaskScheduler:
             row = self._apply_terminal(task, STATUS_CANCELLED)
             if row is not None:
                 self._spawn_finish_tail(task, STATUS_CANCELLED, row)
+            execution_id = self._execution_of.get(task.id)
+            if execution_id is not None:
+                # same force as stop()'s sweep (review round)
+                self._runner.cancel(execution_id, force=True)
         pending_tails = [t for t in list(self._tail_refs) if not t.done()]
         if pending_tails:
             await asyncio.wait(pending_tails, timeout=5.0)
@@ -927,10 +938,11 @@ class TaskScheduler:
         try:
             outcome = await self._runner.wait(execution_id)
         except asyncio.CancelledError:
-            # the chain itself is torn down (stop/account cleanup): ask
-            # the execution to follow, so the durable trail agrees with
-            # the shim the cycle's handler is about to finish CANCELLED
-            self._runner.cancel(execution_id)
+            # the chain itself is torn down (stop/account cleanup): the
+            # execution follows NOW and by force — the shim lands
+            # CANCELLED via the cycle's handler and a sender blocked
+            # under timeout=0 must not hold the wire permit
+            self._runner.cancel(execution_id, force=True)
             raise
         finally:
             self._execution_of.pop(task.id, None)
@@ -992,6 +1004,11 @@ class TaskScheduler:
                 # the limiter is the send authority (the pacing invariant);
                 # the runner's caps bound plugin-declared work, not the wire
                 exempt_from_runner_bounds=True,
+                # NO runner-level deadline: the shim's own timeout governs
+                # the sender (timeout=0 means unbounded, deliberately), and
+                # a policy deadline would cancel a legitimate 429 cooldown
+                # park — pacing is the limiter's, never the runner's
+                timeout=None,
             ),
         )
         self._runner.register_framework_definition(definition)
@@ -1012,6 +1029,19 @@ class TaskScheduler:
         task = self._tasks.get(int(payload.get("scheduler_task_id", 0) or 0))
         if task is None or task.status not in (STATUS_QUEUED, STATUS_RUNNING):
             return None  # cancelled while queued: the shim is already terminal
+        if task.account != (ctx.account_id or "") or task.plugin != ctx.plugin_id:
+            # the wire id is registered under the PLUGIN's key, so a
+            # submission through the plugin's own task facade could name
+            # any task id it likes (review round): the payload must claim
+            # a task THIS execution owns - the account and plugin are the
+            # runner-pinned identity, never the payload's say-so. Refuse
+            # loudly: never run another account's send under this
+            # execution's wire permit.
+            raise RuntimeError(
+                f"wire execution {ctx.execution_id} does not own task {task.id}"
+                f" (task is {task.account!r}/{task.plugin!r}, the execution is"
+                f" {ctx.account_id!r}/{ctx.plugin_id!r})"
+            )
         ctx.cancellation.raise_if_requested()  # the token checkpoint
         try:
             await self._run_task(task)

@@ -426,19 +426,41 @@ class TaskRunner:
         )
         self._records[record.execution_id] = record
         self._publish_state_event(record, TaskExecutionState.SUBMITTED)
+        try:
+            return await self._accept(record, schedule_id, occurrence_number)
+        except asyncio.CancelledError:
+            # the caller was torn down mid-submission (a cancelled
+            # admission bridge, review round): the record exists but was
+            # never accepted or queued — land it REJECTED so no zombie
+            # record survives on a runner that never dispatches it
+            if not record.state.is_terminal:
+                self._reject(record, "the submission was abandoned before acceptance")
+            raise
+
+    async def _accept(
+        self,
+        record: _Execution,
+        schedule_id: str | None,
+        occurrence_number: int | None,
+    ) -> TaskSubmission:
+        """The acceptance half of submit (validation, durable create,
+        enqueue) — a separate method so the CancelledError guard above
+        wraps exactly the window between the record's creation and its
+        enqueue."""
         if self._stopping:
             return self._reject(record, "the runner is stopping")
         try:
-            definition = self._registry.resolve(request.plugin_id, request.task_id)
+            definition = self._registry.resolve(record.request.plugin_id, record.request.task_id)
         except TaskRegistryError as exc:
             # ownership is structural: the registry is keyed by
             # (plugin_id, task_id), so guessing another plugin's task
             # id fails to resolve (5.2) — fail closed
             return self._reject(record, str(exc))
-        if definition.execution_policy.requires_account and request.account_id is None:
+        if definition.execution_policy.requires_account and record.request.account_id is None:
             return self._reject(
                 record,
-                f"task {request.task_id!r} requires an account scope (requires_account=True)",
+                f"task {record.request.task_id!r} requires an account scope"
+                " (requires_account=True)",
             )
         record.definition = definition
         if self._persistence is not None:
@@ -519,7 +541,7 @@ class TaskRunner:
             raise KeyError(f"unknown task execution {execution_id!r}")
         return record.state
 
-    def cancel(self, execution_id: str) -> bool:
+    def cancel(self, execution_id: str, *, force: bool = False) -> bool:
         """Request cancellation of one execution (12); True when accepted.
 
         QUEUED work transitions to CANCELLED immediately — it never
@@ -528,6 +550,16 @@ class TaskRunner:
         context and the terminal CANCELLED lands when it does. Returns
         False for an unknown or already-terminal execution — there is
         nothing left to cancel.
+
+        ``force`` (the scheduler's wire lane only, never the plugin
+        facade): additionally hard-cancel the execution's task after the
+        cooperative request. The wire callable IS the scheduler's own
+        attempt loop, whose CancelledError handling is exactly the old
+        lane's estop semantics — without it, a sender blocked under
+        ``timeout=0`` holds the account's wire permit long after the
+        estop reported 'halted'. Plugin callables never receive force:
+        their cancellation is the checkpoint contract (12), and a
+        hard-cancel could kill a plugin mid-write.
         """
         record = self._records.get(execution_id)
         if record is None:
@@ -542,9 +574,13 @@ class TaskRunner:
         if state is TaskExecutionState.RUNNING:
             self._apply_state(record, TaskExecutionState.CANCEL_REQUESTED)
             record.token.request()
+            if force and record.task is not None:
+                record.task.cancel()
             return True
         if state is TaskExecutionState.CANCEL_REQUESTED:
             record.token.request()
+            if force and record.task is not None:
+                record.task.cancel()
             return True
         return False
 
