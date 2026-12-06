@@ -77,7 +77,7 @@ contract's coherent operational control surface.
 
 ### 4 — FastAPI wiring (serve the API)
 
-`build_app` exists and is tested; nothing boots it. `main.py` gains a
+`build_app` exists and is tested; nothing boots it. `libzentsuite/__main__.py` gains a
 serve mode (uvicorn, the `[api]` extra now in the lock), the token
 seam surfaces via env/config, and the health/status routes get their
 first live consumer (the Flet shell's ApiClient already points at the

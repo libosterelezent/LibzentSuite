@@ -257,39 +257,43 @@ change your mental model; everything below is for working ON the framework.*
 ## Layout
 
 ```
-core/                  framework managers + shared contracts
-  api.py               ControlAPI — the ONE facade the interfaces call
-  bootstrap.py         composition root (the boot flow of main.py)
-  account_manager/     Account (first-class), lifecycle, send hook, cache,
-                       lifecycle governor + waiter registry
-  workspace/           THE orchestration: service (one writer), models,
-                       transitions, policy (7-check gate), chains runtime,
-                       durable signals, dispatch guard, reconciler
-  plugin_manager/      discovery, per-account instances, event dispatch
-  plugin_base.py       the plugin contract (PluginBase/Context/Services,
-                       COMMANDS + EMITS/FOLLOWS declarations)
-  settings_manager.py  ONE settings schema consumed by every surface
-  rate_limit_manager/  policies (global/account/plugin/pair), pacing, 429s,
-                       effective-config cache, workspace clocks
-  task_scheduler/      queue + priority + cancel + retries + timeouts,
-                       pressure observability
-  event_bus.py         typed pub/sub: coalesced bounded dispatch
-  logging_service.py   structured logging (one service for everything)
-  audit.py             interaction audit trail (waits/jitter per send)
-  credentials.py       ids in .env; credential_service.py — DB-encrypted tokens
-  config.py            config dir loading
-database/              SQLite: models, ordered migrations, repositories
-                       (workspaces, presets, signals, channels + the rest)
-adapters/              Discord boundary: discord/ (live, lazy import) +
-                       simulator/ (complete offline world)
-interfaces/            cli/ (REPL + one-shot)
-plugins/               your plugins (the framework ships with none — the
-                       directory may be empty; test fixtures live under
-                       tests/fixtures/)
-benchmark/             the benchmark subsystem (scenarios, profiling modes)
+libzentsuite/           the package — the package wave folded every top-level
+                        module under it
+  __main__.py           the entrypoint (REPL / one-shot / --sim / --bench)
+  core/                 framework managers + shared contracts
+    api.py              ControlAPI — the ONE facade the interfaces call
+    bootstrap.py        composition root (the boot flow of __main__.py)
+    account_manager/    Account (first-class), lifecycle, send hook, cache,
+                        lifecycle governor + waiter registry
+    workspace/          THE orchestration: service (one writer), models,
+                        transitions, policy (7-check gate), chains runtime,
+                        durable signals, dispatch guard, reconciler
+    overseer/           monitoring: component registry, health evaluation,
+                        incidents, telemetry, the OTel bridge (opt-in)
+    plugin_manager/     discovery, per-account instances, event dispatch
+    plugin_base.py      the plugin contract (PluginBase/Context/Services,
+                        COMMANDS + EMITS/FOLLOWS declarations)
+    settings_manager.py ONE settings schema consumed by every surface
+    rate_limit_manager/ policies (global/account/plugin/pair), pacing, 429s,
+                        effective-config cache, workspace clocks
+    task_scheduler/     queue + priority + cancel + retries + timeouts,
+                        pressure observability
+    event_bus.py        typed pub/sub: coalesced bounded dispatch
+    logging_service.py  structured logging (one service for everything)
+    audit.py            interaction audit trail (waits/jitter per send)
+    credentials.py      ids in .env; credential_service.py — DB-encrypted tokens
+    config.py           config dir loading
+  database/             SQLite: models, ordered migrations, repositories
+                        (workspaces, presets, signals, channels + the rest)
+  adapters/             Discord boundary: discord/ (live, lazy import) +
+                        simulator/ (complete offline world)
+  interfaces/           cli/ (REPL + one-shot), api/ (FastAPI), ui/ (Flet)
+  benchmark/            the benchmark subsystem (scenarios, profiling modes)
+plugins/                your plugins (the framework ships with none — the
+                        directory may be empty; test fixtures live under
+                        tests/fixtures/)
 tests/unit|integration|simulation|stress   ~1600-test offline suite
-config/                global settings, rate policies, account files
-main.py                entrypoint
+config/                 global settings, rate policies, account files
 ```
 
 Dependencies: Python ≥ 3.13; direct runtime constraints live in

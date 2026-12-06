@@ -2,7 +2,7 @@ CLI reference
 =============
 
 One command engine (``interfaces/cli/commands.py``) serves both the REPL
-(``python main.py``) and one-shot mode (``python main.py accounts list``).
+(``python -m libzentsuite``) and one-shot mode (``python -m libzentsuite accounts list``).
 Errors render as one ``error: <message>`` line; every exit path runs the
 graceful shutdown.
 

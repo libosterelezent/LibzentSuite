@@ -25,7 +25,7 @@ scheduler for submits/cancels) is broken with a late-bound holder — the same
 seam the simulation runner uses.
 
 ``build_simulation`` produces a fully in-memory stack over the simulator for
-tests, `main.py --sim` and the dashboard's Simulation page.
+tests and `python -m libzentsuite --sim`.
 """
 
 from __future__ import annotations
@@ -673,7 +673,7 @@ async def build(
     quiet: bool = False,
     credential_key_path: Path | None = None,
 ) -> Framework:
-    """Compose the live framework (the boot flow of ``main.py``).
+    """Compose the live framework (the boot flow of ``libzentsuite/__main__.py``).
 
     ASYNC: opens the database connection (with migrations) and awaits every
     boot-time repository read before the stack serves anything.

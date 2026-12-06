@@ -3,7 +3,7 @@ Runtime lifecycle
 
 Boot
 ----
-``main.py`` → :func:`core.bootstrap.build` (order pinned by tests):
+``libzentsuite/__main__.py`` → :func:`core.bootstrap.build` (order pinned by tests):
 credentials → config → Database+migrations → LogService(+bridge) → bus →
 limiter → settings → audit → scheduler → plugins.discover →
 accounts (DB restore) → sender bind → ``scheduler.start()`` → remote

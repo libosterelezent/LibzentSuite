@@ -3,7 +3,7 @@
 
 STDLIB ONLY: imports project modules that are themselves dependency-free
 (event_bus, rate engine with a ManualClock, PersistQueue with a no-op repo,
-dashboard _dumps, adapters.model) — no aiosqlite/cryptography needed, so
+adapters.model) — no aiosqlite/cryptography needed, so
 this runs in any checkout with a bare interpreter.
 
 WHAT IT MEASURES (per-op cost of code that executes for EVERY message /
@@ -19,10 +19,10 @@ task / UI tick in production):
                     no-op repository and drained by the worker (queue +
                     batching machinery only — NOT disk throughput; use
                     scripts/bench_db.py for real SQLite numbers).
-  dashboard-dumps   interfaces.dashboard.server._dumps on a large synthetic
-                    "stats" payload (500 log entries, 100 accounts, 100
-                    tasks, 200 policies) — the once-per-second WS broadcast
-                    serialization.
+  dashboard-dumps   json.dumps on a large synthetic "stats" payload (500
+                    log entries, 100 accounts, 100 tasks, 200 policies) —
+                    the per-second broadcast serialization shape (the
+                    dashboard retired; the payload shape stays as the stress).
   model-convert     adapters.model.convert_message on a fat fake message
                     (1500-char content, 2 embeds with fields/author/footer,
                     5 action-row components with buttons, 3 attachments,
@@ -223,7 +223,7 @@ def bench_persist(repeat: int) -> BenchResult:
     )
 
 
-# ---------------------------------------------- 4. dashboard _dumps
+# --------------------------------- 4. large-payload JSON serialization
 def _big_stats_payload() -> dict[str, object]:
     accounts = [
         {

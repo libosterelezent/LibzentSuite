@@ -13,9 +13,10 @@ error rendering and every-exit-path shutdown ported from the audited old
 Decisions for things INTEGRATION.md left open:
   * ``run_once`` is a coroutine (``run_command`` awaits the async facade, so
     it must run inside the caller's event loop — typically
-    ``asyncio.run(run_once(api, argv))`` from ``main.py``);
+    ``asyncio.run(run_once(api, argv))`` from ``__main__.py``);
   * ``run_once`` does NOT call ``api.shutdown()`` — the one-shot lifecycle is
-    owned by ``main.py``; ``quit`` there just prints ``bye.`` and returns 0.
+    owned by ``libzentsuite/__main__.py``; ``quit`` there just prints ``bye.``
+    and returns 0.
 """
 
 from __future__ import annotations
@@ -74,7 +75,7 @@ class Repl:
         """Wire the facade plus the (injectable) standard streams.
 
         ``stop_event`` (optional) ends the loop promptly when set — the
-        host surface (main.py's SIGINT/SIGTERM handlers) sets it because
+        host surface (__main__.py's SIGINT/SIGTERM handlers) sets it because
         ``loop.add_signal_handler`` suppresses the KeyboardInterrupt the
         old cancellation path relied on.
         """
