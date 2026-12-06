@@ -115,6 +115,13 @@ dev = [
     "ruff==0.17.2",
 ]
 
+docs = [
+    # the Sphinx + myst-parser site builder (docs/conf.py) — the
+    # CI docs job and local builds install this group; never runtime
+    "myst-parser>=5.2",
+    "sphinx>=9.2",
+]
+
 [tool.ruff]
 # Engineering standards: AGENTS.md §8 — Ruff owns linting, import sorting,
 # and formatting for this repository (one canonical config; no competing

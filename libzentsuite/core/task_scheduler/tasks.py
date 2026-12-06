@@ -108,7 +108,6 @@ class Task:
     target_channel_id: int | None = None
     priority: int = Priority.NORMAL
     submitted_at: float = field(default_factory=time.time)
-    #: monotonic twin of submitted_at — the ONLY clock age math may use
     submitted_mono: float = field(default_factory=time.monotonic, repr=False)
     started_at: float | None = None
     finished_at: float | None = None
@@ -121,8 +120,6 @@ class Task:
     grant_wait_ms: float = 0.0
     grant_jitter_ms: float = 0.0
     cancelled: bool = False
-    #: preemption channel for cancel-while-parked-in-acquire (see class
-    #: docstring); plain attribute, never persisted
     cancel_event: Any = field(default=None, repr=False, compare=False)
     #: True once the sender was actually invoked (any attempt) — only
     #: tasks that touched the API may produce an outbound audit row: a

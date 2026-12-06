@@ -217,7 +217,7 @@ class ControlAPI:
         """Overview snapshot: accounts + rate limits + tasks + warnings.
 
         Account rows are enriched with their credential status
-        ("db"|"missing"|None) and the number of active persistent
+        ``("db"|"missing"|None)`` and the number of active persistent
         cooldowns — both filled in ONLY when the manager snapshot lacks
         them, so a manager that already knows never gets second-guessed.
         The one-line suite health (worst component state + open
@@ -306,7 +306,7 @@ class ControlAPI:
         """Register + persist an account; optionally store its credential.
 
         payload: {name (required), token_ref?, workspace?, enabled?,
-                  plugins?: [names], credential?: str}. Unknown keys are
+        plugins?: [names], credential?: str}. Unknown keys are
         rejected (typo trap) — ``profiles`` is no longer accepted: profile
         assignment stopped controlling account capabilities, so the key is
         gone rather than silently ignored.

@@ -1,6 +1,6 @@
 """Composition root: builds the ENTIRE framework from config + credentials.
 
-Construction order (the only place that knows how the managers interconnect):
+Construction order (the only place that knows how the managers interconnect)::
 
   Credentials -> Config -> Database(await connect) -> LogService(+db sink)
     -> EventBus -> RateLimitManager(+config policies, await load_persisted)
