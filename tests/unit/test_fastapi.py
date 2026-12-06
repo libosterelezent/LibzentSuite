@@ -257,6 +257,28 @@ class AuthGateTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["detail"], "no API token configured")
 
+    def test_http_empty_key_rejected(self) -> None:
+        # compare_digest("", ...)-class edge: an empty credential must
+        # not authenticate anything (an empty CONFIGURED token is
+        # unconfigured — fail closed)
+        response = self.client.get("/api/status", headers={"X-API-Token": ""})
+        self.assertEqual(response.status_code, 401)
+
+    def test_http_empty_configured_token_fails_closed(self) -> None:
+        client = TestClient(build_app(_stub_api(), token=""))  # type: ignore[arg-type]
+        response = client.get("/api/status", headers={"X-API-Token": ""})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "no API token configured")
+
+    def test_http_non_ascii_key_rejected_not_500(self) -> None:
+        # hmac.compare_digest raises TypeError on non-ASCII str operands;
+        # a malformed header must land as 401, never as a 500
+        response = self.client.get(
+            "/api/status", headers={"X-API-Token": "wröng".encode("latin-1")}
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "invalid token")
+
     # -------------------------------------------------------- WebSocket
     def test_ws_missing_token_rejected_before_accept(self) -> None:
         with self.assertRaises(WebSocketDisconnect):
@@ -265,15 +287,11 @@ class AuthGateTests(unittest.TestCase):
 
     def test_ws_wrong_token_rejected_before_accept(self) -> None:
         with self.assertRaises(WebSocketDisconnect):
-            with self.client.websocket_connect(
-                "/api/ws", headers={"X-API-Token": "wrong"}
-            ):
+            with self.client.websocket_connect("/api/ws", headers={"X-API-Token": "wrong"}):
                 pass
 
     def test_ws_correct_token_accepted(self) -> None:
-        with self.client.websocket_connect(
-            "/api/ws", headers={"X-API-Token": "secret"}
-        ):
+        with self.client.websocket_connect("/api/ws", headers={"X-API-Token": "secret"}):
             pass  # entering the session IS the authenticated handshake
 
     def test_ws_unconfigured_gate_fails_closed(self) -> None:

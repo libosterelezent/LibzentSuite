@@ -48,16 +48,19 @@ def build_app(api: ControlAPI, *, token: str | None = None) -> FastAPI:
     app = FastAPI(title="LibzentSuite", version="1.0.0", docs_url="/api/docs")
 
     def _token_is_valid(key: str | None) -> bool:
-        """Timing-safe match; an unconfigured gate denies everything
-        (fail closed — no token, no access)."""
-        if token is None or key is None:
+        """Timing-safe match; an unconfigured OR EMPTY gate denies
+        everything (fail closed — no usable token, no access). The
+        compare rides utf-8 BYTES: hmac rejects non-ASCII str operands
+        with a TypeError, and a malformed header must fail as 401,
+        never as a 500."""
+        if not token or not key:
             return False
-        return secrets.compare_digest(key, token)
+        return secrets.compare_digest(key.encode(), token.encode())
 
     def _auth(key: str | None = Depends(_api_key)) -> None:
         if _token_is_valid(key):
             return
-        detail = "no API token configured" if token is None else "invalid token"
+        detail = "no API token configured" if not token else "invalid token"
         raise HTTPException(status_code=401, detail=detail)
 
     # ------------------------------------------------------------ system
