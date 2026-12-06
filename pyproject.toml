@@ -92,6 +92,12 @@ include = [
 # runtime lock; NOT runtime dependencies.
 dev = [
     "bandit>=1.9.4",
+    # the --aiomonitor debug flag's console (localhost-bound, off by
+    # default): an operator debug tool, never a runtime requirement.
+    # attach() gates on the SO_REUSEPORT capability (monitor.py) —
+    # aiomonitor 0.7 hardcodes it before starting the console and
+    # deadlocks where it is unavailable
+    "aiomonitor>=0.7",
     "coverage>=7.16.2",
     "httpx2>=2.17.0",
     "pip-audit>=2.10.1",
