@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 import sys
 import unittest
 from types import SimpleNamespace as NS
@@ -86,9 +87,16 @@ class SchedulerCleanupAccountTests(unittest.IsolatedAsyncioTestCase):
             # hold both sends in flight: both accounts carry a LIVE chain
             hold = asyncio.Event()
             sender.hold = hold
-            for account in ("alpha", "beta"):
-                scheduler.submit(account, "p", "message", channel_id=1, content="x")
-            await asyncio.sleep(0.1)  # both chains spawn; the sends are held
+            first = scheduler.submit("alpha", "p", "message", channel_id=1, content="x")
+            second = scheduler.submit("beta", "p", "message", channel_id=1, content="x")
+            # deterministic readiness (review round): poll BOTH shims into
+            # the running state - a wall-clock sleep proves nothing
+            deadline = time.monotonic() + 2.0
+            while (
+                first.status != "running" or second.status != "running"
+            ) and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertEqual((first.status, second.status), ("running", "running"))
             self.assertIn("alpha", scheduler._bridges)
             self.assertIn("beta", scheduler._bridges)
 

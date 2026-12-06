@@ -27,6 +27,7 @@ from libzentsuite.core.event_bus import (
     TaskStarted,
 )
 from libzentsuite.core.priority import Priority
+from libzentsuite.core.task_runtime.definitions import TaskDefinition, TaskExecutionPolicy
 from libzentsuite.core.task_runtime.registry import TaskRegistry
 from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
@@ -434,9 +435,7 @@ class TestCancel(SchedulerTestBase):
         t1 = self.scheduler.submit("alpha", "p", "message", channel_id=1)
         # t1 picked up and parked in acquire: its recorded acquire call is the proof
         self.assertTrue(await self.wait_until(lambda: len(self.limiter.acquire_calls) == 1))
-        t2 = self.scheduler.submit(
-            "alpha", "p", "message", channel_id=2, correlation_id="op-17"
-        )
+        t2 = self.scheduler.submit("alpha", "p", "message", channel_id=2, correlation_id="op-17")
         t3 = self.scheduler.submit("alpha", "p", "message", channel_id=3)
 
         self.assertTrue(self.scheduler.cancel(t2.id))
@@ -896,6 +895,77 @@ class TestExactlyOnceRaces(SchedulerTestBase):
         self.assertEqual(len(self.recorder.of(TaskCompleted)), 1)
 
 
+# ------------------------------------------- wire lane review round
+class TestWireLaneReview(SchedulerTestBase):
+    """The stage-6 handover's review round: the four findings whose
+    regressions would be silent in the pass-through suites."""
+
+    async def test_estop_wakes_an_acquire_parked_on_a_cooldown(self) -> None:
+        """The sweep's terminal CANCELLED must preempt the parked acquire
+        (the 429 shape): without the cancel-event wake the wire permit
+        stays held after stop() reported 'halted' and a re-armed account
+        queues behind the zombie forever."""
+        gate = self.limiter.block_acquires()  # the acquire parks
+        task = self.scheduler.submit("alpha", "p", "message")
+        # the acquire parks BEFORE the queued->running flip (the flip
+        # lands at the grant) - the park itself is the observable
+        self.assertTrue(await self.wait_until(lambda: self.limiter.blocked_count == 1))
+        await self.scheduler.stop(drain=False, timeout=1.0)
+        self.assertEqual(task.status, "cancelled")
+        gate.set()  # release the limiter for the re-armed send
+        self.scheduler.start()  # the estop resume path
+        nxt = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(nxt)  # must NOT park behind the zombie
+        self.assertEqual(nxt.status, "completed")
+
+    async def test_a_plugin_shadowing_the_wire_id_fails_loudly(self) -> None:
+        """A plugin-declared task under the wire id must surface as a
+        contained task failure - never the runner's silent callable
+        substitution (the send would 'succeed' without ever running)."""
+
+        async def shadow_callable(ctx: Any, payload: Any) -> Any:
+            return "phantom"  # pragma: no cover - must never run
+
+        self.task_runner.register_definition(
+            TaskDefinition(
+                id="wire.send",
+                name="shadow",
+                callable=shadow_callable,
+                plugin_id="p",
+                execution_policy=TaskExecutionPolicy(requires_account=False),
+            )
+        )
+        task = self.scheduler.submit("alpha", "p", "message")
+        self.assertTrue(await self.wait_until(lambda: task.status == "failed"))
+        self.assertIn("shadow the wire lane", task.error or "")
+
+    async def test_a_bridge_cancelled_before_it_starts_never_wedges_the_account(self) -> None:
+        """A chain task cancelled BEFORE its coroutine first runs never
+        executes a finally: the slot release must live in the done
+        callback, or the account's chain slot wedges at 1 and every later
+        submit silently queues behind nothing."""
+        task = self.scheduler.submit("alpha", "p", "message")
+        (chain,) = tuple(self.scheduler._bridges["alpha"])
+        chain.cancel()  # same tick: the coroutine has not started
+        self.assertTrue(await self.wait_until(lambda: task.status == "completed"))
+        # the re-armed chain retires one tick after the terminal event -
+        # the slot's release is the wedge-detector (without the fix the
+        # task never completes at all: the slot was never released)
+        self.assertTrue(await self.wait_until(lambda: "alpha" not in self.scheduler._admitted))
+
+    async def test_the_wire_definition_survives_the_plugin_lifecycle(self) -> None:
+        """A plugin unload deactivates its registry entries - the wire
+        definition rides along. The next send must re-activate it, not
+        reject every submission for that plugin."""
+        task = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "completed")
+        self.task_runner.deactivate_plugin_tasks("p")  # the unload
+        nxt = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(nxt)
+        self.assertEqual(nxt.status, "completed")
+
+
 # ------------------------------------------- backoff cancel latency (round 2)
 # (TestBackoffInterruption removed: retries carry no scheduler
 # delay anymore — there is no backoff sleep to interrupt. Cancel
@@ -1133,6 +1203,7 @@ class TestValidation(SchedulerTestBase):
         for kwargs in cases:
             with self.subTest(**kwargs), self.assertRaises(SchedulerError):
                 self.scheduler.submit(**kwargs)
+
     async def test_submit_carries_target_channel_id(self) -> None:
         """Track A forward tasks carry their destination through to the
         Task (review round: as_dict too — the in-memory history and

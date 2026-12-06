@@ -38,7 +38,7 @@ from libzentsuite.core.task_runtime.events import (
     TaskExecutionSucceeded,
 )
 from libzentsuite.core.task_runtime.execution import TaskExecutionState
-from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.registry import TaskRegistry, TaskRegistryError
 from libzentsuite.core.task_runtime.retry import RetryPolicy
 from libzentsuite.core.task_runtime.runner import TaskRunner
 
@@ -1588,6 +1588,49 @@ class TaskServicesWiringTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(runner.wait(held.execution_id), timeout=2.0)
         plain_out = await asyncio.wait_for(runner.wait(plain_sub.execution_id), timeout=2.0)
         self.assertEqual(plain_out.state, TaskExecutionState.SUCCEEDED)
+
+    async def test_the_exemption_requires_a_declared_bound(self) -> None:
+        """The reservation's own floor: exemption moves the bound to the
+        policy scope - it never removes bounds entirely. A boundless
+        exemption would bypass every runner-owned limit."""
+        with self.assertRaises(ValueError):
+            TaskExecutionPolicy(exempt_from_runner_bounds=True)
+        TaskExecutionPolicy(exempt_from_runner_bounds=True, max_concurrency=1)  # legal
+
+    async def test_the_plugin_path_refuses_the_exemption(self) -> None:
+        """Plugin-declared definitions may not lift themselves out of the
+        runner's bounds - the exemption is the framework's wire lane."""
+        exempt_def = _definition(
+            task_id="rogue",
+            policy=TaskExecutionPolicy(
+                concurrency_scope="definition", max_concurrency=1, exempt_from_runner_bounds=True
+            ),
+        )
+        runner = TaskRunner(self.registry, self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        with self.assertRaises(TaskRegistryError):
+            runner.register_definition(exempt_def)
+
+    async def test_terminal_records_evict_beyond_the_retention_bound(self) -> None:
+        """Bounded retention: the newest N terminal records stay
+        resolvable for late waiters; older ids evict (the durable trail
+        lives in the writer, not in memory). Parked waiters hold the
+        record object itself, so eviction never strands one."""
+        self.registry.register(_definition())
+        runner = TaskRunner(self.registry, self.bus, max_retained_records=2)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        ids: list[str] = []
+        for _ in range(4):
+            sub = await runner.submit("example_plugin", "collect_data", account_id="a", payload={})
+            await asyncio.wait_for(runner.wait(sub.execution_id), timeout=2.0)
+            ids.append(sub.execution_id)
+        # the newest two remain resolvable...
+        self.assertIs(runner.get_status(ids[-1]), TaskExecutionState.SUCCEEDED)
+        self.assertIs(runner.get_status(ids[-2]), TaskExecutionState.SUCCEEDED)
+        # ...the oldest two evicted (unknown-id contract: KeyError)
+        for evicted in ids[:2]:
+            with self.assertRaises(KeyError):
+                runner.get_status(evicted)
 
 
 if __name__ == "__main__":

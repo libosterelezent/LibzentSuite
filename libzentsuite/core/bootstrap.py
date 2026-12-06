@@ -1041,12 +1041,16 @@ async def _assemble(
         schedule_repository=database.task_schedules,
     )
     # stage 6 (the handover): the runner is the wire dispatch authority -
-    # bind it the moment it exists, before any submit can arrive. Its
-    # teardown entry rides FIRST so the REVERSED shutdown stops it LAST:
-    # the wire dispatch must outlive the admission facade and the plugin
-    # drain (the pre-handover order stopped the runner first - nothing on
-    # the wire needed it then).
+    # bind it the moment it exists, before any submit can arrive. The
+    # teardown entries order the REVERSED shutdown as
+    # accounts -> plugins -> SCHEDULER -> RUNNER: the plugin drain's own
+    # sends ride a live wire (both up), the scheduler's estop then drives
+    # every shim terminal and settles its bridges, and only when the
+    # admission facade is fully down does the runner retire the dispatch
+    # itself - nothing on the wire ever outlives its dispatcher, and the
+    # dispatcher never stops under a facade that still wants it.
     scheduler.set_task_runner(task_runner)
+    cleanups.append(("task runner", task_runner.stop))
     cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
 
     plugins = PluginManager(
@@ -1066,12 +1070,10 @@ async def _assemble(
     # 9: the runner's callable contexts resolve the SAME paced
     # per-(account, plugin) pipeline the cog face rides
     task_runner.bind_services(plugins.task_services)
-    # the runner's teardown entry rides BEFORE the plugins' so the REVERSED
-    # shutdown stops it LAST: plugin task submissions fail closed (13.2)
-    # while the plugin drain's own SENDS still ride a live wire (the
-    # scheduler + runner both up); only then does the scheduler stop the
-    # wire and the runner retire the dispatch itself.
-    cleanups.append(("task runner", task_runner.stop))
+    # plugin task submissions fail closed once the reversed shutdown
+    # reaches the runner (13.2); until then the plugin drain's own SENDS
+    # ride a fully live wire. (The runner's teardown entry was registered
+    # at construction - see the stage-6 note there.)
     cleanups.append(("plugins", plugins.close))
     plugins.discover()
     # Plugin dashboard UIs register at BOOT (discovery time) so plugin

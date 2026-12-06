@@ -434,7 +434,15 @@ class SimulationRunner:
                 credential_service=credential_service,
                 cooldowns=cooldowns,
                 plugin_state=plugin_state,
+                # stage 6 parity (review round): production wires the
+                # manager with the runner - plugin TASKS declarations
+                # register and ctx.tasks resolves the SAME facade
+                task_runner=wire_runner,
             )
+            # the callable contexts' paced-services seam (the bootstrap's
+            # bind, mirrored: the sim's wire executions resolve the same
+            # per-(account, plugin) services production provides)
+            wire_runner.bind_services(plugins_mgr.task_services)
             pre_discover_modules = frozenset(sys.modules)
             try:
                 plugins_mgr.discover()

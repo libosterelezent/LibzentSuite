@@ -828,9 +828,31 @@ class TaskScheduler:
         group.add(bridge)  # strong ref: a chain is never GC'd mid-flight
 
         def _reap(done: asyncio.Task[None], group: set[asyncio.Task[None]] = group) -> None:
+            # ALL release bookkeeping lives HERE, not in the coroutine's
+            # finally: a bridge cancelled BEFORE its coroutine first runs
+            # never executes the finally (review round) — the account's
+            # slot would wedge at 1 forever, silently refusing every
+            # later submit. A done-callback runs no matter how the task
+            # ended, including never having started.
             group.discard(done)
             if not group:
                 self._bridges.pop(account, None)
+            remaining = self._admitted.get(account, 0) - 1
+            if remaining > 0:
+                self._admitted[account] = remaining
+            else:
+                self._admitted.pop(account, None)
+            # work that arrived while this chain drained: admit it (the
+            # lane's event-wake semantics — the heap is re-checked after
+            # the count drops, so no submission is stranded)
+            if (
+                self._queues.get(account)
+                and self._runner is not None
+                and not self._sweeping
+                and not self._stopping
+                and not self._stopped
+            ):
+                self._ensure_lane(account)
 
         bridge.add_done_callback(_reap)
 
@@ -841,8 +863,9 @@ class TaskScheduler:
         execution, await the outcome, admit the next head. The
         per-account serialization is the chain itself (one live
         execution at a time), exactly the lane's model. The account's
-        chain slot was claimed at spawn time (``_ensure_lane``); this
-        coroutine only releases it."""
+        chain slot is claimed at spawn time (``_ensure_lane``) and
+        released by the bridge's done-callback — the callback runs for
+        every task ending, including one cancelled before it started."""
         try:
             while True:
                 heap = self._queues.get(account)
@@ -872,22 +895,9 @@ class TaskScheduler:
                     with suppress(Exception):
                         await self._finish(task, STATUS_FAILED, error=detail)
         finally:
-            remaining = self._admitted.get(account, 0) - 1
-            if remaining > 0:
-                self._admitted[account] = remaining
-            else:
-                self._admitted.pop(account, None)
-            # work that arrived while this chain drained: admit it (the
-            # lane's event-wake semantics — the heap is re-checked after
-            # the count drops, so no submission is stranded)
-            if (
-                self._queues.get(account)
-                and self._runner is not None
-                and not self._sweeping
-                and not self._stopping
-                and not self._stopped
-            ):
-                self._ensure_lane(account)
+            # the slot release and the re-arm live in the bridge's
+            # done-callback (_reap) — the single owner of the lifecycle
+            pass
 
     async def _admit_one(self, account: str, task: Task) -> None:
         """Submit one popped task to the runner as a wire execution and
@@ -936,15 +946,40 @@ class TaskScheduler:
                 await self._finish(task, STATUS_CANCELLED)
 
     def _wire_definition(self, plugin: str) -> TaskDefinition:
-        """The plugin's wire definition (lazy, cached): wire-scoped,
-        one lane per account, the account REQUIRED (a send without an
-        account is not a send). Registered through the runner's own
-        idempotent seam — a plugin declaring a colliding task id
-        surfaces as a contained admission failure, never a silent
-        shadow."""
+        """The plugin's wire definition (lazy, cached, LIFECYCLE-CHECKED):
+        wire-scoped, one lane per account, the account REQUIRED (a send
+        without an account is not a send). The cache is verified on
+        every admission, because the definition's registry lifecycle is
+        not the scheduler's own: a plugin unload DEACTIVATES it with
+        everything else under the key, and the plugin's reload
+        re-registers its own tasks, never ours (review round: without
+        the re-registration every later send for that plugin was
+        REJECTED). A foreign task holding the key — a plugin shadowing
+        the wire id — fails LOUD: the chain contains it as a task
+        failure, never the runner's silent callable substitution."""
         definition = self._wire_defs.get(plugin)
         if definition is not None:
+            active = self._runner.resolve_definition(plugin, WIRE_TASK_ID)
+            if active is definition:
+                return definition
+            if active is not None:
+                raise SchedulerError(
+                    f"task id {WIRE_TASK_ID!r} of plugin {plugin!r} is held by a"
+                    " plugin-declared definition - a plugin may not shadow"
+                    " the wire lane"
+                )
+            # deactivated by the plugin's lifecycle: re-activate ours
+            self._runner.register_framework_definition(definition)
             return definition
+        # first (or forgotten) construction: check for a foreign holder
+        # BEFORE registering - the clear failure names the shadow, not
+        # the registry's generic duplicate text
+        if self._runner.resolve_definition(plugin, WIRE_TASK_ID) is not None:
+            raise SchedulerError(
+                f"task id {WIRE_TASK_ID!r} of plugin {plugin!r} is held by a"
+                " plugin-declared definition - a plugin may not shadow"
+                " the wire lane"
+            )
         definition = TaskDefinition(
             id=WIRE_TASK_ID,
             name="Wire send",
@@ -959,7 +994,7 @@ class TaskScheduler:
                 exempt_from_runner_bounds=True,
             ),
         )
-        self._runner.register_definition(definition)
+        self._runner.register_framework_definition(definition)
         self._wire_defs[plugin] = definition
         return definition
 
@@ -1693,6 +1728,18 @@ class TaskScheduler:
         task.error = error
         task.result_summary = summary
         task.finished_at = time.time()
+        if status == STATUS_CANCELLED:
+            # the preemption wake (review round): a mid-flight acquire
+            # parks on task.cancel_event for up to a MAX_INTERVAL
+            # cooldown — the user-cancel path flags this via
+            # _flag_cancel, but the estop sweep lands HERE, and without
+            # the flag the wire permit stays held long after stop()
+            # reported "halted" (a re-armed account would queue behind
+            # the zombie). A terminal CANCELLED task WAS cancelled: the
+            # flag is the truth, the wake is the consequence.
+            task.cancelled = True
+            if task.cancel_event is not None:
+                task.cancel_event.set()
         if started_mono is not None:
             duration = time.monotonic() - started_mono
         elif task.started_at is not None:

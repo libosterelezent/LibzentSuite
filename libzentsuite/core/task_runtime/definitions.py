@@ -118,6 +118,13 @@ class TaskExecutionPolicy:
             raise ValueError(
                 f"exempt_from_runner_bounds must be a bool, got {self.exempt_from_runner_bounds!r}"
             )
+        if self.exempt_from_runner_bounds and self.max_concurrency is None:
+            raise ValueError(
+                "exempt_from_runner_bounds requires a declared max_concurrency:"
+                " exemption moves the bound to the policy scope - it never"
+                " removes bounds entirely (a boundless exemption would bypass"
+                " every runner-owned limit)"
+            )
 
 
 @dataclass(frozen=True, slots=True)

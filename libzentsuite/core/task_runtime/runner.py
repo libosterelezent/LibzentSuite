@@ -61,6 +61,7 @@ import itertools
 import logging
 import time
 import uuid
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -315,6 +316,7 @@ class TaskRunner:
         max_per_account: int | None = None,
         persistence: TaskExecutionPersistence | None = None,
         schedule_repository: Any = None,
+        max_retained_records: int = 1000,
     ) -> None:
         if int(max_running) < 1:
             raise ValueError(f"max_running must be >= 1, got {max_running!r}")
@@ -322,6 +324,8 @@ class TaskRunner:
             raise ValueError(f"max_per_plugin must be >= 1 or None, got {max_per_plugin!r}")
         if max_per_account is not None and int(max_per_account) < 1:
             raise ValueError(f"max_per_account must be >= 1 or None, got {max_per_account!r}")
+        if int(max_retained_records) < 1:
+            raise ValueError(f"max_retained_records must be >= 1, got {max_retained_records!r}")
         self._registry = registry
         self._bus = bus
         self._persistence = persistence
@@ -332,6 +336,13 @@ class TaskRunner:
         self._account_buckets: dict[str, _ScopeBucket] = {}
         self._policy_buckets: dict[tuple[str, str | tuple[str, str]], _ScopeBucket] = {}
         self._records: dict[str, _Execution] = {}
+        # bounded terminal retention (review round: the wire lane
+        # multiplies record creation by the send volume — an unbounded
+        # dict is a slow leak): the newest N terminal records stay
+        # resolvable for late waiters; older ids evict from memory. The
+        # durable trail lives in the writer, not here.
+        self._max_retained_records = int(max_retained_records)
+        self._finished_order: deque[str] = deque()
         self._queue: asyncio.PriorityQueue[_QueueEntry] = asyncio.PriorityQueue()
         self._seq = itertools.count()
         self._worker: asyncio.Task[None] | None = None
@@ -645,13 +656,25 @@ class TaskRunner:
         )
 
     def register_definition(self, definition: TaskDefinition) -> None:
-        """Register one task definition into the runtime's registry
-        (the plugin-manager enable path). The scheduler's registry
-        observer unblocks recovered schedules the moment their
-        definitions appear (9.3). Idempotent for an identical
-        re-registration — a second account's instance of the same
-        plugin registers the same class-level definition; a different
-        version under a live key raises through the registry's rules."""
+        """Register one PLUGIN-declared task definition into the
+        runtime's registry (the plugin-manager enable path). The
+        scheduler's registry observer unblocks recovered schedules the
+        moment their definitions appear (9.3). Idempotent for an
+        identical re-registration — a second account's instance of the
+        same plugin registers the same class-level definition; a
+        different version under a live key raises through the registry's
+        rules.
+
+        ``exempt_from_runner_bounds`` is refused here: the exemption is
+        reserved for the framework's own wire definitions
+        (:meth:`register_framework_definition`) — a plugin may not lift
+        itself out of the runner's bounds."""
+        if definition.execution_policy.exempt_from_runner_bounds:
+            raise TaskRegistryError(
+                "exempt_from_runner_bounds is reserved for the framework's"
+                f" wire definitions (task {definition.id!r} of plugin"
+                f" {definition.plugin_id!r} declares it)"
+            )
         try:
             self._registry.register(definition)
         except TaskRegistryError:
@@ -664,6 +687,26 @@ class TaskRunner:
                 definition.plugin_id,
                 definition.version,
             )
+
+    def register_framework_definition(self, definition: TaskDefinition) -> None:
+        """Register one FRAMEWORK-owned definition (the scheduler's
+        wire lane, stage 6): strict — a foreign task already holding the
+        key raises through the registry's rules, never the idempotent
+        swallow (a plugin shadowing the wire id must surface as a
+        dispatch failure, not a silent callable substitution), and a
+        deactivated key re-activates (the wire definition shares the
+        plugin's lifecycle but must outlive it — the plugin's own reload
+        re-registers its tasks, never ours)."""
+        self._registry.register(definition)
+
+    def resolve_definition(self, plugin_id: str, task_id: str) -> TaskDefinition | None:
+        """The ACTIVE definition for a key, or None when absent or
+        deactivated — the scheduler's per-admission wire-lane lifecycle
+        check."""
+        try:
+            return self._registry.resolve(plugin_id, task_id)
+        except TaskRegistryError:
+            return None
 
     def bind_services(self, factory: Callable[[str, str], Any] | None) -> None:
         """Late-bind the (account, plugin) -> paced-services resolver
@@ -1472,6 +1515,14 @@ class TaskRunner:
                 attempts=record.attempts,
             )
             record.done.set()
+            # bounded retention: the record enters the eviction order at
+            # terminal, waiters already woken; parked waiters hold the
+            # object itself, so eviction never strands one
+            self._finished_order.append(record.execution_id)
+            while len(self._finished_order) > self._max_retained_records:
+                evicted_id = self._finished_order.popleft()
+                if self._records.pop(evicted_id, None) is not None:
+                    LOG.debug("evicted terminal execution record %s (retention)", evicted_id)
         return True
 
     def _publish_state_event(
