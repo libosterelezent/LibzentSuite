@@ -1214,6 +1214,20 @@ class TestHistoryAndStats(SchedulerTestBase):
             await scheduler.stop(drain=False)
 
     async def test_stats_counts_and_avg_duration(self) -> None:
+        # "workers" counts LIVE admission chains — the lane model's
+        # idle-lane persistence retired with the lanes. Pinned on both
+        # sides, deterministically: a held send keeps its chain admitted
+        # mid-flight, and the drained scheduler retires every chain (the
+        # old assertion - "idle lanes stay alive" - raced the retirement
+        # and lost on a fast runner: the chain retires a tick or two
+        # AFTER the terminal event the poll keys on).
+        hold = asyncio.Event()
+        self.sender.hold = hold
+        live = self.scheduler.submit("alpha", "p", "message")
+        self.assertTrue(await self.wait_until(lambda: live.status == "running"))
+        self.assertGreaterEqual(self.scheduler.stats()["workers"], 1)
+        hold.set()
+        self.assertTrue(await self.wait_until(lambda: live.status == "completed"))
         ok1 = self.scheduler.submit("alpha", "p", "message")  # ok
         self.assertTrue(await self.wait_until(lambda: ok1.status == "completed"))
         ok2 = self.scheduler.submit("alpha", "p", "message", retries=1)  # retry -> ok
@@ -1227,7 +1241,7 @@ class TestHistoryAndStats(SchedulerTestBase):
         self.assertTrue(await self.wait_until(lambda: slow.status == "timed_out"))
 
         stats = self.scheduler.stats()
-        self.assertEqual(stats["completed"], 2)
+        self.assertEqual(stats["completed"], 3)
         self.assertEqual(stats["failed"], 1)
         self.assertEqual(stats["timed_out"], 1)
         self.assertEqual(stats["cancelled"], 0)
@@ -1235,7 +1249,9 @@ class TestHistoryAndStats(SchedulerTestBase):
         self.assertEqual(stats["running"], 0)
         self.assertGreaterEqual(stats["avg_duration_s"], 0.0)
         self.assertLess(stats["avg_duration_s"], 1.0)
-        self.assertGreaterEqual(stats["workers"], 1)  # idle lanes stay alive
+        self.assertTrue(
+            await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0)
+        )  # drained: every chain retired
 
     async def test_tasks_listing_live_then_finished_newest_last(self) -> None:
         hold = asyncio.Event()
