@@ -35,7 +35,7 @@ jobs:
           ls -1 dist/
 
   # The job name is load-bearing. master's ruleset requires the context
-# BY NAME ("unittest (3.13)"): the leg carries its name LITERALLY in
+  # BY NAME ("unittest (3.13)"): the leg carries its name LITERALLY in
   # the matrix — no expression logic between the matrix and the name a
   # ruleset depends on.
   unittest:
