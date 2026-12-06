@@ -758,7 +758,7 @@ wheels = [
 [[package]]
 name = "discord-py-self"
 version = "2.3.5"
-source = { git = "https://github.com/Demonic1594/better.py-self.git#a8873b510ad1eed44cb6f098e8fb417b83afa61f" }
+source = { git = "https://github.com/Demonic1594/better.py-self.git?rev=a8873b510ad1eed44cb6f098e8fb417b83afa61f#a8873b510ad1eed44cb6f098e8fb417b83afa61f" }
 dependencies = [
     { name = "aiohttp" },
     { name = "audioop-lts" },
@@ -1051,7 +1051,7 @@ dev = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20" },
     { name = "cryptography", specifier = ">=42" },
-    { name = "discord-py-self", git = "https://github.com/Demonic1594/better.py-self.git" },
+    { name = "discord-py-self", git = "https://github.com/Demonic1594/better.py-self.git?rev=a8873b510ad1eed44cb6f098e8fb417b83afa61f" },
     { name = "fastapi", specifier = ">=0.162.5" },
     { name = "flet", marker = "extra == 'ui'", specifier = ">=0.28" },
     { name = "httpx", marker = "extra == 'ui'", specifier = ">=0.28.1" },

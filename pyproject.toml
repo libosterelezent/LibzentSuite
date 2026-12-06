@@ -43,7 +43,7 @@ classifiers = [
 dependencies = [
     "aiosqlite>=0.20",
     "cryptography>=42",
-    "discord.py-self @ git+https://github.com/Demonic1594/better.py-self.git",
+    "discord.py-self @ git+https://github.com/Demonic1594/better.py-self.git@a8873b510ad1eed44cb6f098e8fb417b83afa61f",
     "fastapi>=0.162.5",
     "pydantic>=2.14",
 ]
