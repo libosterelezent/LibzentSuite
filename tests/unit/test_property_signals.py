@@ -160,15 +160,19 @@ class TestAtLeastOnceDelivery:
             return records, stats, len(calls), ids
 
         records, stats, call_count, ids = asyncio.run(scenario())
-        every_row_terminal = set(records.rows) == records.delivered | set(records.dead)
-        assert every_row_terminal  # nothing silently lost
+        # EVERY accepted row reaches exactly one terminal state —
+        # nothing silently lost, nothing lands in both
+        terminal = records.delivered | set(records.dead)
+        assert set(records.rows) == terminal
+        assert not (records.delivered & set(records.dead))
         if failures_before_success >= DEAD_LETTER_MAX_ATTEMPTS:
-            # the cap: classified dead letter, retained for inspection
-            assert stats["dead"] >= 1
+            # the cap: a row that exhausted its budget is dead, retained
+            # for inspection — never re-delivered, never lost
+            assert records.dead, "the exhausted signal was not dead-lettered"
             assert set(records.dead) <= set(ids)
         else:
-            # at-least-once: the failure was retried to a success
-            assert records.delivered, "a recoverable signal was never delivered"
+            # at-least-once: every recoverable row was delivered
+            assert set(ids) == terminal, "a recoverable signal was never delivered"
         assert call_count >= 1  # at-least-once means at least one attempt
 
     @given(failures=_failures)

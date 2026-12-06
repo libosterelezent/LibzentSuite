@@ -61,14 +61,15 @@ _CONFORMANCE_CHECKS = [
 
 @_SCHEMA.parametrize()
 def test_the_token_gate_fails_closed_everywhere(case: Any) -> None:
-    """No credential -> NEVER a success on any route."""
+    """No credential -> never a success, never a crash."""
     # strip the scheme-generated token too: the property is the
     # gate WITHOUT any credential. 4.35 also fuzzes methods beyond
     # the declared set (a TRACE to a GET route), where 404/405 is the
-    # correct rejection — the invariant is NO UNAUTHENTICATED 2xx
+    # correct rejection — the invariants: NO UNAUTHENTICATED 2xx,
+    # and no 5xx either (a 500 would mean the gate itself crashed)
     case.headers = {k: v for k, v in (case.headers or {}).items() if k != "X-API-Token"}
     response = case.call()
-    assert not 200 <= response.status_code < 300, (
+    assert 300 <= response.status_code < 500, (
         f"{case.method} {case.path} answered {response.status_code} without a token"
     )
 
@@ -103,13 +104,27 @@ def test_the_contract_holds_with_a_valid_token(case: Any) -> None:
 
 def test_the_schema_covers_the_whole_route_surface() -> None:
     """The properties see every declared operation, not a subset."""
-    # the app's own route table is the source of truth the schema
-    # derives from — the floor pins the load-bearing surface
-    operations = {
-        (method, route.path)
+    # BOTH surfaces are checked: the app's route table (what FastAPI
+    # declares) AND the schema's operation list (what schemathesis
+    # actually parametrizes) — a drift between them fails here, and
+    # the floor pins the load-bearing surface on both
+    # method names normalize to the schema's lowercase; FastAPI's own
+    # documentation routes (docs/redoc/openapi.json + their HEAD
+    # twins) are app routes the schema never documents — excluded
+    doc_paths = ("/api/docs", "/docs/oauth2-redirect", "/openapi.json", "/redoc")
+    app_routes = {
+        (method.lower(), route.path)
         for route in _APP.routes
         for method in (getattr(route, "methods", None) or ())
+        if route.path not in doc_paths
     }
+    schema_operations = {
+        (operation.method, operation.path)
+        for entry in _SCHEMA.get_all_operations()
+        if (operation := entry.ok())
+    }
+    assert app_routes == schema_operations, "app routes and schema operations drifted"
+
     floor = {
         ("GET", "/api/status"),
         ("POST", "/api/estop"),
@@ -124,5 +139,7 @@ def test_the_schema_covers_the_whole_route_surface() -> None:
         ("GET", "/api/logs"),
         ("GET", "/api/audit"),
     }
-    missing = floor - operations
-    assert not missing, f"schemathesis does not see routes: {sorted(missing)}"
+    floor = {(method.lower(), path) for method, path in floor}
+    for surface, name in ((app_routes, "app routes"), (schema_operations, "schema operations")):
+        missing = floor - surface
+        assert not missing, f"the {name} surface lost: {sorted(missing)}"

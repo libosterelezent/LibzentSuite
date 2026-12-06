@@ -65,6 +65,7 @@ thread method): a hang fails by name with every thread's stack dumped,
 instead of a leg dying at its ceiling with no attribution.
 
 Soak tests are opt-in: ``LZ_SOAK=1`` (fleet soak) and ``LZ_CHAOS=1`` (chaos
+matrix).
 
 The property and tooling surfaces
 ----------------------------------------
@@ -89,7 +90,6 @@ import-linter enforces the boundaries that still hold from
 deliberately reported, not suppressed — awaiting an owner decision).
 zizmor runs in the security workflow; the config is passed explicitly
 because cwd-auto discovery does not pick it up in every mode.
-matrix).
 
 Suite inventory and techniques: ``knowledgebase/TESTING.md`` (if you
 maintain a local knowledgebase — not shipped in a fresh clone).
