@@ -53,6 +53,28 @@ OTEL_EXPORT_ENV = "LZ_OTEL_EXPORT"
 #: every attribute an exported record may carry — the red line
 ALLOWED_ATTRIBUTES = frozenset({"component_id", "from_state", "to_state", "correlation_id"})
 
+
+async def wait_shielded(close_task: asyncio.Task[None]) -> None:
+    """Await a close task to COMPLETION, surviving repeated
+    cancellations: a cancellation cancels only the awaiting coroutine
+    (the close task itself runs shielded), so the loop repeats until
+    the close actually finishes (review round: advancing on the first
+    cancelled await cleared provider references while a shutdown still
+    flushed - and in the startup rollback could close a reader while
+    its provider still shut down).
+
+    The close task's own exception propagates to the caller.
+    """
+    current = asyncio.current_task()
+    while True:
+        try:
+            await asyncio.shield(close_task)
+            return
+        except asyncio.CancelledError:
+            if current is not None:
+                current.uncancel()
+
+
 #: the export modes, as accepted by :func:`export_mode`
 _MODES = frozenset({"off", "console", "otlp"})
 
@@ -221,14 +243,15 @@ class OverseerOtelBridge:
                 except asyncio.CancelledError:
                     # the shield handed control back while the close keeps
                     # running: uncancel, then WAIT for THIS close to finish
-                    # before touching the next resource - closing a reader
+                    # - to COMPLETION, surviving repeated cancellations -
+                    # before touching the next resource (closing a reader
                     # while its provider still shuts down races the SDK's
-                    # own teardown (review round)
+                    # own teardown; review rounds 2 and 3)
                     task = asyncio.current_task()
                     if task is not None:
                         task.uncancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await close_task
+                    with contextlib.suppress(Exception):
+                        await wait_shielded(close_task)
                 except Exception:
                     pass
             raise
@@ -259,16 +282,16 @@ class OverseerOtelBridge:
                 await asyncio.shield(close_task)
             except asyncio.CancelledError:
                 # the shield handed control back while the close keeps
-                # running: uncancel, then WAIT for THIS close to finish
-                # before advancing - the fields below may only clear once
-                # every close actually completed (review round: aclose
-                # returning meant closed, not still-flushing)
+                # running: uncancel, then WAIT for THIS close to finish -
+                # to COMPLETION, surviving repeated cancellations -
+                # before advancing: the fields below may only clear once
+                # every close actually completed (aclose returning means
+                # closed, never still-flushing; review rounds 2 and 3)
                 cancelled = True
                 task = asyncio.current_task()
                 if task is not None:
                     task.uncancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await close_task
+                await wait_shielded(close_task)
         self._logger_provider = None
         self._meter_provider = None
         if cancelled:

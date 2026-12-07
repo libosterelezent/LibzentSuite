@@ -17,7 +17,6 @@ import io
 import json
 import os
 import sys
-import time
 import types
 import unittest
 from types import SimpleNamespace as NS
@@ -262,26 +261,31 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         """A cancellation arriving during one provider's close must not
         skip the rest (review round: the metric reader used to stay
         active - the framework absorbs the cancellation and its
-        idempotence guard prevented any retry). Entry/release events pin
-        the cancellation point deterministically - no wall-clock sleeps
-        - and the completion ordering is asserted separately from the
+        idempotence guard prevented any retry). The entry signal is a
+        LOOP-THREADSAFE asyncio.Event awaited with a bounded wait_for -
+        no polling, no wall-clock sleeps - the release rides a finally
+        (a failed entry check must not strand the parked worker for its
+        full fallback), and completion is asserted separately from the
         call: aclose returning means CLOSED, not still-flushing."""
         import threading
 
         from libzentsuite.core.overseer.otel import OverseerOtelBridge
 
+        loop = asyncio.get_running_loop()
+
         class _ParkedProvider:
-            """Shutdown signals entry, parks on release, records done."""
+            """Shutdown signals entry (threadsafe asyncio.Event), parks
+            on release, records done."""
 
             def __init__(self) -> None:
-                self.entered = threading.Event()
+                self.entered = asyncio.Event()
                 self.release = threading.Event()
                 self.shutdown_called = False
                 self.shutdown_done = False
 
             def shutdown(self) -> None:
                 self.shutdown_called = True
-                self.entered.set()
+                loop.call_soon_threadsafe(self.entered.set)
                 self.release.wait(timeout=10)
                 self.shutdown_done = True
 
@@ -294,12 +298,6 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 self.shutdown_called = True
                 self.shutdown_done = True
 
-        async def _await_event(evt: threading.Event, timeout: float = 2.0) -> bool:
-            deadline = time.monotonic() + timeout
-            while not evt.is_set() and time.monotonic() < deadline:
-                await asyncio.sleep(0.005)
-            return evt.is_set()
-
         logger_provider = _ParkedProvider()
         meter_provider = _InstantProvider()
         bridge = OverseerOtelBridge(
@@ -309,21 +307,26 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         bridge._meter_provider = meter_provider
 
         task = asyncio.ensure_future(bridge.aclose())
-        # the logger close IS in flight - pinned by its entry event
-        self.assertTrue(await _await_event(logger_provider.entered))
-        task.cancel()
-        await asyncio.sleep(0)  # aclose absorbs + parks on the close task
-        logger_provider.release.set()  # the parked close may complete
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        # BOTH providers closed - and the logger's close COMPLETED before
-        # aclose advanced (the retained-task ordering)
-        self.assertTrue(logger_provider.shutdown_called)
-        self.assertTrue(logger_provider.shutdown_done)
-        self.assertTrue(meter_provider.shutdown_called)
-        self.assertTrue(meter_provider.shutdown_done)
-        self.assertIsNone(bridge._logger_provider)
-        self.assertIsNone(bridge._meter_provider)
+        try:
+            # the logger close IS in flight - pinned by its entry event,
+            # awaited (never polled)
+            await asyncio.wait_for(logger_provider.entered.wait(), timeout=2.0)
+            task.cancel()
+            await asyncio.sleep(0)  # aclose absorbs + parks on the close task
+            logger_provider.release.set()  # the parked close may complete
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            # BOTH providers closed - and the logger's close COMPLETED
+            # before aclose advanced (the retained-task ordering)
+            self.assertTrue(logger_provider.shutdown_called)
+            self.assertTrue(logger_provider.shutdown_done)
+            self.assertTrue(meter_provider.shutdown_called)
+            self.assertTrue(meter_provider.shutdown_done)
+            self.assertIsNone(bridge._logger_provider)
+            self.assertIsNone(bridge._meter_provider)
+        finally:
+            # every failure path frees the parked worker
+            logger_provider.release.set()
 
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
