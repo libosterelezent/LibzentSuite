@@ -530,6 +530,12 @@ class Framework:
             except asyncio.CancelledError as exc:
                 if interrupted is None:
                     interrupted = exc
+                # the message rides the record (review round 9): a
+                # cancellation that CARRIES a payload - the otel bridge's
+                # aclose raises CancelledError with the provider-failure
+                # text aboard - must not be reduced to "was cancelled":
+                # operators would see the bridge step cancelled with no
+                # indication the logger flush failed
                 detail = f": {exc}" if str(exc) else ""
                 self.shutdown_failures.append(f"step {label!r} was cancelled{detail}")
                 ROOT_LOGGER.warning(

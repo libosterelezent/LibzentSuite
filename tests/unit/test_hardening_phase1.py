@@ -70,7 +70,10 @@ class TestDatabaseLayer(_TmpCase):
     async def test_failed_migration_is_atomic(self) -> None:
         bad = ((1, "bad", "CREATE TABLE ok_t (x INTEGER);\nTHIS IS NOT SQL;"),)
         db = Database(self.dir / "m.db")
-        with mock.patch("libzentsuite.database.db.MIGRATIONS", bad), self.assertRaises(DatabaseError):
+        with (
+            mock.patch("libzentsuite.database.db.MIGRATIONS", bad),
+            self.assertRaises(DatabaseError),
+        ):
             await db.connect()
         # connection was released and nothing half-applied remained
         self.assertFalse(db.connection.connected)
@@ -514,6 +517,45 @@ class TestBootstrapRobustness(_TmpCase):
         self.assertIn("stop_all exploded", fw.shutdown_failures[0])
         await fw.shutdown()  # idempotent
         self.assertEqual(len(fw.shutdown_failures), 1)  # the retry re-recorded nothing
+
+    async def test_a_cancelled_step_keeps_its_payload_in_the_record(self) -> None:
+        """The Framework.shutdown() boundary (review round 9): the otel
+        bridge's aclose raises CancelledError CARRYING the provider
+        failure text (round 8's coexistence rule). The step runner used
+        to reduce that to 'step 'otel bridge' was cancelled' - the
+        logger flush failure invisible to operators. The message must
+        ride the durable record, and the cancellation must still
+        re-raise after teardown."""
+        db = Database(self.dir / "p.db")
+        creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
+        fw = await build(
+            config_dir=str(self._config()),
+            plugin_dir=str(FIXTURE_PLUGINS),
+            client_factory=lambda n, t: None,
+            credentials=creds,
+            database=db,
+            db_path=str(self.dir / "p.db"),
+            quiet=True,
+        )
+
+        class _CancelledBridge:
+            """aclose as round 8 leaves it: the pending cancellation
+            propagating with the provider failure aboard."""
+
+            async def aclose(self) -> None:
+                raise asyncio.CancelledError("logger provider close failed: chain failed")
+
+        fw._otel_bridge = _CancelledBridge()
+        with self.assertRaises(asyncio.CancelledError):
+            await fw.shutdown()
+        # the DB still closed (every step ran) and the record carries BOTH
+        # the step name AND the provider failure
+        self.assertFalse(db.connection.connected)
+        self.assertEqual(len(fw.shutdown_failures), 1)
+        self.assertIn("otel bridge", fw.shutdown_failures[0])
+        self.assertIn("was cancelled", fw.shutdown_failures[0])
+        self.assertIn("logger provider close failed", fw.shutdown_failures[0])
+        await fw.shutdown()  # idempotent: the retry re-recorded nothing
 
     async def test_boot_logs_are_persisted(self) -> None:
         db = Database(self.dir / "l.db")
