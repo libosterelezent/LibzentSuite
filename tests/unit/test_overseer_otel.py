@@ -571,6 +571,210 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     sys.modules[name] = module
 
+    def _install_failing_gauge_stubs(
+        self, meter: object, logger_provider: object, reader: object, exporter: object
+    ) -> dict[str, object]:
+        """A stub SDK tree whose resources ALL exist and whose gauge
+        registration raises: start() fails with every resource created,
+        so the rollback runs over the full four-resource chain."""
+        import types as types_mod
+
+        def _module(name: str, **attrs: object) -> types_mod.ModuleType:
+            module = types_mod.ModuleType(name)
+            for key, value in attrs.items():
+                setattr(module, key, value)
+            module.__spec__ = importlib.machinery.ModuleSpec(name, None)
+            sys.modules[name] = module
+            return module
+
+        class _Meter:
+            def create_observable_gauge(self, *args: object, **kwargs: object) -> None:
+                raise RuntimeError("gauge registration failed")
+
+        saved = {
+            name: sys.modules.get(name)
+            for name in (
+                "opentelemetry.sdk.logs",
+                "opentelemetry.sdk.logs.export",
+                "opentelemetry.sdk.metrics",
+                "opentelemetry.sdk.metrics.export",
+            )
+        }
+        _module("opentelemetry.sdk.logs", LoggerProvider=lambda **kw: logger_provider)
+        _module(
+            "opentelemetry.sdk.logs.export",
+            SimpleLogRecordProcessor=lambda exporter_: ("processor", exporter_),
+            BatchLogRecordProcessor=lambda exporter_: ("processor", exporter_),
+            ConsoleLogRecordExporter=lambda **kw: exporter,
+        )
+        _module("opentelemetry.sdk.metrics", MeterProvider=lambda **kw: meter)
+        _module(
+            "opentelemetry.sdk.metrics.export",
+            PeriodicExportingMetricReader=lambda exporter_: reader,
+            ConsoleMetricExporter=lambda **kw: ("metric exporter",),
+        )
+        return saved
+
+    @staticmethod
+    def _restore_stubs(saved: dict[str, object]) -> None:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module  # type: ignore[index]
+
+    async def test_the_rollback_closes_the_full_chain_in_reverse_order(self) -> None:
+        """The rollback guidance, finally ORDER-verified (review round 5):
+        all four resources closable, the metric READER parks mid-close -
+        at its entry the meter provider AND the logger provider have
+        already closed (the meter provider strictly before its reader),
+        the exporter has NOT - and after the release the chain completes
+        in reverse-declaration order with the original error
+        propagating."""
+        import threading
+        import types as types_mod
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        loop = asyncio.get_running_loop()
+        closed: list[str] = []
+        reader_entered = asyncio.Event()
+        reader_release = threading.Event()
+
+        class _Closable:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def shutdown(self) -> None:
+                closed.append(self.name)
+
+        class _ParkedReader(_Closable):
+            def __init__(self) -> None:
+                super().__init__("metric_reader")
+
+            def shutdown(self) -> None:
+                closed.append(self.name)
+                loop.call_soon_threadsafe(reader_entered.set)
+                reader_release.wait(timeout=10)
+
+        def _logger_provider_stub() -> types_mod.SimpleNamespace:
+            closer = _Closable("logger_provider")
+            return types_mod.SimpleNamespace(
+                add_log_record_processor=lambda processor: None,
+                get_logger=lambda name: object(),
+                shutdown=closer.shutdown,
+            )
+
+        gauge_meter = types_mod.SimpleNamespace(
+            create_observable_gauge=lambda *a, **k: (_ for _ in ()).throw(
+                RuntimeError("gauge registration failed")
+            )
+        )
+
+        def _meter_provider_stub() -> types_mod.SimpleNamespace:
+            closer = _Closable("meter_provider")
+            return types_mod.SimpleNamespace(
+                get_meter=lambda name: gauge_meter,
+                shutdown=closer.shutdown,
+            )
+
+        logger_provider = _logger_provider_stub()
+        meter_provider = _meter_provider_stub()
+        reader = _ParkedReader()
+        exporter = _Closable("log_exporter")
+
+        saved = self._install_failing_gauge_stubs(meter_provider, logger_provider, reader, exporter)
+        try:
+            bridge = OverseerOtelBridge(
+                NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+            )
+            task = asyncio.ensure_future(bridge.start())
+            try:
+                # the rollback reached the READER's close: it parked. At
+                # this instant the order so far is pinned: the meter
+                # provider and the logger provider closed (the meter
+                # provider STRICTLY BEFORE its reader), the exporter did
+                # not - all checked BEFORE the release
+                await asyncio.wait_for(reader_entered.wait(), timeout=2.0)
+                self.assertEqual(closed, ["meter_provider", "logger_provider", "metric_reader"])
+                reader_release.set()
+                with self.assertRaises(RuntimeError) as ctx:
+                    await task
+                self.assertIn("gauge registration failed", str(ctx.exception))
+                self.assertEqual(
+                    closed,
+                    ["meter_provider", "logger_provider", "metric_reader", "log_exporter"],
+                )
+                self.assertIsNone(bridge._logger_provider)
+                self.assertIsNone(bridge._meter_provider)
+            finally:
+                reader_release.set()
+        finally:
+            self._restore_stubs(saved)
+
+    async def test_the_rollback_continues_past_a_raising_shutdown(self) -> None:
+        """A shutdown that RAISES mid-chain (review round 5's second ask):
+        the LOGGER provider's close raises - the LATER resources (the
+        reader, the exporter) still close, in order, and the ORIGINAL
+        initialization error is the one that propagates."""
+        import types as types_mod
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        closed: list[str] = []
+
+        class _Closable:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def shutdown(self) -> None:
+                closed.append(self.name)
+
+        class _RaisingLoggerCloser(_Closable):
+            def __init__(self) -> None:
+                super().__init__("logger_provider")
+
+            def shutdown(self) -> None:
+                closed.append(self.name)
+                raise RuntimeError("logger provider close failed")
+
+        gauge_meter = types_mod.SimpleNamespace(
+            create_observable_gauge=lambda *a, **k: (_ for _ in ()).throw(
+                RuntimeError("gauge registration failed")
+            )
+        )
+        meter_closer = _Closable("meter_provider")
+        meter_provider = types_mod.SimpleNamespace(
+            get_meter=lambda name: gauge_meter, shutdown=meter_closer.shutdown
+        )
+        logger_closer = _RaisingLoggerCloser()
+        logger_provider = types_mod.SimpleNamespace(
+            add_log_record_processor=lambda processor: None,
+            get_logger=lambda name: object(),
+            shutdown=logger_closer.shutdown,
+        )
+        reader = _Closable("metric_reader")
+        exporter = _Closable("log_exporter")
+
+        saved = self._install_failing_gauge_stubs(meter_provider, logger_provider, reader, exporter)
+        try:
+            bridge = OverseerOtelBridge(
+                NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+            )
+            task = asyncio.ensure_future(bridge.start())
+            with self.assertRaises(RuntimeError) as ctx:
+                await task
+            # the ORIGINAL error, not the closer's
+            self.assertIn("gauge registration failed", str(ctx.exception))
+            self.assertNotIn("close failed", str(ctx.exception))
+            # the chain CONTINUED past the raising close: reader and
+            # exporter both closed, in reverse-declaration order
+            self.assertEqual(
+                closed, ["meter_provider", "logger_provider", "metric_reader", "log_exporter"]
+            )
+        finally:
+            self._restore_stubs(saved)
+
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
             bridge = build_bridge(self.overseer, self.bus)  # type: ignore[arg-type]
