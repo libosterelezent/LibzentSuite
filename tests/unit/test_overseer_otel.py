@@ -17,6 +17,7 @@ import io
 import json
 import os
 import sys
+import threading
 import types
 import unittest
 from types import SimpleNamespace as NS
@@ -327,6 +328,248 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         finally:
             # every failure path frees the parked worker
             logger_provider.release.set()
+
+    async def test_aclose_survives_REPEATED_mid_close_cancellations(self) -> None:
+        """Two cancellations landing while the logger close parks: both
+        are absorbed (each cancels only the await - the close task stays
+        shielded), the close still runs to completion before the meter
+        provider closes, and exactly one cancellation surfaces at the
+        end (review round 4: the single-cancellation test was the only
+        coverage)."""
+        import threading
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        loop = asyncio.get_running_loop()
+
+        class _ParkedProvider:
+            def __init__(self) -> None:
+                self.entered = asyncio.Event()
+                self.release = threading.Event()
+                self.shutdown_called = False
+                self.shutdown_done = False
+
+            def shutdown(self) -> None:
+                self.shutdown_called = True
+                loop.call_soon_threadsafe(self.entered.set)
+                self.release.wait(timeout=10)
+                self.shutdown_done = True
+
+        class _InstantProvider:
+            def __init__(self) -> None:
+                self.shutdown_called = False
+                self.shutdown_done = False
+
+            def shutdown(self) -> None:
+                self.shutdown_called = True
+                self.shutdown_done = True
+
+        logger_provider = _ParkedProvider()
+        meter_provider = _InstantProvider()
+        bridge = OverseerOtelBridge(
+            NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+        )
+        bridge._logger_provider = logger_provider
+        bridge._meter_provider = meter_provider
+
+        task = asyncio.ensure_future(bridge.aclose())
+        try:
+            await asyncio.wait_for(logger_provider.entered.wait(), timeout=2.0)
+            task.cancel()
+            await asyncio.sleep(0)  # absorbed; parked on the close task
+            task.cancel()  # the SECOND cancellation, still mid-close
+            await asyncio.sleep(0)
+            logger_provider.release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(logger_provider.shutdown_done)
+            self.assertTrue(meter_provider.shutdown_called)
+            self.assertTrue(meter_provider.shutdown_done)
+            self.assertIsNone(bridge._logger_provider)
+            self.assertIsNone(bridge._meter_provider)
+        finally:
+            logger_provider.release.set()
+
+    async def test_the_rollback_closes_created_resources_under_repeated_cancellation(self) -> None:
+        """The startup failure path (review round 4's missing coverage):
+        LoggerProvider construction raises AFTER the exporter and reader
+        were created - the rollback closes them; TWO cancellations
+        landing mid-close are absorbed; the ORIGINAL initialization
+        error is the one that propagates."""
+        import types as types_mod
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        loop = asyncio.get_running_loop()
+
+        class _ParkedCloser:
+            def __init__(self) -> None:
+                self.entered = asyncio.Event()
+                self.release = threading.Event()
+                self.shutdown_called = False
+                self.shutdown_done = False
+
+            def shutdown(self) -> None:
+                self.shutdown_called = True
+                loop.call_soon_threadsafe(self.entered.set)
+                self.release.wait(timeout=10)
+                self.shutdown_done = True
+
+        exporter = _ParkedCloser()
+
+        def _module(name: str, **attrs: object) -> types_mod.ModuleType:
+            module = types_mod.ModuleType(name)
+            for key, value in attrs.items():
+                setattr(module, key, value)
+            module.__spec__ = importlib.machinery.ModuleSpec(name, None)
+            sys.modules[name] = module
+            return module
+
+        def _raising_provider(**kwargs: object) -> object:
+            raise RuntimeError("provider construction failed")
+
+        saved = {
+            name: sys.modules.get(name)
+            for name in (
+                "opentelemetry.sdk.logs",
+                "opentelemetry.sdk.logs.export",
+                "opentelemetry.sdk.metrics",
+                "opentelemetry.sdk.metrics.export",
+            )
+        }
+        try:
+            _module(
+                "opentelemetry.sdk.logs",
+                LoggerProvider=_raising_provider,
+            )
+            _module(
+                "opentelemetry.sdk.logs.export",
+                SimpleLogRecordProcessor=lambda exporter_: ("processor", exporter_),
+                BatchLogRecordProcessor=lambda exporter_: ("processor", exporter_),
+                ConsoleLogRecordExporter=lambda **kw: exporter,
+            )
+            _module("opentelemetry.sdk.metrics", MeterProvider=lambda **kw: object())
+            _module(
+                "opentelemetry.sdk.metrics.export",
+                PeriodicExportingMetricReader=lambda exporter_: ("reader", exporter_),
+                ConsoleMetricExporter=lambda **kw: ("metric exporter",),
+            )
+            bridge = OverseerOtelBridge(
+                NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+            )
+            task = asyncio.ensure_future(bridge.start())
+            try:
+                # the rollback reached the exporter's close: it parked
+                await asyncio.wait_for(exporter.entered.wait(), timeout=2.0)
+                task.cancel()
+                await asyncio.sleep(0)  # absorbed, parked on the close
+                task.cancel()  # the SECOND cancellation, still mid-close
+                await asyncio.sleep(0)
+                exporter.release.set()
+                # the ORIGINAL initialization error propagates - not the
+                # cancellations, not the closer's outcome
+                with self.assertRaises(RuntimeError) as ctx:
+                    await task
+                self.assertIn("provider construction failed", str(ctx.exception))
+                self.assertTrue(exporter.shutdown_called)
+                self.assertTrue(exporter.shutdown_done)
+                self.assertIsNone(bridge._logger_provider)
+                self.assertIsNone(bridge._meter_provider)
+            finally:
+                exporter.release.set()
+        finally:
+            for name, module in saved.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
+    async def test_the_rollback_preserves_the_original_error_when_a_cancelled_close_raises(
+        self,
+    ) -> None:
+        """A closer that RAISES after a cancellation (review round 4's
+        third case): the close task completes with the exception, the
+        rollback suppresses it, and the initialization error is still
+        the one that propagates."""
+        import types as types_mod
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        loop = asyncio.get_running_loop()
+
+        class _ParkedRaisingCloser:
+            def __init__(self) -> None:
+                self.entered = asyncio.Event()
+                self.release = threading.Event()
+                self.shutdown_called = False
+                self.raised = False
+
+            def shutdown(self) -> None:
+                self.shutdown_called = True
+                loop.call_soon_threadsafe(self.entered.set)
+                self.release.wait(timeout=10)
+                self.raised = True
+                raise RuntimeError("close failed")
+
+        exporter = _ParkedRaisingCloser()
+
+        def _module(name: str, **attrs: object) -> types_mod.ModuleType:
+            module = types_mod.ModuleType(name)
+            for key, value in attrs.items():
+                setattr(module, key, value)
+            module.__spec__ = importlib.machinery.ModuleSpec(name, None)
+            sys.modules[name] = module
+            return module
+
+        def _raising_provider(**kwargs: object) -> object:
+            raise RuntimeError("provider construction failed")
+
+        saved = {
+            name: sys.modules.get(name)
+            for name in (
+                "opentelemetry.sdk.logs",
+                "opentelemetry.sdk.logs.export",
+                "opentelemetry.sdk.metrics",
+                "opentelemetry.sdk.metrics.export",
+            )
+        }
+        try:
+            _module("opentelemetry.sdk.logs", LoggerProvider=_raising_provider)
+            _module(
+                "opentelemetry.sdk.logs.export",
+                SimpleLogRecordProcessor=lambda exporter_: ("processor", exporter_),
+                BatchLogRecordProcessor=lambda exporter_: ("processor", exporter_),
+                ConsoleLogRecordExporter=lambda **kw: exporter,
+            )
+            _module("opentelemetry.sdk.metrics", MeterProvider=lambda **kw: object())
+            _module(
+                "opentelemetry.sdk.metrics.export",
+                PeriodicExportingMetricReader=lambda exporter_: ("reader", exporter_),
+                ConsoleMetricExporter=lambda **kw: ("metric exporter",),
+            )
+            bridge = OverseerOtelBridge(
+                NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+            )
+            task = asyncio.ensure_future(bridge.start())
+            try:
+                await asyncio.wait_for(exporter.entered.wait(), timeout=2.0)
+                task.cancel()
+                await asyncio.sleep(0)  # absorbed, parked on the close
+                exporter.release.set()  # the closer now RAISES
+                with self.assertRaises(RuntimeError) as ctx:
+                    await task
+                # the ORIGINAL error, not the closer's
+                self.assertIn("provider construction failed", str(ctx.exception))
+                self.assertNotIn("close failed", str(ctx.exception))
+                self.assertTrue(exporter.raised)
+            finally:
+                exporter.release.set()
+        finally:
+            for name, module in saved.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
 
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):

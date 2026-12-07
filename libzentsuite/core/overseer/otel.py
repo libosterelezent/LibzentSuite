@@ -56,23 +56,35 @@ ALLOWED_ATTRIBUTES = frozenset({"component_id", "from_state", "to_state", "corre
 
 async def wait_shielded(close_task: asyncio.Task[None]) -> None:
     """Await a close task to COMPLETION, surviving repeated
-    cancellations: a cancellation cancels only the awaiting coroutine
-    (the close task itself runs shielded), so the loop repeats until
-    the close actually finishes (review round: advancing on the first
-    cancelled await cleared provider references while a shutdown still
-    flushed - and in the startup rollback could close a reader while
-    its provider still shut down).
+    CALLER-SIDE cancellations: each cancels only the awaiting coroutine
+    (the close task itself runs shielded), so the loop repeats while -
+    and only while - the close task is PENDING (a terminal task is
+    never re-awaited: the retry cannot spin on it, review round 4).
 
-    The close task's own exception propagates to the caller.
+    Terminal states, defined and documented:
+    * the close completed, or raised - its outcome (or exception)
+      propagates to the caller;
+    * the close task itself completed AS CANCELLED - an external force
+      (a loop teardown cancels every task) - its CancelledError
+      PROPAGATES: the close did not run to its end. Nothing here can
+      wait on the off-thread worker past its task, by design; the
+      worker is a non-daemon thread the interpreter joins at exit, so
+      an interrupted flush still finishes before the process dies.
     """
     current = asyncio.current_task()
-    while True:
+    while not close_task.done():
         try:
             await asyncio.shield(close_task)
             return
         except asyncio.CancelledError:
+            if close_task.done():
+                break  # finished (or was force-cancelled) in flight
             if current is not None:
                 current.uncancel()
+            continue
+    # the task's true terminal outcome surfaces here: its result, its
+    # exception, or its own task-level cancellation
+    await close_task
 
 
 #: the export modes, as accepted by :func:`export_mode`
@@ -250,7 +262,10 @@ class OverseerOtelBridge:
                     task = asyncio.current_task()
                     if task is not None:
                         task.uncancel()
-                    with contextlib.suppress(Exception):
+                    # suppress the close's own failure AND its
+                    # force-cancellation alike: the initialization error
+                    # is the one that must propagate
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
                         await wait_shielded(close_task)
                 except Exception:
                     pass
