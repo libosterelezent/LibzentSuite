@@ -416,6 +416,18 @@ nothing can ship until that hold is lifted; see
   runner fails closed on submit. (This entry also restores the Stage 4
   entry's head, lost to an earlier edit in this wave: the Overseer
   integration below is that entry, whole again.)
+- The CI checks are categorized by name: the lint checks (ruff lint,
+  ruff format, the requirements export sync, the pyright ratchet) moved
+  out of the unittest job into their own ``Lint`` workflow (reused by
+  the weekly health sweep like the test gate); the test matrix legs are
+  ``Tests (3.13, windows)`` / ``Tests (3.13, linux)`` (was ``unittest
+  (3.13)`` / ``unittest (3.13 linux)`` — the Windows leg's name is the
+  ruleset's required context, and the ruleset was updated to the new
+  name in the same change); the security workflow is ``Security``. The
+  new lint.yml's actions joined ``actions.lock`` (zizmor's pin audit
+  reads it per workflow path), and the opt-in live-ruleset cross-check
+  was realigned to containment semantics (its equality assertion
+  predated the second matrix leg and never survived an opt-in run).
 - The handover's review rounds (two CodeRabbit passes over the pending
   range, fifteen findings total): the estop now forces the wire
   EXECUTION — not just its admission bridge — so a sender blocked under

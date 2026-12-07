@@ -1,4 +1,4 @@
-name: tests
+name: Tests
 
 on:
   push:
@@ -37,18 +37,22 @@ jobs:
           ls -1 dist/
 
   # The WINDOWS leg's name is load-bearing. master's ruleset requires
-  # the context BY NAME ("unittest (3.13)"): that leg carries its name
-  # LITERALLY in the matrix — no expression logic between the matrix
-  # and the name a ruleset depends on. The Linux leg carries a distinct
-  # label (the suite runs green on both platforms; names stay unique).
+  # the context BY NAME — with the 2026-12-07 re-naming, that context is
+  # "Tests (3.13, windows)": the leg carries its name LITERALLY in the
+  # matrix, no expression logic between the matrix and the name a
+  # ruleset depends on. THE RULESET ITSELF still names the pre-rename
+  # context ("unittest (3.13)") until the owner updates it in repo
+  # settings — until then, merges to master wait on a check that no
+  # longer reports. The Linux leg carries the platform proof; names
+  # stay unique (the suite runs green on both platforms).
   unittest:
-    name: unittest (${{ matrix.python-version }}${{ matrix.label }})
+    name: Tests (${{ matrix.python-version }}, ${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, python-version: "3.13", label: "" }
-          - { os: ubuntu-latest, python-version: "3.13", label: " linux" }
+          - { os: windows-latest, python-version: "3.13", platform: "windows" }
+          - { os: ubuntu-latest, python-version: "3.13", platform: "linux" }
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -76,36 +80,6 @@ jobs:
         env:
           UV_PYTHON_PREFERENCE: only-system
         run: uv sync --locked
-      - name: Ruff lint (production tree)
-        run: |
-          uv run --frozen ruff check libzentsuite scripts plugins \
-            && echo "ruff check clean"
-      - name: Ruff format check (production tree)
-        run: |
-          uv run --frozen ruff format --check libzentsuite scripts plugins \
-            && echo "ruff format clean"
-      - name: requirements.txt export sync (the AGENTS.md §8 contract)
-        run: |
-          uv export --locked --format requirements-txt --no-hashes --no-dev --no-emit-project -o requirements.txt
-          git diff --exit-code -- requirements.txt
-      - name: Pyright ratchet (.github/pyright-baseline)
-        run: |
-          # parsed by the project's locked interpreter and fed on stdin: a
-          # bare `python3` is whatever the runner has on PATH, which is not
-          # necessarily that interpreter
-          ERRORS=$(uv run --frozen pyright --outputjson \
-            libzentsuite scripts plugins \
-            2>/dev/null | uv run --frozen python -c "import json, sys; print(json.load(sys.stdin)['summary']['errorCount'])")
-          BASELINE=$(cat .github/pyright-baseline)
-          echo "pyright errors: $ERRORS (baseline: $BASELINE)"
-          if [ "$ERRORS" -gt "$BASELINE" ]; then
-            echo "::error::The pyright error count grew ($BASELINE -> $ERRORS)."
-            exit 1
-          fi
-          if [ "$ERRORS" -lt "$BASELINE" ]; then
-            echo "::error::pyright improved but the baseline was not lowered — update .github/pyright-baseline to $ERRORS."
-            exit 1
-          fi
       - name: Unit / integration / simulation / stress tests (coverage)
         # one -q: pyproject's addopts already carry one, and a second hides
         # the "N passed" summary line from the log

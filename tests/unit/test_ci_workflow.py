@@ -4,10 +4,12 @@ The CI workflow's contracts that nothing online enforces.
 ``.github/workflows/tests.yml`` is read as data. What is pinned here:
 
 * the check name. master's ruleset requires it BY NAME
-  (``unittest (3.13)``): a renamed leg never reports, and every pull
-  request to master then waits on a check that does not exist.
+  (``Tests (3.13, windows)`` since the 2026-12-07 re-naming): a renamed
+  leg never reports, and every pull request to master then waits on a
+  check that does not exist. THE RULESET itself must be updated in repo
+  settings to the new context before the next merge to master.
 * the required (Windows) leg runs on the owner's platform under bash; the
-  Linux leg carries the platform proof, distinct by label.
+  Linux leg carries the platform proof, distinct by its platform name.
 * one step per name, and no bare ``python3``. A duplicated step ran pyright
   twice per leg, and ``python3`` is whichever interpreter the runner has.
 
@@ -40,7 +42,7 @@ CI_PYTHON = "3.13"
 #: A mirror of master's ruleset (``required_status_checks``). Re-verify it
 #: against the live one with ``LZ_CHECK_RULESET=1`` whenever either side
 #: changes.
-RULESET_CONTEXTS = (f"unittest ({CI_PYTHON})",)
+RULESET_CONTEXTS = (f"Tests ({CI_PYTHON}, windows)",)
 
 #: ``python3`` as a whole shell word: not part of a path, a version,
 #: another name or a ``#``-joined word (``/usr/bin/python3``, ``python3.10``,
@@ -103,7 +105,7 @@ def _load_job() -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
 def _leg_name(job: dict[str, Any], leg: dict[str, Any]) -> str:
     out: str = job["name"]
-    for key in ("python-version", "label"):
+    for key in ("python-version", "platform"):
         out = out.replace("${{ matrix." + key + " }}", str(leg[key]))
     return out
 
@@ -177,7 +179,17 @@ class TestWorkflowMatrix(unittest.TestCase):
             for rule in json.loads(rules)
             if rule["type"] == "required_status_checks"
         )
-        self.assertEqual(sorted(self.names), sorted(c["context"] for c in required))
+        # containment, not equality: the ruleset requires the legs it
+        # waits on for merge (the Windows leg), the matrix may carry
+        # more (the Linux platform proof) — the original equality
+        # assertion predated the second leg and never survived an
+        # opt-in run
+        for context in required:
+            self.assertIn(
+                context["context"],
+                self.names,
+                f"the live ruleset requires {context['context']!r}, no leg reports it",
+            )
 
 
 class TestWorkflowSteps(unittest.TestCase):
