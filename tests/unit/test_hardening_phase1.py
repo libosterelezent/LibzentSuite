@@ -557,6 +557,45 @@ class TestBootstrapRobustness(_TmpCase):
         self.assertIn("logger provider close failed", fw.shutdown_failures[0])
         await fw.shutdown()  # idempotent: the retry re-recorded nothing
 
+    async def test_graceful_shutdown_stops_the_task_runner(self) -> None:
+        """The teardown audit's finding (2026-12-08): the Task Runtime's
+        runner had NO step in Framework.shutdown() - its stop lived only
+        in build()'s cleanups (the FAILED-BUILD rollback), so a graceful
+        shutdown left the recurrence timers firing over a closed
+        database and the persistence writer undrained. The runner step
+        now retires the runtime after the plugin drain and before the
+        database closes."""
+        db = Database(self.dir / "tr.db")
+        creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
+        fw = await build(
+            config_dir=str(self._config()),
+            plugin_dir=str(FIXTURE_PLUGINS),
+            client_factory=lambda n, t: None,
+            credentials=creds,
+            database=db,
+            db_path=str(self.dir / "tr.db"),
+            quiet=True,
+        )
+        runner = fw.plugins._task_runner
+
+        from libzentsuite.core.task_runtime.schedules import Recurrence
+        from tests.fixtures.plugins.tasksy import PROBE
+
+        runner.register_definition(PROBE)
+        await runner.schedule("tasksy", "probe", payload={}, recurrence=Recurrence(every_s=0.05))
+        await asyncio.sleep(0.15)  # occurrences run
+
+        await fw.shutdown()
+        # the runner reached its own terminal state
+        self.assertTrue(runner._stopped)
+        # and NOTHING dangles: no recurrence timers, no dispatch worker
+        pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        dangling = [t.get_name() for t in pending if "task-schedule-timer" in t.get_name()]
+        self.assertEqual(dangling, [])
+        # the database closed (the last step) and the teardown was clean
+        self.assertFalse(db.connection.connected)
+        self.assertEqual(fw.shutdown_failures, [])
+
     async def test_boot_logs_are_persisted(self) -> None:
         db = Database(self.dir / "l.db")
         creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})

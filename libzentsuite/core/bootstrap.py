@@ -387,6 +387,7 @@ class Framework:
         overseer: Any = None,
         workspace_reconciler: Any = None,
         otel_bridge: Any = None,
+        task_runner: Any = None,
     ) -> None:
         self.api = api
         self.bus = bus
@@ -426,6 +427,16 @@ class Framework:
         #: path only this owner exists (build()'s cleanups list is the
         # failed-boot rollback, review round)
         self._otel_bridge = otel_bridge
+        #: the Task Runtime runner: stopped AFTER the plugin drain (its
+        #: sends and task submissions ride a live runner until the very
+        #: end; submissions fail closed once it stops, 13.2) and BEFORE
+        #: the database closes (the runner's writer drains inside its
+        #: own teardown). The AUDIT found this step MISSING entirely:
+        #: the runner's stop lived only in build()'s cleanups - the
+        #: FAILURE rollback - so a graceful shutdown left the dispatch
+        #: worker, the recurrence timers, and the persistence writer
+        #: dangling over a closed database
+        self._task_runner = task_runner
 
         # this framework holds one CLAIM on the process-global stderr
         # pipeline — shutdown releases it (the last release stops)
@@ -509,6 +520,11 @@ class Framework:
                 ("overseer telemetry", self._stop_overseer_telemetry),
                 ("stdlib bridge", self._detach_bridge),
                 ("plugin manager", self._close_plugins),
+                # the Task Runtime retires LAST of the live services:
+                # the plugin drain's sends rode the wire above, and its
+                # writer drains (inside the runner's own stop) while
+                # the database below is still open
+                ("task runner", self._stop_task_runner),
                 # the store is a SECOND aiosqlite connection: leaving it open
                 # leaks a non-daemon worker thread that hangs interpreter exit
                 ("plugin-data store", self._close_plugin_data),
@@ -599,6 +615,14 @@ class Framework:
     async def _stop_overseer_telemetry(self) -> None:
         if self.overseer is not None:
             await self.overseer.stop_telemetry()
+
+    async def _stop_task_runner(self) -> None:
+        if self._task_runner is not None:
+            # bounded + single-flight + shielded internally: a slow
+            # teardown joins, a caller cancellation is absorbed by the
+            # step loop (the runner's own stop never re-raises a
+            # cancellation into a second teardown)
+            await self._task_runner.stop(5.0)
 
     async def _stop_workspace_reconciler(self) -> None:
         if self.workspace_reconciler is not None:
@@ -1105,10 +1129,13 @@ async def _assemble(
     # 9: the runner's callable contexts resolve the SAME paced
     # per-(account, plugin) pipeline the cog face rides
     task_runner.bind_services(plugins.task_services)
-    # plugin task submissions fail closed once the reversed shutdown
-    # reaches the runner (13.2); until then the plugin drain's own SENDS
-    # ride a fully live wire. (The runner's teardown entry was registered
-    # at construction - see the stage-6 note there.)
+    # plugin task submissions fail closed once the teardown reaches the
+    # runner (13.2); until then the plugin drain's own SENDS ride a
+    # fully live wire. The runner's success-path teardown is the
+    # Framework's "task runner" step (after the plugin drain, before
+    # the database); this cleanups entry is the FAILED-BUILD rollback
+    # only (the audit found the success path had no runner step at
+    # all - the stage-6 comment here claimed it did)
     cleanups.append(("plugins", plugins.close))
     plugins.discover()
     # Plugin dashboard UIs register at BOOT (discovery time) so plugin
@@ -1318,4 +1345,5 @@ async def _assemble(
         overseer=overseer,
         workspace_reconciler=workspace_reconciler,
         otel_bridge=otel_bridge,
+        task_runner=task_runner,
     )
