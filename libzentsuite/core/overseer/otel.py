@@ -275,58 +275,32 @@ class OverseerOtelBridge:
         self._logger = logger
 
     async def _close_one(self, provider: Any, name: str) -> tuple[str | None, bool]:
-        """Close ONE provider to completion, off-thread, fault-tolerant
-        (review round 7: a failing LOGGER close used to escape the loop
-        and skip the METER provider entirely - the SDK's shutdown chain
-        raises through, and nothing caught it).
-
-        Returns ``(failure, was_cancelled)``: the failure is a recorded
-        message, NEVER a mid-loop raise - the remaining providers still
-        close, aclose's every-step-runs contract. A caller-side
-        cancellation mid-close is absorbed and the close awaited to
-        completion; a close task that raises or completes as
-        force-cancelled is a recorded failure."""
-        close_task = asyncio.ensure_future(asyncio.to_thread(provider.shutdown))
-        try:
-            await asyncio.shield(close_task)
-            return None, False
-        except asyncio.CancelledError:
-            # the shield handed control back while the close keeps
-            # running: uncancel, then WAIT for THIS close to finish -
-            # to COMPLETION, surviving repeated cancellations - before
-            # the caller advances (aclose returning means closed, never
-            # still-flushing; review rounds 2 and 3)
-            task = asyncio.current_task()
-            if task is not None:
-                task.uncancel()
+        """Return the off-thread close failure and whether the caller cancelled."""
+        close_task = asyncio.create_task(asyncio.to_thread(provider.shutdown))
+        caller_cancelled = False
+        while not close_task.done():
             try:
-                await wait_shielded(close_task)
-                return None, True
+                # wait() neither cancels the provider task nor raises its outcome,
+                # so cancellation here can only come from the caller.
+                await asyncio.wait((close_task,))
             except asyncio.CancelledError:
-                # the close task itself was force-cancelled (an external
-                # force): a failure, recorded - never a skip
-                return f"{name} close was force-cancelled", True
-            except Exception as exc:
-                return f"{name} close failed: {exc}", True
+                caller_cancelled = True
+        try:
+            close_task.result()
+        except asyncio.CancelledError:
+            return f"{name} close was force-cancelled", caller_cancelled
         except Exception as exc:
-            # the close raised (the SDK's processor chain does): a
-            # failure, recorded - the meter provider still closes
-            return f"{name} close failed: {exc}", False
+            return f"{name} close failed: {exc}", caller_cancelled
+        return None, caller_cancelled
 
     async def aclose(self) -> None:
         """Detach, then flush (shutdown blocks — it runs off the loop).
 
-        Fault-tolerant and cancellation-safe (review rounds 2-7): EVERY
-        provider closes no matter what the previous close did - a
-        failing close (an exception, or a force-cancelled close task)
-        is recorded and raised AFTER both closes (the framework's own
-        every-step-runs model); a caller-side cancellation mid-close
-        is absorbed so the remaining provider still closes, re-raising
-        at the end; each close is awaited to COMPLETION before the next
-        starts, and the references clear only once both finished. When
-        a failure AND a pending caller cancellation coexist, the
-        CANCELLATION propagates (never dropped by the failure) with the
-        failures carried in its message.
+        The logger close task reaches a terminal state before the meter
+        close starts. Exceptions and cancelled close tasks are reported
+        only after both attempts and after clearing the provider references.
+        Caller cancellation is deferred until then and carries any close
+        failures in its message.
         """
         if self._unsubscribe is not None:
             self._unsubscribe()
