@@ -40,7 +40,7 @@ SCAN_TOOLS: dict[tuple[str, str], tuple[str, bool]] = {
 }
 
 _STOP = {"&&", "||", "|"}
-_JUNK_CHARS = "\"'(){}[]$><"
+_JUNK_CHARS = "\"'(){}[]$><\\"
 
 
 def _is_flag(token: str) -> bool:
@@ -124,6 +124,16 @@ class WorkflowScanPathTests(unittest.TestCase):
                         f"{workflow} step {step_name!r} scans {path!r}, "
                         "which does not exist in the tree",
                     )
+
+    def test_line_continuations_are_not_paths(self) -> None:
+        """A bash line-continuation backslash is shell punctuation, not a
+        scan path: on Windows the bare token accidentally exists (the
+        drive root), on Linux it never does - the first green Windows
+        run masked it until the Linux leg ran the merged tree."""
+        for workflow, step_name in SCAN_TOOLS:
+            for path in _scanned_paths(workflow, step_name):
+                with self.subTest(workflow=workflow, step=step_name, path=path):
+                    self.assertNotIn("\\", path)
 
     def test_every_scan_surface_covers_the_production_tree(self) -> None:
         for workflow, step_name in SCAN_TOOLS:
