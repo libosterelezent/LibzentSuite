@@ -775,6 +775,89 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self._restore_stubs(saved)
 
+    async def test_the_rollback_cancellation_does_not_overtake_the_provider(self) -> None:
+        """The cancellation-ORDER case (review round 6, the thread's
+        remaining ask): the METER PROVIDER - the FIRST resource in the
+        rollback chain - parks mid-close. A cancellation lands while it
+        parks: the READER must not close during the absorption window
+        (the cleanup must not advance past an unfinished provider);
+        only after the provider's close actually completes do the
+        logger provider, the reader, and the exporter close, in order,
+        and the original initialization error propagates."""
+        import threading
+        import types as types_mod
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        loop = asyncio.get_running_loop()
+        closed: list[str] = []
+        meter_entered = asyncio.Event()
+        meter_release = threading.Event()
+
+        class _Closable:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def shutdown(self) -> None:
+                closed.append(self.name)
+
+        gauge_meter = types_mod.SimpleNamespace(
+            create_observable_gauge=lambda *a, **k: (_ for _ in ()).throw(
+                RuntimeError("gauge registration failed")
+            )
+        )
+
+        def _meter_provider_stub() -> types_mod.SimpleNamespace:
+            def shutdown() -> None:
+                closed.append("meter_provider")
+                loop.call_soon_threadsafe(meter_entered.set)
+                meter_release.wait(timeout=10)
+
+            return types_mod.SimpleNamespace(get_meter=lambda name: gauge_meter, shutdown=shutdown)
+
+        logger_closer = _Closable("logger_provider")
+        logger_provider = types_mod.SimpleNamespace(
+            add_log_record_processor=lambda processor: None,
+            get_logger=lambda name: object(),
+            shutdown=logger_closer.shutdown,
+        )
+        reader = _Closable("metric_reader")
+        exporter = _Closable("log_exporter")
+        meter_provider = _meter_provider_stub()
+
+        saved = self._install_failing_gauge_stubs(meter_provider, logger_provider, reader, exporter)
+        try:
+            bridge = OverseerOtelBridge(
+                NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+            )
+            task = asyncio.ensure_future(bridge.start())
+            try:
+                # the rollback reached the METER PROVIDER's close: it
+                # parked (the first resource in the chain)
+                await asyncio.wait_for(meter_entered.wait(), timeout=2.0)
+                self.assertEqual(closed, ["meter_provider"])
+                # a cancellation lands while the provider's close is
+                # parked: absorbed - and the cleanup does NOT advance:
+                task.cancel()
+                await asyncio.sleep(0)
+                # THE ORDERING UNDER CANCELLATION: the reader is still
+                # closed - nothing overtook the unfinished provider
+                self.assertEqual(closed, ["meter_provider"])
+                # the provider's close now completes; only then does the
+                # rest of the chain close, in order
+                meter_release.set()
+                with self.assertRaises(RuntimeError) as ctx:
+                    await task
+                self.assertIn("gauge registration failed", str(ctx.exception))
+                self.assertEqual(
+                    closed,
+                    ["meter_provider", "logger_provider", "metric_reader", "log_exporter"],
+                )
+            finally:
+                meter_release.set()
+        finally:
+            self._restore_stubs(saved)
+
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
             bridge = build_bridge(self.overseer, self.bus)  # type: ignore[arg-type]
