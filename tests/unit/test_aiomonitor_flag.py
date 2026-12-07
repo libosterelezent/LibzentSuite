@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import io
 import sys
+import time
 import threading
 import types
 import unittest
@@ -101,13 +102,24 @@ class AttachAiomonitorTests(unittest.TestCase):
         stderr = io.StringIO()
 
         async def scenario() -> Any:
-            with contextlib.redirect_stderr(stderr):
-                return await attach_aiomonitor(True, timeout_s=0.05)
+            started = time.monotonic()
+            try:
+                with contextlib.redirect_stderr(stderr):
+                    result = await attach_aiomonitor(True, timeout_s=0.05)
+            finally:
+                # release BEFORE asyncio.run() joins the executor: the
+                # worker parks on release for up to 10s and the join
+                # used to eat that whole window (review round)
+                release.set()
+            return result, time.monotonic() - started
 
         with mock.patch(f"{_MONITOR}.reuse_port_supported", return_value=True):
-            self.assertIsNone(asyncio.run(scenario()))
+            result, elapsed = asyncio.run(scenario())
+        self.assertIsNone(result)
         self.assertIn("could not start", stderr.getvalue())
-        release.set()  # let the worker thread finish before the executor joins
+        # the bound is real: an attach timeout substantially longer than
+        # the requested 0.05s is a hang, not a bounded no-op
+        self.assertLess(elapsed, 1.0)
 
     def test_detach_is_inert_for_none(self) -> None:
         detach_aiomonitor(None)  # the flag-off path: no raise, no effect

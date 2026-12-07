@@ -9,6 +9,7 @@ smoke-verified on machines that carry the [otel] extra.
 from __future__ import annotations
 
 import asyncio
+import enum
 import importlib.machinery
 import importlib.util
 import io
@@ -124,6 +125,15 @@ class _FakeMeter:
         self._provider.gauges.append({"name": name, "callbacks": callbacks})
 
 
+class _FakeSeverityNumber(enum.IntEnum):
+    """The SDK's numeric log severities the bridge maps to."""
+
+    INFO = 9
+    WARN = 13
+    ERROR = 17
+    FATAL = 21
+
+
 class _FakeObservation:
     def __init__(self, value: float, attributes: Any = None) -> None:
         self.value = value
@@ -145,6 +155,7 @@ def _install_otel_stubs() -> dict[str, Any]:
         return module
 
     logger_provider.get_logger = lambda name: _FakeLogger(emitted)
+    _module("opentelemetry._logs", SeverityNumber=_FakeSeverityNumber)
     _module("opentelemetry.sdk.logs", LoggerProvider=lambda **kw: logger_provider)
     _module(
         "opentelemetry.sdk.logs.export",
@@ -172,6 +183,7 @@ def _install_otel_stubs() -> dict[str, Any]:
 
 
 _OTEL_STUB_NAMES = (
+    "opentelemetry._logs",
     "opentelemetry.sdk.logs",
     "opentelemetry.sdk.logs.export",
     "opentelemetry.logs",
@@ -240,6 +252,7 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("account alpha", json.dumps(record))
         self.assertEqual(record["severity_text"], "FATAL")
+        self.assertEqual(record["severity_number"], _FakeSeverityNumber.FATAL)
         await bridge.aclose()
         self.assertTrue(self.stubs["logger_provider"].shutdown_called)
         self.assertTrue(self.stubs["meter_provider"].shutdown_called)

@@ -386,6 +386,7 @@ class Framework:
         chain_triggers: _TerminalTriggerNursery | None = None,
         overseer: Any = None,
         workspace_reconciler: Any = None,
+        otel_bridge: Any = None,
     ) -> None:
         self.api = api
         self.bus = bus
@@ -420,6 +421,11 @@ class Framework:
         self.workspace_reconciler = workspace_reconciler
         #: owns the terminal-trigger tasks; shutdown closes it FIRST
         self.chain_triggers = chain_triggers or _TerminalTriggerNursery()
+        #: the OTel bridge (None when export is off): closed during
+        #: shutdown AFTER health-event production stops - on the SUCCESS
+        #: path only this owner exists (build()'s cleanups list is the
+        # failed-boot rollback, review round)
+        self._otel_bridge = otel_bridge
 
         # this framework holds one CLAIM on the process-global stderr
         # pipeline — shutdown releases it (the last release stops)
@@ -484,20 +490,31 @@ class Framework:
             # observed the shutdown's own events) and before log
             # persistence (its final telemetry lines ride these sinks)
             ("overseer worker", self._stop_overseer_worker),
-            # QUEUED PERSISTENCE shutdown (agent C contract): drain the log
-            # + audit queues BEFORE closing the DB — bounded, never hangs
-            ("log persistence", self.logs.stop_persistence),
-            ("audit persistence", self.audit.stop_persistence),
-            # the overseer's telemetry drains join the persistence block,
-            # strictly BEFORE the database closes
-            ("overseer telemetry", self._stop_overseer_telemetry),
-            ("stdlib bridge", self._detach_bridge),
-            ("plugin manager", self._close_plugins),
-            # the store is a SECOND aiosqlite connection: leaving it open
-            # leaks a non-daemon worker thread that hangs interpreter exit
-            ("plugin-data store", self._close_plugin_data),
-            ("database", self.database.close),
         ]
+        if self._otel_bridge is not None:
+            # the OTel bridge closes AFTER health-event production stops
+            # (the overseer worker above) and BEFORE the persistence sinks
+            # drain: aclose detaches the bus subscription and flushes the
+            # providers off-thread (review round: the bridge previously
+            # had no owner on the success path)
+            steps.append(("otel bridge", self._otel_bridge.aclose))
+        steps.extend(
+            [
+                # QUEUED PERSISTENCE shutdown (agent C contract): drain the log
+                # + audit queues BEFORE closing the DB — bounded, never hangs
+                ("log persistence", self.logs.stop_persistence),
+                ("audit persistence", self.audit.stop_persistence),
+                # the overseer's telemetry drains join the persistence block,
+                # strictly BEFORE the database closes
+                ("overseer telemetry", self._stop_overseer_telemetry),
+                ("stdlib bridge", self._detach_bridge),
+                ("plugin manager", self._close_plugins),
+                # the store is a SECOND aiosqlite connection: leaving it open
+                # leaks a non-daemon worker thread that hangs interpreter exit
+                ("plugin-data store", self._close_plugin_data),
+                ("database", self.database.close),
+            ]
+        )
         if self._claims_stderr:
             # LAST: release this framework's claim on the process-global
             # pipeline (the LAST release stops it) — placing it after the
@@ -1291,4 +1308,5 @@ async def _assemble(
         chain_triggers=chain_triggers,
         overseer=overseer,
         workspace_reconciler=workspace_reconciler,
+        otel_bridge=otel_bridge,
     )

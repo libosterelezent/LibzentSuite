@@ -51,6 +51,14 @@ def _is_junk(token: str) -> bool:
     return not token or any(char in token for char in _JUNK_CHARS) or token in _STOP
 
 
+def _is_redirection(token: str) -> bool:
+    """A shell redirection (``2>/dev/null``, ``>file``, ``2>&1``): the
+    shell skips it and keeps reading the command - so does the
+    extractor (review round: it used to END the scan list there, and a
+    path after a redirection would never be checked)."""
+    return token.startswith(">") or (len(token) > 1 and token[0].isdigit() and token[1] == ">")
+
+
 def _scan_args(script: str, tool: str, *, skip_subcommand: bool) -> list[str]:
     """The path arguments one tool invocation actually carries.
 
@@ -73,6 +81,9 @@ def _scan_args(script: str, tool: str, *, skip_subcommand: bool) -> list[str]:
     args: list[str] = []
     while index < len(words):
         word = words[index]
+        if _is_redirection(word):
+            index += 1  # the shell reads PAST a redirection - so do we
+            continue
         if _is_flag(word) or _is_junk(word):
             break
         args.append(word)
@@ -138,8 +149,22 @@ class WorkflowScanPathTests(unittest.TestCase):
     def test_every_scan_surface_covers_the_production_tree(self) -> None:
         for workflow, step_name in SCAN_TOOLS:
             with self.subTest(workflow=workflow, step=step_name):
-                self.assertIn("libzentsuite", _scanned_paths(workflow, step_name))
-                self.assertIn("plugins", _scanned_paths(workflow, step_name))
+                # the production scope is exactly three paths
+                # (preflight.sh's contract): a workflow silently dropping
+                # one of them still passed the old two-path check
+                for required in ("libzentsuite", "scripts", "plugins"):
+                    self.assertIn(required, _scanned_paths(workflow, step_name))
+
+    def test_redirection_does_not_end_the_scan_list(self) -> None:
+        """A shell redirection is punctuation the shell reads past: a
+        path declared AFTER it still reaches the tool and must still be
+        checked (review round: the extractor stopped at ``2>/dev/null``
+        and silently accepted the truncated list)."""
+        script = "uv run --frozen pyright libzentsuite 2>/dev/null obsolete_core"
+        self.assertEqual(
+            _scan_args(script, "pyright", skip_subcommand=False),
+            ["libzentsuite", "obsolete_core"],
+        )
 
     def test_the_extractor_surfaces_a_stale_path(self) -> None:
         # the incident's shape, pinned as a property of the extraction:

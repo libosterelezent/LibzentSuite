@@ -24,6 +24,7 @@ extra fields must produce exactly the allow-listed attributes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import time
@@ -164,39 +165,57 @@ class OverseerOtelBridge:
         processor_cls = (
             SimpleLogRecordProcessor if self._mode == "console" else BatchLogRecordProcessor
         )
-        self._logger_provider = LoggerProvider(shutdown_on_exit=False)
-        self._logger_provider.add_log_record_processor(processor_cls(log_exporter))
-        # the provider stays LOCAL (the SDK allows one global assignment
-        # per process; a second bridge would otherwise log into a stopped
-        # provider) — the logger comes from the provider itself
-        self._meter_provider = MeterProvider(metric_readers=[metric_reader])
-        self._logger = self._logger_provider.get_logger("libzentsuite.overseer")
-        meter = self._meter_provider.get_meter("libzentsuite.overseer")
+        # the providers stay LOCAL fields (the SDK allows one global
+        # assignment per process; a second bridge would otherwise log into
+        # a stopped provider) — assigned only on SUCCESS: a raise inside
+        # the block below (processor/provider construction, env-var
+        # validation) must close every resource created so far — bootstrap
+        # registers the cleanup only after start() succeeds (review round)
+        logger_provider: Any = None
+        meter_provider: Any = None
+        try:
+            logger_provider = LoggerProvider(shutdown_on_exit=False)
+            logger_provider.add_log_record_processor(processor_cls(log_exporter))
+            meter_provider = MeterProvider(metric_readers=[metric_reader])
+            logger = logger_provider.get_logger("libzentsuite.overseer")
+            meter = meter_provider.get_meter("libzentsuite.overseer")
 
-        def gauge_observations(options: object) -> list[Observation]:
-            from opentelemetry.metrics import Observation
+            def gauge_observations(options: object) -> list[Observation]:
+                from opentelemetry.metrics import Observation
 
-            return [
-                Observation(
-                    float(HEALTH_SEVERITY.get(HealthState(status.health), 0)),
-                    {
-                        "component_id": status.component_id,
-                        "state": str(status.health),
-                        "kind": status.kind,
-                    },
-                )
-                for status in self._overseer.registry.statuses()
-            ]
+                return [
+                    Observation(
+                        float(HEALTH_SEVERITY.get(HealthState(status.health), 0)),
+                        {
+                            "component_id": status.component_id,
+                            "state": str(status.health),
+                            "kind": status.kind,
+                        },
+                    )
+                    for status in self._overseer.registry.statuses()
+                ]
 
-        meter.create_observable_gauge(
-            "libzentsuite_overseer_component_health",
-            callbacks=[gauge_observations],
-            description="Per-component health severity (0 healthy .. 3 failed)",
-            unit="{severity}",
-        )
-        from libzentsuite.core.event_bus import ComponentHealthChanged
+            meter.create_observable_gauge(
+                "libzentsuite_overseer_component_health",
+                callbacks=[gauge_observations],
+                description="Per-component health severity (0 healthy .. 3 failed)",
+                unit="{severity}",
+            )
+            from libzentsuite.core.event_bus import ComponentHealthChanged
 
-        self._unsubscribe = self._bus.subscribe(ComponentHealthChanged, self._on_health_changed)
+            self._unsubscribe = self._bus.subscribe(ComponentHealthChanged, self._on_health_changed)
+        except BaseException:
+            # partial initialization: close what was created, in reverse
+            # order, before the original error propagates
+            for resource in (meter_provider, logger_provider, metric_reader, log_exporter):
+                closer = getattr(resource, "shutdown", None)
+                if closer is not None:
+                    with contextlib.suppress(Exception):
+                        closer()
+            raise
+        self._logger_provider = logger_provider
+        self._meter_provider = meter_provider
+        self._logger = logger
 
     async def aclose(self) -> None:
         """Detach, then flush (shutdown blocks — it runs off the loop)."""
@@ -218,9 +237,21 @@ class OverseerOtelBridge:
         severity = _SEVERITY.get(HEALTH_SEVERITY.get(HealthState(event.to_state), 0), "INFO")
         if self._logger is None:  # pragma: no cover - defensive, pre-start
             return
+        # the numeric severity rides WITH the text (review round): the
+        # SDK does not derive it, and numeric error/fatal filters cannot
+        # classify records that carry only severity_text
+        from opentelemetry._logs import SeverityNumber
+
+        severity_number = {
+            "INFO": SeverityNumber.INFO,
+            "WARN": SeverityNumber.WARN,
+            "ERROR": SeverityNumber.ERROR,
+            "FATAL": SeverityNumber.FATAL,
+        }.get(severity, SeverityNumber.INFO)
         self._logger.emit(
             timestamp=time.time_ns(),
             severity_text=severity,
+            severity_number=severity_number,
             body=f"component health {attributes['from_state']} -> {attributes['to_state']}",
             attributes=attributes,
         )

@@ -98,6 +98,14 @@ async def run_app(args: argparse.Namespace, argv: list[str]) -> int:
         detach_aiomonitor(monitor)
         print(f"error: cannot boot: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    except BaseException:
+        # boot CANCELLATION and anything the typed handler above does not
+        # name: build() rolled back and re-raises; without this arm the
+        # monitor would outlive the attempt (review round - the detach
+        # previously rode only the typed handler and the app-phase finally,
+        # neither of which a mid-build CancelledError reaches)
+        detach_aiomonitor(monitor)
+        raise
     api = framework.api
     exit_code = 0
     try:

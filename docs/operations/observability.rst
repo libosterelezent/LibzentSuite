@@ -39,7 +39,7 @@ the test suite's probes follow):
 .. code-block:: bash
 
    uv tool install memray                        # once, on Linux/macOS
-   memray run -o memray-log_burst.bin -m libzentsuite -- \\
+   memray run -o memray-log_burst.bin -m libzentsuite -- \
        --bench log_burst --records 20000
    memray flamegraph memray-log_burst.bin        # allocation flamegraph
 
@@ -85,7 +85,8 @@ mode); the default is ``off`` — without the extra or the flag,
 nothing imports and nothing emits. What exports: the component
 health gauge (``libzentsuite_overseer_component_health``, severity 0
 healthy .. 3 failed, per component) and health-transition log records
-carrying the correlation id.
+carrying the correlation id WHEN the transition's producer supplies
+one (the field is omitted from records whose producer left it unset).
 
 **The export contract:** records carry an allow-list —
 ``component_id``, ``from_state``, ``to_state``, ``correlation_id`` —

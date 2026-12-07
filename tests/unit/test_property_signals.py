@@ -166,13 +166,17 @@ class TestAtLeastOnceDelivery:
         assert set(records.rows) == terminal
         assert not (records.delivered & set(records.dead))
         if failures_before_success >= DEAD_LETTER_MAX_ATTEMPTS:
-            # the cap: a row that exhausted its budget is dead, retained
-            # for inspection — never re-delivered, never lost
-            assert records.dead, "the exhausted signal was not dead-lettered"
-            assert set(records.dead) <= set(ids)
+            # the cap: EVERY accepted row exhausted its budget - dead,
+            # retained for inspection, none delivered (review round: the
+            # old subset check accepted a partial dead-letter regression)
+            assert set(records.dead) == set(ids), "an exhausted signal was not dead-lettered"
+            assert not records.delivered, "an exhausted signal was delivered"
         else:
-            # at-least-once: every recoverable row was delivered
-            assert set(ids) == terminal, "a recoverable signal was never delivered"
+            # at-least-once: every recoverable row was DELIVERED (review
+            # round: the terminal union also accepts dead rows - the
+            # branch must prove recovery, not just termination)
+            assert records.delivered == set(ids), "a recoverable signal was never delivered"
+            assert not records.dead, "a recoverable signal was dead-lettered"
         assert call_count >= 1  # at-least-once means at least one attempt
 
     @given(failures=_failures)

@@ -272,7 +272,7 @@ libzentsuite/           the package — the package wave folded every top-level
                         incidents, telemetry, the OTel bridge (opt-in)
     plugin_manager/     discovery, per-account instances, event dispatch
     plugin_base.py      the plugin contract (PluginBase/Context/Services,
-                        COMMANDS + EMITS/FOLLOWS declarations)
+                        COG + EMITS/FOLLOWS + TASKS declarations)
     settings_manager.py ONE settings schema consumed by every surface
     rate_limit_manager/ policies (global/account/plugin/pair), pacing, 429s,
                         effective-config cache, workspace clocks
@@ -289,9 +289,10 @@ libzentsuite/           the package — the package wave folded every top-level
                         simulator/ (complete offline world)
   interfaces/           cli/ (REPL + one-shot), api/ (FastAPI), ui/ (Flet)
   benchmark/            the benchmark subsystem (scenarios, profiling modes)
-plugins/                your plugins (the framework ships with none — the
-                        directory may be empty; test fixtures live under
-                        tests/fixtures/)
+plugins/                your plugins — the framework ships exactly ONE, the
+                        bundled ``ping`` canary plugin (a local-only
+                        heartbeat, default off); test fixtures live under
+                        tests/fixtures/
 tests/unit|integration|simulation|stress   ~1600-test offline suite
 config/                 global settings, rate policies, account files
 ```
