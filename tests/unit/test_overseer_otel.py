@@ -257,6 +257,46 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.stubs["logger_provider"].shutdown_called)
         self.assertTrue(self.stubs["meter_provider"].shutdown_called)
 
+    async def test_aclose_survives_a_mid_close_cancellation(self) -> None:
+        """A cancellation arriving during one provider's close must not
+        skip the rest (review round: the metric reader used to stay
+        active - the framework absorbs the cancellation and its
+        idempotence guard prevented any retry). The shielded close keeps
+        running off-thread; the remaining provider still closes; the
+        cancellation re-raises at the end."""
+        import time as _time
+
+        class _SlowProvider:
+            """A provider whose shutdown parks briefly (off-thread)."""
+
+            def __init__(self) -> None:
+                self.shutdown_called = False
+
+            def shutdown(self) -> None:
+                self.shutdown_called = True
+                _time.sleep(0.1)
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        logger_provider = _SlowProvider()
+        meter_provider = _SlowProvider()
+        bridge = OverseerOtelBridge(
+            NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+        )
+        bridge._logger_provider = logger_provider
+        bridge._meter_provider = meter_provider
+
+        task = asyncio.ensure_future(bridge.aclose())
+        await asyncio.sleep(0.03)  # the first (logger) close is in flight
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        # BOTH providers closed despite the mid-close cancellation
+        self.assertTrue(logger_provider.shutdown_called)
+        self.assertTrue(meter_provider.shutdown_called)
+        self.assertIsNone(bridge._logger_provider)
+        self.assertIsNone(bridge._meter_provider)
+
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
             bridge = build_bridge(self.overseer, self.bus)  # type: ignore[arg-type]

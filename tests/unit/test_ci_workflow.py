@@ -39,10 +39,16 @@ RULESET_BRANCH = "master"
 #: classifiers match it).
 CI_PYTHON = "3.13"
 
-#: A mirror of master's ruleset (``required_status_checks``). Re-verify it
-#: against the live one with ``LZ_CHECK_RULESET=1`` whenever either side
-#: changes.
-RULESET_CONTEXTS = (f"Tests ({CI_PYTHON}, windows)",)
+#: A mirror of master's ruleset (``required_status_checks``) — BOTH
+#: contexts: the required Windows test leg AND the lint gate (a separate
+#: workflow's check since the 2026-12-07 split; requiring it keeps lint
+#: failures blocking merges). Re-verify against the live one with
+#: ``LZ_CHECK_RULESET=1`` whenever either side changes.
+RULESET_CONTEXTS = (f"Tests ({CI_PYTHON}, windows)", "Lint")
+
+#: The subset of the mirror that must be a LEG of the test matrix (the
+#: ``Lint`` context is the lint workflow's own check, verified there).
+MATRIX_REQUIRED = (f"Tests ({CI_PYTHON}, windows)",)
 
 #: ``python3`` as a whole shell word: not part of a path, a version,
 #: another name or a ``#``-joined word (``/usr/bin/python3``, ``python3.10``,
@@ -130,7 +136,7 @@ class TestWorkflowMatrix(unittest.TestCase):
         # ruleset-required name LITERALLY; other legs (the Linux matrix
         # entry) must not displace it — a renamed required leg never
         # reports and every PR to master then blocks
-        for context in RULESET_CONTEXTS:
+        for context in MATRIX_REQUIRED:
             self.assertIn(
                 context,
                 self.names,
@@ -146,11 +152,21 @@ class TestWorkflowMatrix(unittest.TestCase):
     def test_the_required_leg_runs_on_windows(self) -> None:
         # the owner's platform coverage rides the REQUIRED leg (the one
         # the ruleset waits on); other legs may run anywhere
-        required = [leg for leg, name in zip(self.legs, self.names) if name in RULESET_CONTEXTS]
+        required = [leg for leg, name in zip(self.legs, self.names) if name in MATRIX_REQUIRED]
         self.assertTrue(
             required and all(leg["os"].startswith("windows") for leg in required),
             f"the required leg on windows, saw: {[leg['os'] for leg in required]}",
         )
+
+    def test_the_lint_gate_is_part_of_the_mirror(self) -> None:
+        """Offline: the mirrored Lint context is the lint workflow's own
+        check name — a rename on either side drifts the mirror."""
+        lint_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
+        )
+        names = [job.get("name") for job in lint_doc["jobs"].values() if job.get("name")]
+        self.assertIn("Lint", names)
+        self.assertIn("Lint", RULESET_CONTEXTS)
 
     def test_legs_match_the_live_ruleset(self) -> None:
         """Opt-in: ``LZ_CHECK_RULESET=1`` (needs ``gh`` and the network)."""
@@ -179,16 +195,33 @@ class TestWorkflowMatrix(unittest.TestCase):
             for rule in json.loads(rules)
             if rule["type"] == "required_status_checks"
         )
-        # containment, not equality: the ruleset requires the legs it
-        # waits on for merge (the Windows leg), the matrix may carry
-        # more (the Linux platform proof) — the original equality
-        # assertion predated the second leg and never survived an
-        # opt-in run
+        # every live-required context must be reported by SOMEWHERE in
+        # the CI: a matrix leg or the lint workflow's check — a context
+        # nothing reports blocks every merge to master
+        reported = list(self.names)
+        lint_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
+        )
+        for job in lint_doc["jobs"].values():
+            name = job.get("name")
+            if name:
+                reported.append(name)
         for context in required:
             self.assertIn(
                 context["context"],
-                self.names,
-                f"the live ruleset requires {context['context']!r}, no leg reports it",
+                reported,
+                f"the live ruleset requires {context['context']!r}, no check reports it",
+            )
+        # and the mirror is bidirectional: every offline-mirrored context
+        # must be REQUIRED live - a ruleset that dropped the Windows leg
+        # (or trimmed to the Linux one) would otherwise pass the
+        # containment above (review round)
+        live = [c["context"] for c in required]
+        for context in RULESET_CONTEXTS:
+            self.assertIn(
+                context,
+                live,
+                f"the live ruleset does not require the mirrored {context!r}",
             )
 
 

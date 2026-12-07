@@ -24,7 +24,6 @@ extra fields must produce exactly the allow-listed attributes.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import sys
 import time
@@ -206,28 +205,59 @@ class OverseerOtelBridge:
             self._unsubscribe = self._bus.subscribe(ComponentHealthChanged, self._on_health_changed)
         except BaseException:
             # partial initialization: close what was created, in reverse
-            # order, before the original error propagates
+            # order, OFF the loop (aclose()'s precedent - a blocking
+            # shutdown must not stall other coroutines), before the
+            # original error propagates. A cancellation arriving during
+            # the cleanup is absorbed (uncancel) so EVERY resource still
+            # gets its close; the ORIGINAL error re-raises at the end
             for resource in (meter_provider, logger_provider, metric_reader, log_exporter):
                 closer = getattr(resource, "shutdown", None)
-                if closer is not None:
-                    with contextlib.suppress(Exception):
-                        closer()
+                if closer is None:
+                    continue
+                try:
+                    await asyncio.shield(asyncio.to_thread(closer))
+                except asyncio.CancelledError:
+                    task = asyncio.current_task()
+                    if task is not None:
+                        task.uncancel()
+                except Exception:
+                    pass
             raise
         self._logger_provider = logger_provider
         self._meter_provider = meter_provider
         self._logger = logger
 
     async def aclose(self) -> None:
-        """Detach, then flush (shutdown blocks — it runs off the loop)."""
+        """Detach, then flush (shutdown blocks — it runs off the loop).
+
+        Cancellation-safe (review round): a cancellation arriving during
+        one close used to exit BEFORE the meter provider closed — the
+        framework's fault-tolerant steps absorb the cancellation and its
+        idempotence guard prevents any retry, so the metric reader stayed
+        active. Each close is shielded and off-thread now; a mid-close
+        cancellation is absorbed (uncancel) so the remaining resources
+        still close, and the cancellation re-raises at the END.
+        """
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
-        if self._logger_provider is not None:
-            await asyncio.to_thread(self._logger_provider.shutdown)
-            self._logger_provider = None
-        if self._meter_provider is not None:
-            await asyncio.to_thread(self._meter_provider.shutdown)
-            self._meter_provider = None
+        cancelled = False
+        for provider in (self._logger_provider, self._meter_provider):
+            if provider is None:
+                continue
+            try:
+                await asyncio.shield(asyncio.to_thread(provider.shutdown))
+            except asyncio.CancelledError:
+                # the shielded close keeps running off-thread; the
+                # remaining providers still get their turn
+                cancelled = True
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+        self._logger_provider = None
+        self._meter_provider = None
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _on_health_changed(self, event: ComponentHealthChanged) -> None:
         """One transition -> one allow-listed log record."""

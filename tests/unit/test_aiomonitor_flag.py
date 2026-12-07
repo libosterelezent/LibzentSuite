@@ -92,9 +92,11 @@ class AttachAiomonitorTests(unittest.TestCase):
         # the web-UI thread can die before signaling readiness (a port
         # another process owns) — start_monitor then blocks forever; the
         # bounded wait must turn that into a reported no-op
+        entered = threading.Event()
         release = threading.Event()
 
         def start_monitor(loop: Any, *, host: str = "127.0.0.1", **kwargs: Any) -> Any:
+            entered.set()  # the worker IS in the wedge
             release.wait(timeout=10)  # a wedged attach
             return _FakeMonitor()
 
@@ -106,16 +108,22 @@ class AttachAiomonitorTests(unittest.TestCase):
             try:
                 with contextlib.redirect_stderr(stderr):
                     result = await attach_aiomonitor(True, timeout_s=0.05)
+                # captured BEFORE the release below: the worker had
+                # entered and was still blocked when attach gave up
+                entered_when_returned = entered.is_set()
             finally:
                 # release BEFORE asyncio.run() joins the executor: the
                 # worker parks on release for up to 10s and the join
                 # used to eat that whole window (review round)
                 release.set()
-            return result, time.monotonic() - started
+            return result, time.monotonic() - started, entered_when_returned
 
         with mock.patch(f"{_MONITOR}.reuse_port_supported", return_value=True):
-            result, elapsed = asyncio.run(scenario())
+            result, elapsed, entered_when_returned = asyncio.run(scenario())
         self.assertIsNone(result)
+        # the wedge was REAL: the worker entered start_monitor and was
+        # blocked there when the bounded attach returned
+        self.assertTrue(entered_when_returned)
         self.assertIn("could not start", stderr.getvalue())
         # the bound is real: an attach timeout substantially longer than
         # the requested 0.05s is a hang, not a bounded no-op
