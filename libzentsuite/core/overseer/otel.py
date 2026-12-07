@@ -274,41 +274,76 @@ class OverseerOtelBridge:
         self._meter_provider = meter_provider
         self._logger = logger
 
+    async def _close_one(self, provider: Any, name: str) -> tuple[str | None, bool]:
+        """Close ONE provider to completion, off-thread, fault-tolerant
+        (review round 7: a failing LOGGER close used to escape the loop
+        and skip the METER provider entirely - the SDK's shutdown chain
+        raises through, and nothing caught it).
+
+        Returns ``(failure, was_cancelled)``: the failure is a recorded
+        message, NEVER a mid-loop raise - the remaining providers still
+        close, aclose's every-step-runs contract. A caller-side
+        cancellation mid-close is absorbed and the close awaited to
+        completion; a close task that raises or completes as
+        force-cancelled is a recorded failure."""
+        close_task = asyncio.ensure_future(asyncio.to_thread(provider.shutdown))
+        try:
+            await asyncio.shield(close_task)
+            return None, False
+        except asyncio.CancelledError:
+            # the shield handed control back while the close keeps
+            # running: uncancel, then WAIT for THIS close to finish -
+            # to COMPLETION, surviving repeated cancellations - before
+            # the caller advances (aclose returning means closed, never
+            # still-flushing; review rounds 2 and 3)
+            task = asyncio.current_task()
+            if task is not None:
+                task.uncancel()
+            try:
+                await wait_shielded(close_task)
+                return None, True
+            except asyncio.CancelledError:
+                # the close task itself was force-cancelled (an external
+                # force): a failure, recorded - never a skip
+                return f"{name} close was force-cancelled", True
+            except Exception as exc:
+                return f"{name} close failed: {exc}", True
+        except Exception as exc:
+            # the close raised (the SDK's processor chain does): a
+            # failure, recorded - the meter provider still closes
+            return f"{name} close failed: {exc}", False
+
     async def aclose(self) -> None:
         """Detach, then flush (shutdown blocks — it runs off the loop).
 
-        Cancellation-safe (review round): a cancellation arriving during
-        one close used to exit BEFORE the meter provider closed — the
-        framework's fault-tolerant steps absorb the cancellation and its
-        idempotence guard prevents any retry, so the metric reader stayed
-        active. Each close is shielded and off-thread now; a mid-close
-        cancellation is absorbed (uncancel) so the remaining resources
-        still close, and the cancellation re-raises at the END.
+        Fault-tolerant and cancellation-safe (review rounds 2-7): EVERY
+        provider closes no matter what the previous close did - a
+        failing close (an exception, or a force-cancelled close task)
+        is recorded and raised AFTER both closes (the framework's own
+        every-step-runs model); a caller-side cancellation mid-close
+        is absorbed so the remaining provider still closes, re-raising
+        at the end; each close is awaited to COMPLETION before the next
+        starts, and the references clear only once both finished.
         """
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
         cancelled = False
-        for provider in (self._logger_provider, self._meter_provider):
+        failures: list[str] = []
+        for provider, name in (
+            (self._logger_provider, "logger provider"),
+            (self._meter_provider, "meter provider"),
+        ):
             if provider is None:
                 continue
-            close_task = asyncio.ensure_future(asyncio.to_thread(provider.shutdown))
-            try:
-                await asyncio.shield(close_task)
-            except asyncio.CancelledError:
-                # the shield handed control back while the close keeps
-                # running: uncancel, then WAIT for THIS close to finish -
-                # to COMPLETION, surviving repeated cancellations -
-                # before advancing: the fields below may only clear once
-                # every close actually completed (aclose returning means
-                # closed, never still-flushing; review rounds 2 and 3)
-                cancelled = True
-                task = asyncio.current_task()
-                if task is not None:
-                    task.uncancel()
-                await wait_shielded(close_task)
+            failure, was_cancelled = await self._close_one(provider, name)
+            if failure is not None:
+                failures.append(failure)
+            cancelled = cancelled or was_cancelled
         self._logger_provider = None
         self._meter_provider = None
+        if failures:
+            raise RuntimeError("; ".join(failures))
         if cancelled:
             raise asyncio.CancelledError
 

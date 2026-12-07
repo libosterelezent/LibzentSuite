@@ -364,8 +364,18 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 self.shutdown_called = True
                 self.shutdown_done = True
 
+        meter_entered = asyncio.Event()
+
+        class _MeterStartRecorder(_InstantProvider):
+            """Records when the meter close STARTS (the ordering probe:
+            the logger must FINISH before this fires)."""
+
+            def shutdown(self) -> None:
+                loop.call_soon_threadsafe(meter_entered.set)
+                super().shutdown()
+
         logger_provider = _ParkedProvider()
-        meter_provider = _InstantProvider()
+        meter_provider = _MeterStartRecorder()
         bridge = OverseerOtelBridge(
             NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
         )
@@ -379,10 +389,19 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)  # absorbed; parked on the close task
             task.cancel()  # the SECOND cancellation, still mid-close
             await asyncio.sleep(0)
+            # THE ORDERING (review round 7): the logger's close is still
+            # parked - the meter's close must NOT have started; a
+            # wait_shielded that returned early on the second
+            # cancellation would have launched it
+            self.assertFalse(meter_entered.is_set())
+            self.assertFalse(logger_provider.shutdown_done)
             logger_provider.release.set()
             with self.assertRaises(asyncio.CancelledError):
                 await task
             self.assertTrue(logger_provider.shutdown_done)
+            # and only NOW the meter's close ran - the logger finished
+            # strictly first
+            self.assertTrue(meter_entered.is_set())
             self.assertTrue(meter_provider.shutdown_called)
             self.assertTrue(meter_provider.shutdown_done)
             self.assertIsNone(bridge._logger_provider)
@@ -414,6 +433,15 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 loop.call_soon_threadsafe(self.entered.set)
                 self.release.wait(timeout=10)
                 self.shutdown_done = True
+
+        reader_closed: list[str] = []
+
+        class _ClosableReader:
+            """A reader with a real shutdown (review round 7: the old
+            fake was a bare tuple - never closed, never provable)."""
+
+            def shutdown(self) -> None:
+                reader_closed.append("metric_reader")
 
         exporter = _ParkedCloser()
 
@@ -451,7 +479,7 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
             _module("opentelemetry.sdk.metrics", MeterProvider=lambda **kw: object())
             _module(
                 "opentelemetry.sdk.metrics.export",
-                PeriodicExportingMetricReader=lambda exporter_: ("reader", exporter_),
+                PeriodicExportingMetricReader=lambda exporter_: _ClosableReader(),
                 ConsoleMetricExporter=lambda **kw: ("metric exporter",),
             )
             bridge = OverseerOtelBridge(
@@ -465,6 +493,11 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0)  # absorbed, parked on the close
                 task.cancel()  # the SECOND cancellation, still mid-close
                 await asyncio.sleep(0)
+                # the rollback is STILL WAITING for the exporter (review
+                # round 7): a second cancellation that let start() give
+                # up would finish the task here - and the assertions
+                # below would pass vacuously after the release
+                self.assertFalse(task.done())
                 exporter.release.set()
                 # the ORIGINAL initialization error propagates - not the
                 # cancellations, not the closer's outcome
@@ -473,6 +506,8 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("provider construction failed", str(ctx.exception))
                 self.assertTrue(exporter.shutdown_called)
                 self.assertTrue(exporter.shutdown_done)
+                # the reader (closable now, review round 7) closed too
+                self.assertEqual(reader_closed, ["metric_reader"])
                 self.assertIsNone(bridge._logger_provider)
                 self.assertIsNone(bridge._meter_provider)
             finally:
@@ -807,11 +842,18 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+        meter_completed = asyncio.Event()
+
         def _meter_provider_stub() -> types_mod.SimpleNamespace:
             def shutdown() -> None:
-                closed.append("meter_provider")
                 loop.call_soon_threadsafe(meter_entered.set)
                 meter_release.wait(timeout=10)
+                # the COMPLETION stamp (review round 7: the old fake
+                # recorded the START - a premature advance could hide
+                # behind it): the name lands in `closed` only once the
+                # shutdown actually finished
+                closed.append("meter_provider")
+                loop.call_soon_threadsafe(meter_completed.set)
 
             return types_mod.SimpleNamespace(get_meter=lambda name: gauge_meter, shutdown=shutdown)
 
@@ -835,17 +877,25 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 # the rollback reached the METER PROVIDER's close: it
                 # parked (the first resource in the chain)
                 await asyncio.wait_for(meter_entered.wait(), timeout=2.0)
-                self.assertEqual(closed, ["meter_provider"])
-                # a cancellation lands while the provider's close is
-                # parked: absorbed - and the cleanup does NOT advance:
+                # TWO cancellations (review round 7: the requested case
+                # used two): both land while the provider's close is
+                # parked - both absorbed, the cleanup does NOT advance
                 task.cancel()
                 await asyncio.sleep(0)
-                # THE ORDERING UNDER CANCELLATION: the reader is still
-                # closed - nothing overtook the unfinished provider
-                self.assertEqual(closed, ["meter_provider"])
+                task.cancel()
+                await asyncio.sleep(0)
+                # THE ORDERING UNDER REPEATED CANCELLATION: the meter's
+                # close has NOT completed - `closed` is empty, the
+                # completion event unset - the reader is closed nowhere
+                # (nothing overtook the unfinished provider; the START
+                # stamp that used to sit here could mask exactly that)
+                self.assertEqual(closed, [])
+                self.assertFalse(meter_completed.is_set())
+                self.assertFalse(task.done())
                 # the provider's close now completes; only then does the
                 # rest of the chain close, in order
                 meter_release.set()
+                await asyncio.wait_for(meter_completed.wait(), timeout=2.0)
                 with self.assertRaises(RuntimeError) as ctx:
                     await task
                 self.assertIn("gauge registration failed", str(ctx.exception))
@@ -853,10 +903,56 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                     closed,
                     ["meter_provider", "logger_provider", "metric_reader", "log_exporter"],
                 )
+                # the meter's COMPLETION is the first stamp: the reader
+                # closed strictly after the provider finished, under two
+                # cancellations
+                self.assertEqual(closed[0], "meter_provider")
             finally:
                 meter_release.set()
         finally:
             self._restore_stubs(saved)
+
+    async def test_a_failing_logger_close_never_skips_the_meter_provider(self) -> None:
+        """The production bug of round 7 (verified before fixing): a
+        logger-provider shutdown that RAISES - the SDK's processor chain
+        does - used to escape aclose's loop and leave the meter provider
+        (and its metric reader) alive forever. Now: the meter provider
+        still closes, and the failure surfaces AFTER both closes."""
+        import types as types_mod
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        closed: list[str] = []
+
+        class _RaisingLogger:
+            def shutdown(self) -> None:
+                closed.append("logger_provider")
+                raise RuntimeError("logger processor chain failed")
+
+        class _Plain:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def shutdown(self) -> None:
+                closed.append(self.name)
+
+        meter_provider = _Plain("meter_provider")
+        bridge = OverseerOtelBridge(
+            NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+        )
+        bridge._logger_provider = _RaisingLogger()
+        bridge._meter_provider = meter_provider
+
+        with self.assertRaises(RuntimeError) as ctx:
+            await bridge.aclose()
+        # the failure surfaces - naming the logger close - AFTER both
+        self.assertIn("logger provider close failed", str(ctx.exception))
+        self.assertIn("logger processor chain failed", str(ctx.exception))
+        # and the METER PROVIDER STILL CLOSED (the bug: it never did)
+        self.assertEqual(closed, ["logger_provider", "meter_provider"])
+        self.assertIsNone(bridge._logger_provider)
+        self.assertIsNone(bridge._meter_provider)
+        _ = types_mod
 
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
