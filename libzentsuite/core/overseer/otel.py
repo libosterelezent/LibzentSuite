@@ -24,6 +24,7 @@ extra fields must produce exactly the allow-listed attributes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import time
@@ -214,12 +215,20 @@ class OverseerOtelBridge:
                 closer = getattr(resource, "shutdown", None)
                 if closer is None:
                     continue
+                close_task = asyncio.ensure_future(asyncio.to_thread(closer))
                 try:
-                    await asyncio.shield(asyncio.to_thread(closer))
+                    await asyncio.shield(close_task)
                 except asyncio.CancelledError:
+                    # the shield handed control back while the close keeps
+                    # running: uncancel, then WAIT for THIS close to finish
+                    # before touching the next resource - closing a reader
+                    # while its provider still shuts down races the SDK's
+                    # own teardown (review round)
                     task = asyncio.current_task()
                     if task is not None:
                         task.uncancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await close_task
                 except Exception:
                     pass
             raise
@@ -245,15 +254,21 @@ class OverseerOtelBridge:
         for provider in (self._logger_provider, self._meter_provider):
             if provider is None:
                 continue
+            close_task = asyncio.ensure_future(asyncio.to_thread(provider.shutdown))
             try:
-                await asyncio.shield(asyncio.to_thread(provider.shutdown))
+                await asyncio.shield(close_task)
             except asyncio.CancelledError:
-                # the shielded close keeps running off-thread; the
-                # remaining providers still get their turn
+                # the shield handed control back while the close keeps
+                # running: uncancel, then WAIT for THIS close to finish
+                # before advancing - the fields below may only clear once
+                # every close actually completed (review round: aclose
+                # returning meant closed, not still-flushing)
                 cancelled = True
                 task = asyncio.current_task()
                 if task is not None:
                     task.uncancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await close_task
         self._logger_provider = None
         self._meter_provider = None
         if cancelled:

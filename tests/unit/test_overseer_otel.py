@@ -9,18 +9,19 @@ smoke-verified on machines that carry the [otel] extra.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import enum
 import importlib.machinery
 import importlib.util
 import io
 import json
-import contextlib
 import os
 import sys
+import time
 import types
 import unittest
-from typing import Any
 from types import SimpleNamespace as NS
+from typing import Any
 from unittest import mock
 
 from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
@@ -110,7 +111,7 @@ class _FakeMeterProvider:
         self.shutdown_called = False
         self.gauges: list[dict[str, Any]] = []
 
-    def get_meter(self, name: str) -> "_FakeMeter":
+    def get_meter(self, name: str) -> _FakeMeter:
         return _FakeMeter(self)
 
     def shutdown(self) -> None:
@@ -261,25 +262,46 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         """A cancellation arriving during one provider's close must not
         skip the rest (review round: the metric reader used to stay
         active - the framework absorbs the cancellation and its
-        idempotence guard prevented any retry). The shielded close keeps
-        running off-thread; the remaining provider still closes; the
-        cancellation re-raises at the end."""
-        import time as _time
-
-        class _SlowProvider:
-            """A provider whose shutdown parks briefly (off-thread)."""
-
-            def __init__(self) -> None:
-                self.shutdown_called = False
-
-            def shutdown(self) -> None:
-                self.shutdown_called = True
-                _time.sleep(0.1)
+        idempotence guard prevented any retry). Entry/release events pin
+        the cancellation point deterministically - no wall-clock sleeps
+        - and the completion ordering is asserted separately from the
+        call: aclose returning means CLOSED, not still-flushing."""
+        import threading
 
         from libzentsuite.core.overseer.otel import OverseerOtelBridge
 
-        logger_provider = _SlowProvider()
-        meter_provider = _SlowProvider()
+        class _ParkedProvider:
+            """Shutdown signals entry, parks on release, records done."""
+
+            def __init__(self) -> None:
+                self.entered = threading.Event()
+                self.release = threading.Event()
+                self.shutdown_called = False
+                self.shutdown_done = False
+
+            def shutdown(self) -> None:
+                self.shutdown_called = True
+                self.entered.set()
+                self.release.wait(timeout=10)
+                self.shutdown_done = True
+
+        class _InstantProvider:
+            def __init__(self) -> None:
+                self.shutdown_called = False
+                self.shutdown_done = False
+
+            def shutdown(self) -> None:
+                self.shutdown_called = True
+                self.shutdown_done = True
+
+        async def _await_event(evt: threading.Event, timeout: float = 2.0) -> bool:
+            deadline = time.monotonic() + timeout
+            while not evt.is_set() and time.monotonic() < deadline:
+                await asyncio.sleep(0.005)
+            return evt.is_set()
+
+        logger_provider = _ParkedProvider()
+        meter_provider = _InstantProvider()
         bridge = OverseerOtelBridge(
             NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
         )
@@ -287,13 +309,19 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         bridge._meter_provider = meter_provider
 
         task = asyncio.ensure_future(bridge.aclose())
-        await asyncio.sleep(0.03)  # the first (logger) close is in flight
+        # the logger close IS in flight - pinned by its entry event
+        self.assertTrue(await _await_event(logger_provider.entered))
         task.cancel()
+        await asyncio.sleep(0)  # aclose absorbs + parks on the close task
+        logger_provider.release.set()  # the parked close may complete
         with self.assertRaises(asyncio.CancelledError):
             await task
-        # BOTH providers closed despite the mid-close cancellation
+        # BOTH providers closed - and the logger's close COMPLETED before
+        # aclose advanced (the retained-task ordering)
         self.assertTrue(logger_provider.shutdown_called)
+        self.assertTrue(logger_provider.shutdown_done)
         self.assertTrue(meter_provider.shutdown_called)
+        self.assertTrue(meter_provider.shutdown_done)
         self.assertIsNone(bridge._logger_provider)
         self.assertIsNone(bridge._meter_provider)
 
