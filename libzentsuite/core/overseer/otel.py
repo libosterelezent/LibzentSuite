@@ -28,6 +28,7 @@ import contextlib
 import os
 import sys
 import time
+from contextvars import copy_context
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -276,27 +277,40 @@ class OverseerOtelBridge:
 
     async def _close_one(self, provider: Any, name: str) -> tuple[str | None, bool]:
         """Return the off-thread close failure and whether the caller cancelled."""
-        close_task = asyncio.create_task(asyncio.to_thread(provider.shutdown))
-        caller_cancelled = False
-        while not close_task.done():
-            try:
-                # wait() neither cancels the provider task nor raises its outcome,
-                # so cancellation here can only come from the caller.
-                await asyncio.wait((close_task,))
-            except asyncio.CancelledError:
-                caller_cancelled = True
+        loop = asyncio.get_running_loop()
         try:
-            close_task.result()
-        except asyncio.CancelledError:
-            return f"{name} close was force-cancelled", caller_cancelled
-        except Exception as exc:
-            return f"{name} close failed: {exc}", caller_cancelled
-        return None, caller_cancelled
+            worker = loop.run_in_executor(None, copy_context().run, provider.shutdown)
+        except RuntimeError as exc:
+            return f"{name} close failed: {exc}", False
+
+        async def close() -> None:
+            # Cancelling this task must leave the executor future intact.
+            await asyncio.wait((worker,))
+
+        close_task = asyncio.create_task(close())
+        caller_cancelled = False
+        # asyncio.wait does not relay the awaited task's cancellation.
+        # After a force-cancel, the worker may still be flushing.
+        for pending in (close_task, worker):
+            while not pending.done():
+                try:
+                    await asyncio.wait((pending,))
+                except asyncio.CancelledError:
+                    caller_cancelled = True
+
+        failures: list[str] = []
+        if close_task.cancelled():
+            failures.append(f"{name} close was force-cancelled")
+        try:
+            worker.result()
+        except (Exception, asyncio.CancelledError) as exc:
+            failures.append(f"{name} close failed: {exc}")
+        return "; ".join(failures) or None, caller_cancelled
 
     async def aclose(self) -> None:
         """Detach, then flush (shutdown blocks — it runs off the loop).
 
-        The logger close task reaches a terminal state before the meter
+        The logger close task and its worker finish before the meter
         close starts. Exceptions and cancelled close tasks are reported
         only after both attempts and after clearing the provider references.
         Caller cancellation is deferred until then and carries any close

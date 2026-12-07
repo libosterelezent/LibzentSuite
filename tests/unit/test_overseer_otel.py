@@ -21,7 +21,7 @@ import threading
 import types
 import unittest
 from types import SimpleNamespace as NS
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest import mock
 
 from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
@@ -31,9 +31,6 @@ from libzentsuite.core.overseer.otel import (
     export_mode,
     record_attributes,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 def _event(**fields: Any) -> ComponentHealthChanged:
@@ -960,34 +957,37 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
     async def test_provider_task_cancellation_is_distinct_from_caller_cancellation(self) -> None:
         from libzentsuite.core.overseer.otel import OverseerOtelBridge
 
-        to_thread = asyncio.to_thread
+        loop = asyncio.get_running_loop()
         loop_thread = threading.get_ident()
 
         async def check_shutdown(*, cancel_caller: bool) -> None:
+            logger_entered = asyncio.Event()
+            logger_release = threading.Event()
             calls: list[tuple[str, int]] = []
 
             def close_logger() -> None:
+                loop.call_soon_threadsafe(logger_entered.set)
+                logger_release.wait(timeout=10)
                 calls.append(("logger", threading.get_ident()))
 
             def close_meter() -> None:
                 calls.append(("meter", threading.get_ident()))
                 raise RuntimeError("meter shutdown failed")
 
-            async def cancel_logger_task(closer: Callable[[], None]) -> None:
-                await to_thread(closer)
-                if closer is close_logger:
-                    if cancel_caller:
-                        # Cancel the caller as the provider task becomes terminal.
-                        close_task = asyncio.current_task()
-                        assert close_task is not None
-                        close_task.add_done_callback(lambda _: caller.cancel())
-                    raise asyncio.CancelledError
-
             bridge = OverseerOtelBridge(self.overseer, self.bus, mode="console")
             bridge._logger_provider = NS(shutdown=close_logger)
             bridge._meter_provider = NS(shutdown=close_meter)
-            with mock.patch.object(asyncio, "to_thread", new=cancel_logger_task):
-                caller = asyncio.create_task(bridge.aclose())
+            existing_tasks = asyncio.all_tasks()
+            caller = asyncio.create_task(bridge.aclose())
+            try:
+                await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
+                (close_task,) = asyncio.all_tasks() - existing_tasks - {caller}
+                if cancel_caller:
+                    # Cancel the caller as the provider task becomes terminal.
+                    close_task.add_done_callback(lambda _: caller.cancel())
+                close_task.cancel()
+                await asyncio.wait((close_task,))
+                logger_release.set()
                 expected = asyncio.CancelledError if cancel_caller else RuntimeError
                 with self.assertRaisesRegex(
                     expected,
@@ -995,6 +995,10 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                     "meter provider close failed: meter shutdown failed",
                 ):
                     await caller
+                self.assertEqual(caller.cancelling(), int(cancel_caller))
+            finally:
+                logger_release.set()
+                await asyncio.gather(caller, return_exceptions=True)
             self.assertEqual([name for name, _ in calls], ["logger", "meter"])
             self.assertTrue(all(thread != loop_thread for _, thread in calls))
             self.assertIsNone(bridge._logger_provider)
@@ -1005,50 +1009,82 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                 await check_shutdown(cancel_caller=cancel_caller)
 
     async def test_a_pending_cancellation_survives_a_failing_close(self) -> None:
-        """Coexistence (review round 8): a failing logger close AND a
-        caller cancellation landing mid-meter-close. The pending
-        cancellation must still PROPAGATE - never dropped by the
-        failure - with the failure text carried in its message; both
-        providers close; the references clear."""
+        """A logger failure after caller cancellation survives teardown."""
         import threading
 
         from libzentsuite.core.overseer.otel import OverseerOtelBridge
 
         loop = asyncio.get_running_loop()
-        meter_entered = asyncio.Event()
-        meter_release = threading.Event()
+        logger_entered = asyncio.Event()
+        logger_release = threading.Event()
+        meter_closed = threading.Event()
 
         class _RaisingLogger:
             def shutdown(self) -> None:
+                loop.call_soon_threadsafe(logger_entered.set)
+                logger_release.wait(timeout=10)
                 raise RuntimeError("logger processor chain failed")
-
-        class _ParkedMeter:
-            def shutdown(self) -> None:
-                loop.call_soon_threadsafe(meter_entered.set)
-                meter_release.wait(timeout=10)
 
         bridge = OverseerOtelBridge(
             NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
         )
         bridge._logger_provider = _RaisingLogger()
-        bridge._meter_provider = _ParkedMeter()
+        bridge._meter_provider = NS(shutdown=meter_closed.set)
 
         task = asyncio.ensure_future(bridge.aclose())
         try:
-            # the meter's close is parked: the logger's close already
-            # failed (recorded), and the caller cancels NOW
-            await asyncio.wait_for(meter_entered.wait(), timeout=2.0)
+            await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
             task.cancel()
-            await asyncio.sleep(0)  # absorbed; parked on the close task
-            meter_release.set()
+            await asyncio.sleep(0)
+            self.assertFalse(meter_closed.is_set())
+            logger_release.set()
             with self.assertRaises(asyncio.CancelledError) as ctx:
                 await task
-            # the CANCELLATION propagated - and the failure rides in it
-            self.assertIn("logger provider close failed", str(ctx.exception))
+            self.assertIn("logger processor chain failed", str(ctx.exception))
+            self.assertTrue(meter_closed.is_set())
             self.assertIsNone(bridge._logger_provider)
             self.assertIsNone(bridge._meter_provider)
         finally:
-            meter_release.set()
+            logger_release.set()
+
+    async def test_a_force_cancelled_close_waits_for_the_worker_and_reports_failure(self) -> None:
+        import threading
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        loop = asyncio.get_running_loop()
+        logger_entered = asyncio.Event()
+        logger_release = threading.Event()
+        closed: list[str] = []
+
+        def close_logger() -> None:
+            loop.call_soon_threadsafe(logger_entered.set)
+            logger_release.wait(timeout=10)
+            closed.append("logger")
+
+        bridge = OverseerOtelBridge(
+            NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+        )
+        bridge._logger_provider = NS(shutdown=close_logger)
+        bridge._meter_provider = NS(shutdown=lambda: closed.append("meter"))
+
+        existing_tasks = asyncio.all_tasks()
+        task = asyncio.create_task(bridge.aclose())
+        try:
+            await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
+            (close_task,) = asyncio.all_tasks() - existing_tasks - {task}
+            close_task.cancel()
+            await asyncio.wait({close_task})
+            await asyncio.sleep(0)
+            self.assertEqual(closed, [])
+            self.assertFalse(task.done())
+            logger_release.set()
+            with self.assertRaisesRegex(RuntimeError, "logger provider close was force-cancelled"):
+                await task
+            self.assertEqual(closed, ["logger", "meter"])
+        finally:
+            logger_release.set()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
