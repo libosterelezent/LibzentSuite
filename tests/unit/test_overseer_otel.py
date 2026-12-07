@@ -954,6 +954,52 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(bridge._meter_provider)
         _ = types_mod
 
+    async def test_a_pending_cancellation_survives_a_failing_close(self) -> None:
+        """Coexistence (review round 8): a failing logger close AND a
+        caller cancellation landing mid-meter-close. The pending
+        cancellation must still PROPAGATE - never dropped by the
+        failure - with the failure text carried in its message; both
+        providers close; the references clear."""
+        import threading
+
+        from libzentsuite.core.overseer.otel import OverseerOtelBridge
+
+        loop = asyncio.get_running_loop()
+        meter_entered = asyncio.Event()
+        meter_release = threading.Event()
+
+        class _RaisingLogger:
+            def shutdown(self) -> None:
+                raise RuntimeError("logger processor chain failed")
+
+        class _ParkedMeter:
+            def shutdown(self) -> None:
+                loop.call_soon_threadsafe(meter_entered.set)
+                meter_release.wait(timeout=10)
+
+        bridge = OverseerOtelBridge(
+            NS(registry=NS(statuses=lambda: ())), EventBus(), mode="console"
+        )
+        bridge._logger_provider = _RaisingLogger()
+        bridge._meter_provider = _ParkedMeter()
+
+        task = asyncio.ensure_future(bridge.aclose())
+        try:
+            # the meter's close is parked: the logger's close already
+            # failed (recorded), and the caller cancels NOW
+            await asyncio.wait_for(meter_entered.wait(), timeout=2.0)
+            task.cancel()
+            await asyncio.sleep(0)  # absorbed; parked on the close task
+            meter_release.set()
+            with self.assertRaises(asyncio.CancelledError) as ctx:
+                await task
+            # the CANCELLATION propagated - and the failure rides in it
+            self.assertIn("logger provider close failed", str(ctx.exception))
+            self.assertIsNone(bridge._logger_provider)
+            self.assertIsNone(bridge._meter_provider)
+        finally:
+            meter_release.set()
+
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
             bridge = build_bridge(self.overseer, self.bus)  # type: ignore[arg-type]

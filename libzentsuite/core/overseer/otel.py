@@ -323,7 +323,10 @@ class OverseerOtelBridge:
         every-step-runs model); a caller-side cancellation mid-close
         is absorbed so the remaining provider still closes, re-raising
         at the end; each close is awaited to COMPLETION before the next
-        starts, and the references clear only once both finished.
+        starts, and the references clear only once both finished. When
+        a failure AND a pending caller cancellation coexist, the
+        CANCELLATION propagates (never dropped by the failure) with the
+        failures carried in its message.
         """
         if self._unsubscribe is not None:
             self._unsubscribe()
@@ -343,6 +346,12 @@ class OverseerOtelBridge:
         self._logger_provider = None
         self._meter_provider = None
         if failures:
+            if cancelled:
+                # coexistence (review round 8): a pending caller
+                # cancellation still PROPAGATES - it must never be
+                # dropped by a failing close - and the failures ride in
+                # its message so the step recorder loses nothing
+                raise asyncio.CancelledError("; ".join(failures))
             raise RuntimeError("; ".join(failures))
         if cancelled:
             raise asyncio.CancelledError
