@@ -964,6 +964,20 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
             logger_entered = asyncio.Event()
             logger_release = threading.Event()
             calls: list[tuple[str, int]] = []
+            # SUBMISSION order, observed on the loop thread (review
+            # round): the final `calls` order cannot distinguish an
+            # early meter submission from a correct one - the worker
+            # thread's appends interleave arbitrarily. The submission
+            # count pins the real invariant: _close_one never submits
+            # the NEXT close while the previous close is pending. (The
+            # seam is run_in_executor - _close_one dispatches the
+            # worker through it, on the loop thread)
+            submissions: list[int] = []
+            real_run_in_executor = loop.run_in_executor
+
+            def recording_run_in_executor(executor, func, /, *args, **kwargs):
+                submissions.append(len(submissions))
+                return real_run_in_executor(executor, func, *args, **kwargs)
 
             def close_logger() -> None:
                 loop.call_soon_threadsafe(logger_entered.set)
@@ -978,27 +992,34 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
             bridge._logger_provider = NS(shutdown=close_logger)
             bridge._meter_provider = NS(shutdown=close_meter)
             existing_tasks = asyncio.all_tasks()
-            caller = asyncio.create_task(bridge.aclose())
-            try:
-                await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
-                (close_task,) = asyncio.all_tasks() - existing_tasks - {caller}
-                if cancel_caller:
-                    # Cancel the caller as the provider task becomes terminal.
-                    close_task.add_done_callback(lambda _: caller.cancel())
-                close_task.cancel()
-                await asyncio.wait((close_task,))
-                logger_release.set()
-                expected = asyncio.CancelledError if cancel_caller else RuntimeError
-                with self.assertRaisesRegex(
-                    expected,
-                    "logger provider close was force-cancelled; "
-                    "meter provider close failed: meter shutdown failed",
-                ):
-                    await caller
-                self.assertEqual(caller.cancelling(), int(cancel_caller))
-            finally:
-                logger_release.set()
-                await asyncio.gather(caller, return_exceptions=True)
+            with mock.patch.object(loop, "run_in_executor", recording_run_in_executor):
+                caller = asyncio.create_task(bridge.aclose())
+                try:
+                    await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
+                    # the logger's close is pending: ONLY ONE submission
+                    # so far (the logger's) - an early meter submission
+                    # here is exactly the hazard the round names
+                    self.assertEqual(len(submissions), 1)
+                    (close_task,) = asyncio.all_tasks() - existing_tasks - {caller}
+                    if cancel_caller:
+                        # Cancel the caller as the provider task becomes terminal.
+                        close_task.add_done_callback(lambda _: caller.cancel())
+                    close_task.cancel()
+                    await asyncio.wait((close_task,))
+                    logger_release.set()
+                    expected = asyncio.CancelledError if cancel_caller else RuntimeError
+                    with self.assertRaisesRegex(
+                        expected,
+                        "logger provider close was force-cancelled; "
+                        "meter provider close failed: meter shutdown failed",
+                    ):
+                        await caller
+                    self.assertEqual(caller.cancelling(), int(cancel_caller))
+                finally:
+                    logger_release.set()
+                    await asyncio.gather(caller, return_exceptions=True)
+                # both closes were submitted, the logger strictly first
+                self.assertEqual(len(submissions), 2)
             self.assertEqual([name for name, _ in calls], ["logger", "meter"])
             self.assertTrue(all(thread != loop_thread for _, thread in calls))
             self.assertIsNone(bridge._logger_provider)

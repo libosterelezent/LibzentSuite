@@ -528,15 +528,20 @@ class TestBootstrapRobustness(_TmpCase):
         re-raise after teardown."""
         db = Database(self.dir / "p.db")
         creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
-        fw = await build(
-            config_dir=str(self._config()),
-            plugin_dir=str(FIXTURE_PLUGINS),
-            client_factory=lambda n, t: None,
-            credentials=creds,
-            database=db,
-            db_path=str(self.dir / "p.db"),
-            quiet=True,
-        )
+        # ISOLATION (review): with LZ_OTEL_EXPORT set in the dev
+        # environment, build() would start a REAL bridge whose handle
+        # the fake below replaces - orphaning its subscription and
+        # providers, and possibly contacting a real collector
+        with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "off"}):
+            fw = await build(
+                config_dir=str(self._config()),
+                plugin_dir=str(FIXTURE_PLUGINS),
+                client_factory=lambda n, t: None,
+                credentials=creds,
+                database=db,
+                db_path=str(self.dir / "p.db"),
+                quiet=True,
+            )
 
         class _CancelledBridge:
             """aclose as round 8 leaves it: the pending cancellation
@@ -567,15 +572,16 @@ class TestBootstrapRobustness(_TmpCase):
         database closes."""
         db = Database(self.dir / "tr.db")
         creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
-        fw = await build(
-            config_dir=str(self._config()),
-            plugin_dir=str(FIXTURE_PLUGINS),
-            client_factory=lambda n, t: None,
-            credentials=creds,
-            database=db,
-            db_path=str(self.dir / "tr.db"),
-            quiet=True,
-        )
+        with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "off"}):
+            fw = await build(
+                config_dir=str(self._config()),
+                plugin_dir=str(FIXTURE_PLUGINS),
+                client_factory=lambda n, t: None,
+                credentials=creds,
+                database=db,
+                db_path=str(self.dir / "tr.db"),
+                quiet=True,
+            )
         runner = fw.plugins._task_runner
 
         from libzentsuite.core.task_runtime.schedules import Recurrence

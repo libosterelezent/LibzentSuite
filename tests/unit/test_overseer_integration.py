@@ -43,13 +43,22 @@ class _BootedCase(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name)
 
     async def _framework(self) -> Framework:
-        return await build(
-            env_file=str(self.root / "absent.env"),
-            config_dir=str(self.root / "config"),
-            db_path=str(self.root / "state" / "libzent.db"),
-            plugin_dir="tests/fixtures/plugins",
-            quiet=True,
-        )
+        # ISOLATION (review): a developer environment with LZ_OTEL_EXPORT
+        # set would start a REAL bridge whose handle the tests replace
+        # - orphaning its subscription and providers, possibly contacting
+        # a real collector ("no real credentials or network in routine
+        # tests")
+        import os as _os
+        from unittest import mock as _mock
+
+        with _mock.patch.dict(_os.environ, {"LZ_OTEL_EXPORT": "off"}):
+            return await build(
+                env_file=str(self.root / "absent.env"),
+                config_dir=str(self.root / "config"),
+                db_path=str(self.root / "state" / "libzent.db"),
+                plugin_dir="tests/fixtures/plugins",
+                quiet=True,
+            )
 
 
 class BootWiringTests(_BootedCase):
