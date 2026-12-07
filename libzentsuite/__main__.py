@@ -21,6 +21,7 @@ import signal
 import sys
 
 from libzentsuite.core.bootstrap import build
+from libzentsuite.interfaces.cli.monitor import attach_aiomonitor, detach_aiomonitor
 
 
 async def run_sim(
@@ -79,6 +80,11 @@ async def run_app(args: argparse.Namespace, argv: list[str]) -> int:
         logging.getLogger("libzent").info(
             "DEBUG MODE: libzent tree at DEBUG, discord at INFO, DB worker telemetry enabled"
         )
+    # attach BEFORE build: a hanging boot is exactly what the console
+    # is for; a failed attach never blocks the boot (monitor.py
+    # contract — the await is bounded, so a wedged attach cannot hold
+    # the app either)
+    monitor = await attach_aiomonitor(getattr(args, "aiomonitor", False))
     try:
         framework = await build(
             env_file=args.env,
@@ -89,6 +95,7 @@ async def run_app(args: argparse.Namespace, argv: list[str]) -> int:
     except (OSError, ValueError, RuntimeError) as exc:
         # boot-time USER errors (unwritable --db path, malformed config,
         # failed migration): one clean line + exit 2, never a raw traceback
+        detach_aiomonitor(monitor)
         print(f"error: cannot boot: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     api = framework.api
@@ -154,6 +161,7 @@ async def run_app(args: argparse.Namespace, argv: list[str]) -> int:
     finally:
         # ALWAYS runs (start-all failure, Ctrl-C...): a leaked database
         # connection/worker thread can hang process exit
+        detach_aiomonitor(monitor)
         await framework.shutdown()
     return exit_code
 
@@ -238,6 +246,14 @@ def main() -> int:
         "lines (reconnect/close-code visibility), DB "
         "worker telemetry, scheduler pressure in "
         "status",
+    )
+    parser.add_argument(
+        "--aiomonitor",
+        action="store_true",
+        help="attach the aiomonitor debug console on localhost "
+        "(termui :20101, web UI :20102) — opt-in, off by "
+        "default; needs the dev group's aiomonitor package and "
+        "the SO_REUSEPORT socket capability (Linux/macOS)",
     )
     parser.add_argument("--db", default="state/libzent.db", help="sqlite persistence file")
     args, extra = parser.parse_known_args()

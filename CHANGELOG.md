@@ -17,6 +17,42 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
+- The dev toolchain grows teeth: zizmor audits the workflows from a new
+  security.yml leg (its findings fixed — the Dependabot cooldown,
+  persist-credentials: false on every checkout — or justified in
+  .zizmor.yml), import-linter enforces the boundaries that still hold
+  (three live violations reported for an owner decision), Hypothesis
+  property tests pin the rate engine's strictest-wins/floor-holds
+  composition, the workspace transition tables, and the signal
+  outbox's at-least-once delivery (deterministic on CI via the ci
+  profile), and Schemathesis drives the FastAPI app's own schema —
+  no credential ever gets a 2xx, and valid traffic never gets a 5xx.
+  The test matrix gains the Linux leg (the Windows leg keeps the
+  ruleset-required ``unittest (3.13)`` name verbatim).
+- The observability surface: an OpenTelemetry export (the ``[otel]`` extra
+  arms it, ``LZ_OTEL_EXPORT`` gates it — off by default; an observable
+  component-health gauge and correlation-id-tagged transition records,
+  built through a hard attribute allow-list so account identifiers,
+  message content, and credentials never ride; smoke-verified against
+  the real SDK in console mode), the ``--aiomonitor`` debug console
+  (opt-in, localhost-only, capability-gated: aiomonitor 0.7 deadlocks
+  at attach without SO_REUSEPORT, so the probe turns that into a
+  reported no-op), a docs dependency group + a warnings-as-errors
+  Sphinx CI leg, and an operations guide (py-spy and memray profiling
+  — memray carries the explicit non-Windows marker — the console, the
+  export, and read-only Datasette exploration on a credentials-dropped
+  database copy). The docs build is clean after repairing 34 pre-fold
+  autodoc paths, an orphaned plans toctree, the dead design section,
+  and six RST-defective docstrings.
+- The commit gate runs at last: pre-commit joins the dev group (the
+  committed `.pre-commit-config.yaml` never had its tool — nothing
+  installed a hook, so the gate never ran) and its ruff lint+format
+  hooks carry the exact CI scan scope (`libzentsuite scripts plugins`
+  — tests are deliberately not format-clean, and an unscoped hook
+  would reformat whole test files instead of the lines their authors
+  touched). Whitespace hygiene, yaml/toml/merge-conflict checks,
+  gitleaks, and a new detect-private-key hook complete the gate; the
+  first all-files pass landed final newlines on five committed files.
 - The Overseer — the suite's monitoring infrastructure
   (`docs/plans/overseer-future-planned-lifecycle-upgrade.md`, phase 1-4
   landed; task execution and chain execution remain explicit
@@ -143,6 +179,11 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- The Discord fork dependency is pinned: the pyproject declaration
+  carried the fork's moving default branch while the lock resolved
+  one commit — the declaration now pins the locked SHA (a8873b510ad1),
+  with nothing else moving in the re-resolve and requirements.txt
+  re-exported byte-identical.
 - CodeRabbit review configuration migrated to V3 (`version: 3`,
   CLI-validated): the seven per-path review instructions moved to
   `.coderabbit/instructions/*.md`, the knowledge-base scopes to the web
@@ -475,6 +516,36 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The entrypoint references healed: 20 live docs, docstring, and
+  ``.env.example`` references still named ``main.py`` (folded into
+  ``libzentsuite/__main__.py`` with the package wave) — including the
+  live-debugging toolkit's subprocess call, which exec'd the dead
+  file path. The README's layout tree shows the folded package now,
+  and bench_hot's docstring stopped describing the retired
+  dashboard's serializer.
+- The API token gate fails closed: a missing configuration no longer
+  serves every route unauthenticated, the compare is timing-safe
+  (secrets.compare_digest), and /api/ws authenticates on the
+  X-API-Token header BEFORE the handshake completes — a missing,
+  wrong, or unconfigured token rejects the handshake itself (the
+  token never rides the query string; the flet design contract's
+  mandated seam). The token matrix (missing/wrong/correct, HTTP and
+  WebSocket, plus the unconfigured case) is pinned in
+  test_fastapi.AuthGateTests.
+- The security workflow's bandit leg scans the real production tree
+  again (libzentsuite scripts plugins — the list still named the
+  pre-fold layout, so the leg scanned nothing) and the medium the
+  broken scan had been missing is gone at the root: evaluator's
+  telemetry dict named requests tripped B113's HTTP heuristic; it is
+  request_stats now, no suppression. test_ci_workflow gains the
+  stale-list guard (a scan path that stops existing fails the suite)
+  and test_workflow_scan_paths generalizes it to every workflow scan
+  surface — ruff, pyright, pytest, coverage, bandit.
+- The local gate sees the whole production tree: the preflight ruff
+  and pyright legs and the `[tool.pyright]` include carried only
+  `libzentsuite/` while CI scans `libzentsuite scripts plugins` — an
+  edit under `scripts/` or `plugins/` could pass the local gate and
+  fail the runner. The gate, the include, and CI now share one scope.
 - The workspace reconciler now stops on `Framework.shutdown()`. Its
   slot in the ordered teardown list carried a comment but never the
   step — the 30 s loop (outbox sweeps, deletion resumption, interrupted

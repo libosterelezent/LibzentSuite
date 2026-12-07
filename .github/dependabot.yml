@@ -13,6 +13,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7 # zizmor (dependabot-cooldown): no update churn
+      # in the first week after a release — a released action stays
+      # put long enough to catch its own regressions
     commit-message:
       prefix: "chore(ci)"
       include: scope

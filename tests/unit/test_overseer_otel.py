@@ -1,0 +1,273 @@
+"""The OTel bridge's contract: the two gates, the allow-list red line,
+and the wiring (bus subscription in, gauge + records out).
+
+The SDK pieces are STUBBED here — the CI environment syncs without
+extras, so these tests stay extra-neutral; the real-SDK path is
+smoke-verified on machines that carry the [otel] extra.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.machinery
+import importlib.util
+import io
+import json
+import contextlib
+import os
+import sys
+import types
+import unittest
+from typing import Any
+from types import SimpleNamespace as NS
+from unittest import mock
+
+from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
+from libzentsuite.core.overseer.otel import (
+    ALLOWED_ATTRIBUTES,
+    build_bridge,
+    export_mode,
+    record_attributes,
+)
+
+
+def _event(**fields: Any) -> ComponentHealthChanged:
+    """A health transition, with account-shaped bait on the side."""
+    return ComponentHealthChanged(
+        component_id=fields.get("component_id", "database"),
+        from_state=fields.get("from_state", "healthy"),
+        to_state=fields.get("to_state", "failed"),
+        reason=fields.get("reason", "account alpha exploded"),
+        correlation_id=fields.get("correlation_id", "corr-1"),
+    )
+
+
+class ExportModeTests(unittest.TestCase):
+    def test_off_by_default(self) -> None:
+        self.assertEqual(export_mode({}), "off")
+
+    def test_unknown_mode_falls_back_to_off(self) -> None:
+        self.assertEqual(export_mode({"LZ_OTEL_EXPORT": "otel"}), "off")
+        self.assertEqual(export_mode({"LZ_OTEL_EXPORT": "nonsense"}), "off")
+
+    def test_known_modes_pass_case_insensitively(self) -> None:
+        self.assertEqual(export_mode({"LZ_OTEL_EXPORT": "Console"}), "console")
+        self.assertEqual(export_mode({"LZ_OTEL_EXPORT": "otlp"}), "otlp")
+
+
+class RecordAttributesTests(unittest.TestCase):
+    """THE RED LINE: only the allow-list rides, whatever the event carries."""
+
+    def test_exactly_the_allow_listed_keys(self) -> None:
+        attributes = record_attributes(_event())
+        self.assertEqual(
+            set(attributes), {"component_id", "from_state", "to_state", "correlation_id"}
+        )
+        self.assertEqual(attributes["component_id"], "database")
+        self.assertEqual(attributes["to_state"], "failed")
+
+    def test_account_shaped_content_never_rides(self) -> None:
+        event = _event()
+        # bait: fields an attacker-influenced event might carry
+        event.__dict__["account"] = "alpha"
+        event.__dict__["content"] = "hello world"
+        attributes = record_attributes(event)
+        blob = json.dumps(attributes)
+        self.assertNotIn("alpha", blob)
+        self.assertNotIn("hello", blob)
+        self.assertNotIn("exploded", blob)  # the reason prose is dropped
+        self.assertTrue(set(attributes) <= ALLOWED_ATTRIBUTES)
+
+    def test_empty_correlation_id_omitted(self) -> None:
+        attributes = record_attributes(_event(correlation_id=""))
+        self.assertNotIn("correlation_id", attributes)
+        self.assertEqual(set(attributes), {"component_id", "from_state", "to_state"})
+
+
+class _FakeLogger:
+    def __init__(self, sink: list[dict[str, Any]]) -> None:
+        self._sink = sink
+
+    def emit(self, **kwargs: Any) -> None:
+        self._sink.append(kwargs)
+
+
+class _FakeLoggerProvider:
+    def __init__(self, **kwargs: Any) -> None:
+        self.shutdown_called = False
+        self.processor: Any = None
+
+    def add_log_record_processor(self, processor: Any) -> None:
+        self.processor = processor
+
+    def shutdown(self) -> None:
+        self.shutdown_called = True
+
+
+class _FakeMeterProvider:
+    def __init__(self, **kwargs: Any) -> None:
+        self.shutdown_called = False
+        self.gauges: list[dict[str, Any]] = []
+
+    def get_meter(self, name: str) -> "_FakeMeter":
+        return _FakeMeter(self)
+
+    def shutdown(self) -> None:
+        self.shutdown_called = True
+
+
+class _FakeMeter:
+    def __init__(self, provider: _FakeMeterProvider) -> None:
+        self._provider = provider
+
+    def create_observable_gauge(self, name: str, callbacks: Any = None, **kwargs: Any) -> None:
+        self._provider.gauges.append({"name": name, "callbacks": callbacks})
+
+
+class _FakeObservation:
+    def __init__(self, value: float, attributes: Any = None) -> None:
+        self.value = value
+        self.attributes = attributes
+
+
+def _install_otel_stubs() -> dict[str, Any]:
+    """A stub opentelemetry tree (the console-mode pieces the bridge imports)."""
+    emitted: list[dict[str, Any]] = []
+    logger_provider = _FakeLoggerProvider()
+    meter_provider = _FakeMeterProvider()
+
+    def _module(name: str, **attrs: Any) -> types.ModuleType:
+        module = types.ModuleType(name)
+        for key, value in attrs.items():
+            setattr(module, key, value)
+        module.__spec__ = importlib.machinery.ModuleSpec(name, None)
+        sys.modules[name] = module
+        return module
+
+    logger_provider.get_logger = lambda name: _FakeLogger(emitted)
+    _module("opentelemetry.sdk.logs", LoggerProvider=lambda **kw: logger_provider)
+    _module(
+        "opentelemetry.sdk.logs.export",
+        SimpleLogRecordProcessor=lambda exporter: ("processor", exporter),
+        BatchLogRecordProcessor=lambda exporter: ("processor", exporter),
+        ConsoleLogRecordExporter=lambda **kw: ("log exporter",),
+    )
+    _module(
+        "opentelemetry.logs",
+        set_logger_provider=lambda provider: None,
+        get_logger=lambda name: _FakeLogger(emitted),
+    )
+    _module("opentelemetry.sdk.metrics", MeterProvider=lambda **kw: meter_provider)
+    _module(
+        "opentelemetry.sdk.metrics.export",
+        PeriodicExportingMetricReader=lambda exporter: ("reader", exporter),
+        ConsoleMetricExporter=lambda **kw: ("metric exporter",),
+    )
+    _module("opentelemetry.metrics", Observation=_FakeObservation)
+    return {
+        "emitted": emitted,
+        "logger_provider": logger_provider,
+        "meter_provider": meter_provider,
+    }
+
+
+_OTEL_STUB_NAMES = (
+    "opentelemetry.sdk.logs",
+    "opentelemetry.sdk.logs.export",
+    "opentelemetry.logs",
+    "opentelemetry.sdk.metrics",
+    "opentelemetry.sdk.metrics.export",
+    "opentelemetry.metrics",
+)
+
+
+class BuildBridgeTests(unittest.TestCase):
+    def test_off_builds_nothing(self) -> None:
+        fake = NS(registry=NS(statuses=lambda: ()))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(build_bridge(fake, EventBus()))  # type: ignore[arg-type]
+
+    def test_missing_extra_degrades_to_a_reported_no_op(self) -> None:
+        try:
+            installed = importlib.util.find_spec("opentelemetry.sdk.logs") is not None
+        except ModuleNotFoundError:  # an absent parent raises before returning None
+            installed = False
+        if installed:
+            self.skipTest("the [otel] extra is installed on this machine")
+        fake = NS(registry=NS(statuses=lambda: ()))
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertIsNone(build_bridge(fake, EventBus()))  # type: ignore[arg-type]
+        self.assertIn("[otel]", stderr.getvalue())
+
+
+class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
+    """Subscription in, gauge + allow-listed records out, clean teardown."""
+
+    def setUp(self) -> None:
+        self._saved = {name: sys.modules.get(name) for name in _OTEL_STUB_NAMES}
+        self.stubs = _install_otel_stubs()
+        self.bus = EventBus()
+        statuses = (
+            NS(component_id="database", kind="store", health="healthy"),
+            NS(component_id="bus", kind="plane", health="degraded"),
+        )
+        self.overseer = NS(registry=NS(statuses=lambda: statuses))
+
+    def tearDown(self) -> None:
+        for name, module in self._saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    async def test_the_pipeline_emits_allow_listed_records(self) -> None:
+        with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
+            bridge = build_bridge(self.overseer, self.bus)  # type: ignore[arg-type]
+        self.assertIsNotNone(bridge)
+        assert bridge is not None
+        await bridge.start()
+        await self.bus.publish(_event())
+        emitted = self.stubs["emitted"]
+        self.assertEqual(len(emitted), 1)
+        record = emitted[0]
+        self.assertEqual(
+            set(record["attributes"]),
+            {"component_id", "from_state", "to_state", "correlation_id"},
+        )
+        self.assertNotIn("account alpha", json.dumps(record))
+        self.assertEqual(record["severity_text"], "FATAL")
+        await bridge.aclose()
+        self.assertTrue(self.stubs["logger_provider"].shutdown_called)
+        self.assertTrue(self.stubs["meter_provider"].shutdown_called)
+
+    async def test_the_gauge_reads_the_registry(self) -> None:
+        with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
+            bridge = build_bridge(self.overseer, self.bus)  # type: ignore[arg-type]
+        assert bridge is not None
+        await bridge.start()
+        gauges = self.stubs["meter_provider"].gauges
+        self.assertEqual(len(gauges), 1)
+        self.assertEqual(gauges[0]["name"], "libzentsuite_overseer_component_health")
+        observations = gauges[0]["callbacks"][0](None)
+        by_component = {o.attributes["component_id"]: o for o in observations}
+        self.assertEqual(by_component["database"].value, 0.0)
+        self.assertEqual(by_component["bus"].value, 1.0)
+        self.assertEqual(by_component["database"].attributes["kind"], "store")
+        await bridge.aclose()
+
+    async def test_aclose_detaches_the_subscription(self) -> None:
+        with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
+            bridge = build_bridge(self.overseer, self.bus)  # type: ignore[arg-type]
+        assert bridge is not None
+        await bridge.start()
+        await bridge.aclose()
+        await self.bus.publish(_event())
+        self.assertEqual(self.stubs["emitted"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

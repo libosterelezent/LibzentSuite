@@ -9,14 +9,14 @@ and simulation only).
 ## Run
 
 ```bash
-python main.py --bench                          # full default suite
-python main.py --bench cold_boot                # one scenario
-python main.py --bench --list                   # scenario registry
-python main.py --bench restart_churn --cycles 10
-python main.py --bench log_burst --records 20000 --severity DEBUG
-python main.py --bench --json out.json --save-baseline
-python main.py --bench --compare state/benchmarks/baseline.json
-python -m benchmark --scenario message_burst --loop-interval-ms 1  # stall-hunt
+python -m libzentsuite --bench                          # full default suite
+python -m libzentsuite --bench cold_boot                # one scenario
+python -m libzentsuite --bench --list                   # scenario registry
+python -m libzentsuite --bench restart_churn --cycles 10
+python -m libzentsuite --bench log_burst --records 20000 --severity DEBUG
+python -m libzentsuite --bench --json out.json --save-baseline
+python -m libzentsuite --bench --compare state/benchmarks/baseline.json
+python -m libzentsuite --bench message_burst --loop-interval-ms 1  # stall-hunt
 ```
 
 ## Scenarios

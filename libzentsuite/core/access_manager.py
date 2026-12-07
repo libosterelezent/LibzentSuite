@@ -3,7 +3,7 @@
 This is the admin panel's data layer, replacing the env-based
 OWNER_USER_IDS model (see the migration note in credentials.py).
 
-Storage: single kv row per concern under the ``access:`` prefix —
+Storage: single kv row per concern under the ``access:`` prefix::
 
   access:admins          -> [discord user id, ...]
   access:account:<name>  -> {"is_admin": bool,

@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with:
           # the .python-version pin: uv (only-system) must find the pinned
@@ -34,10 +36,11 @@ jobs:
           uv build
           ls -1 dist/
 
-  # The job name is load-bearing. master's ruleset requires the context
-# BY NAME ("unittest (3.13)"): the leg carries its name LITERALLY in
-  # the matrix — no expression logic between the matrix and the name a
-  # ruleset depends on.
+  # The WINDOWS leg's name is load-bearing. master's ruleset requires
+  # the context BY NAME ("unittest (3.13)"): that leg carries its name
+  # LITERALLY in the matrix — no expression logic between the matrix
+  # and the name a ruleset depends on. The Linux leg carries a distinct
+  # label (the suite runs green on both platforms; names stay unique).
   unittest:
     name: unittest (${{ matrix.python-version }}${{ matrix.label }})
     strategy:
@@ -45,9 +48,15 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, python-version: "3.13", label: "" }
+          - { os: ubuntu-latest, python-version: "3.13", label: " linux" }
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # the property tests (Hypothesis) run DETERMINISTICALLY on the
+    # runner: the ci profile derandomizes examples and lifts the
+    # per-example deadline (tests/conftest.py)
+    env:
+      HYPOTHESIS_PROFILE: ci
     # every step below is bash: a Windows runner defaults to pwsh, where
     # $(...), && and [ ] all fail. `bash` there is the Git for Windows
     # shell the local gate was validated in.
@@ -56,6 +65,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -104,3 +115,30 @@ jobs:
       - name: Coverage summary (job annotation)
         if: always()
         run: uv run --frozen coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+
+  # The Sphinx site build (docs dependency group): autodoc imports the
+  # real package, so this leg also guards import-time breakage the
+  # unittest suite might not touch. Warnings are errors — a broken
+  # reference never ships silently.
+  docs:
+    name: Docs build (Sphinx, warnings as errors)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        run: python -m pip install uv==0.13.5
+      - name: Sync exact lock with the docs group
+        env:
+          UV_PYTHON_PREFERENCE: only-system
+        run: uv sync --locked --group docs
+      - name: Build docs
+        run: uv run --frozen sphinx-build -W --keep-going -b html docs docs/_build/html

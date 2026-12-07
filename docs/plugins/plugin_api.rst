@@ -134,7 +134,6 @@ Deep dives, examples, and the anti-pattern catalog live in the
 LOCAL-ONLY ``knowledgebase/`` archive (on the machines that built it;
 not present in a fresh clone).
 
-
 The task runtime (``ctx.tasks``)
 --------------------------------
 

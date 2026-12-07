@@ -43,7 +43,7 @@ classifiers = [
 dependencies = [
     "aiosqlite>=0.20",
     "cryptography>=42",
-    "discord.py-self @ git+https://github.com/Demonic1594/better.py-self.git",
+    "discord.py-self @ git+https://github.com/Demonic1594/better.py-self.git@a8873b510ad1eed44cb6f098e8fb417b83afa61f",
     "fastapi>=0.162.5",
     "pydantic>=2.14",
 ]
@@ -60,8 +60,14 @@ ui = [
     "flet>=0.28",
     "httpx>=0.28.1",
 ]
+otel = [
+    # the Overseer observability bridge (core/overseer/otel.py): the
+    # SDK + the OTLP/HTTP exporter; the api package is already transitive
+    "opentelemetry-exporter-otlp-proto-http>=1.46",
+    "opentelemetry-sdk>=1.46",
+]
 all = [
-    "libzentsuite[api,ui]",
+    "libzentsuite[api,otel,ui]",
 ]
 
 [project.urls]
@@ -92,10 +98,25 @@ include = [
 # runtime lock; NOT runtime dependencies.
 dev = [
     "bandit>=1.9.4",
+    # workflow security audit (the security.yml zizmor leg) and the
+    # import-graph contracts (pyproject [tool.importlinter])
+    "import-linter>=2.17",
+    # the --aiomonitor debug flag's console (localhost-bound, off by
+    # default): an operator debug tool, never a runtime requirement.
+    # attach() gates on the SO_REUSEPORT capability (monitor.py) —
+    # aiomonitor 0.7 hardcodes it before starting the console and
+    # deadlocks where it is unavailable
+    "aiomonitor>=0.7",
     "coverage>=7.16.2",
     "httpx2>=2.17.0",
     "pip-audit>=2.10.1",
+    # the local commit gate (.pre-commit-config.yaml) — the tool was
+    # undeclared before, so the committed hook config never ran
+    "pre-commit>=4.0",
     "psutil>=7.2.2",
+    # property-based tests (tests/unit/test_property_*.py; the ci
+    # profile derandomizes them on the runner)
+    "hypothesis>=6.170",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-cov>=6.0.0",
@@ -104,6 +125,19 @@ dev = [
     "pytest-xdist>=3.8.0",
     "pyyaml>=6.0.4",
     "ruff==0.17.2",
+    # property-based API tests over the FastAPI app's OpenAPI schema
+    # (tests/unit/test_schemathesis.py, in-process over the sim stack)
+    "schemathesis>=4.35",
+    # the workflow security auditor (the security.yml zizmor leg;
+    # the actions-lock scheme documents why ref-pinning is accepted)
+    "zizmor>=1.33",
+]
+
+docs = [
+    # the Sphinx + myst-parser site builder (docs/conf.py) — the
+    # CI docs job and local builds install this group; never runtime
+    "myst-parser>=5.2",
+    "sphinx>=9.2",
 ]
 
 [tool.ruff]
@@ -205,10 +239,65 @@ timeout_method = "thread"
 # click-cancellation isolation fix (2026-11-19); keeping addopts bare
 
 [tool.pyright]
-include = ["libzentsuite"]
+# the production tree, the same three paths the CI pyright
+# ratchet scans (tests.yml) — bare runs see what the runner sees
+include = ["libzentsuite", "scripts", "plugins"]
 exclude = ["dump", "**/__pycache__", ".venv"]
 pythonVersion = "3.13"
 typeCheckingMode = "basic"
 # flet is the optional [ui] extra — absent from the dev environment,
 # same per-module exception mypy had
 reportMissingImports = false
+
+[tool.importlinter]
+# Import contracts from docs/architecture/boundaries.rst (the rows
+# that still hold) — run with `uv run --frozen lint-imports`. The
+# composition-root and facade exceptions are the documented design;
+# known live violations are deliberate: they are reported, not
+# suppressed (the boundaries doc needs an owner decision).
+root_packages = ["libzentsuite"]
+include_external_packages = false
+# the boundaries doc forbids RUNTIME adapter imports; TYPE_CHECKING
+# imports (the DTO types) are runtime-free and sanctioned
+include_type_checking_imports = false
+
+[[tool.importlinter.contracts]]
+name = "Core machines never import the adapters"
+type = "forbidden"
+source_modules = ["libzentsuite.core"]
+forbidden_modules = ["libzentsuite.adapters"]
+# bootstrap is the composition root: it wires the adapters by design
+# (lazy function-level imports); TYPE_CHECKING imports do not count
+ignore_imports = [
+    "libzentsuite.core.bootstrap -> libzentsuite.adapters.model",
+    "libzentsuite.core.bootstrap -> libzentsuite.adapters.discord",
+    "libzentsuite.core.bootstrap -> libzentsuite.adapters.simulator",
+]
+
+[[tool.importlinter.contracts]]
+name = "Interfaces go through the ControlAPI facade"
+type = "forbidden"
+source_modules = ["libzentsuite.interfaces"]
+forbidden_modules = ["libzentsuite.core"]
+ignore_imports = [
+    "libzentsuite.interfaces.api.app -> libzentsuite.core.api",
+    "libzentsuite.interfaces.cli.repl -> libzentsuite.core.errors",
+]
+
+[[tool.importlinter.contracts]]
+name = "The database layer is a leaf (core.errors only)"
+type = "forbidden"
+source_modules = ["libzentsuite.database"]
+forbidden_modules = [
+    "libzentsuite.core.account_manager",
+    "libzentsuite.core.api",
+    "libzentsuite.core.bootstrap",
+    "libzentsuite.core.event_bus",
+    "libzentsuite.core.logging_service",
+    "libzentsuite.core.overseer",
+    "libzentsuite.core.plugin_manager",
+    "libzentsuite.core.rate_limit_manager",
+    "libzentsuite.core.settings_manager",
+    "libzentsuite.core.task_scheduler",
+    "libzentsuite.core.workspace",
+]

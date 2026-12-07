@@ -3,26 +3,26 @@ adapters — Discord boundary
 
 Client protocol
 ---------------
-.. automodule:: adapters.base
-   :members: DiscordClient, ClientFactory, DiscordMessage
+.. automodule:: libzentsuite.adapters.base
+   :members: DiscordClient, ClientFactory
 
 Rich event model
 ----------------
-.. automodule:: adapters.model
+.. automodule:: libzentsuite.adapters.model
    :members:
 
 Live adapter
 ------------
-.. automodule:: adapters.discord.client
+.. automodule:: libzentsuite.adapters.discord.client
    :members: RealDiscordClient, RealClientFactory
 
 Simulator
 ---------
-.. automodule:: adapters.simulator.world
+.. automodule:: libzentsuite.adapters.simulator.world
    :members: SimWorld
-.. automodule:: adapters.simulator.client
+.. automodule:: libzentsuite.adapters.simulator.client
    :members: SimClient
-.. automodule:: adapters.simulator.runner
+.. automodule:: libzentsuite.adapters.simulator.runner
    :members: SimulationRunner
-.. automodule:: adapters.simulator.scenarios
+.. automodule:: libzentsuite.adapters.simulator.scenarios
    :members: Scenario, ScenarioAPI, SCENARIOS

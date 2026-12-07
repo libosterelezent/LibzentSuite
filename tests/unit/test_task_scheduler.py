@@ -669,7 +669,10 @@ class TestStop(SchedulerTestBase):
         self.sender.outcomes.append(("sleep", 0.05))
         await self.scheduler.stop(drain=True, timeout=2.0)
         self.assertEqual(task.status, "completed")
-        self.assertEqual(self.scheduler.stats()["workers"], 0)
+        # the chain's slot release is a done-callback - one loop tick
+        # after the bridge task stop() already joined: poll to the
+        # retired state, never sample the just-finished one
+        self.assertTrue(await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0))
         with self.assertRaises(SchedulerError):
             self.scheduler.submit("alpha", "p", "message")
         await self.scheduler.stop(drain=False)  # idempotent
@@ -688,7 +691,9 @@ class TestStop(SchedulerTestBase):
         cancelled_ids = {e.task_id for e in self.recorder.of(TaskCancelled)}
         self.assertEqual(cancelled_ids, {t1.id, t2.id, t3.id})
         self.assertEqual(self.sender.calls, [])
-        self.assertEqual(self.scheduler.stats()["workers"], 0)
+        # the done-callback release runs one tick after the joined
+        # bridges: poll, never sample
+        self.assertTrue(await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0))
         with self.assertRaises(SchedulerError):
             self.scheduler.submit("alpha", "p", "message")
 
@@ -1572,7 +1577,9 @@ class TestEstopSweep(SchedulerTestBase):
         self.assertEqual(len(calls), 1)  # only the pre-stop in-flight send
         for task in [t1, *queued]:
             self.assertEqual(task.status, "cancelled")
-        self.assertEqual(self.scheduler.stats()["workers"], 0)
+        # the done-callback release runs one tick after the joined
+        # bridges: poll, never sample
+        self.assertTrue(await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0))
         self.assertEqual(self.scheduler._inflight_tails, 0)
         await self.settle(0.1)  # nothing may fire after stop() returned
         self.assertEqual(len(calls), 1)

@@ -76,7 +76,7 @@ The architecture should favor a small number of cohesive components rather than 
 
 # 3. High-Level Architecture
 
-```mermaid
+```text
 flowchart TD
     A[Plugin] --> B[Plugin Task Definitions]
     B --> C[Task Registry]
@@ -756,7 +756,7 @@ Workspace workflows may require sequential and parallel execution.
 
 Example:
 
-```mermaid
+```text
 flowchart TD
     A[Collect Data] --> B[Validate Data]
     B --> C[Process Account A]
@@ -856,7 +856,7 @@ The runner owns the lifecycle of each accepted task execution.
 
 Recommended state model:
 
-```mermaid
+```text
 stateDiagram-v2
     [*] --> Submitted
     Submitted --> Rejected

@@ -1,21 +1,21 @@
 database — persistence
 ======================
 
-.. automodule:: database.db
+.. automodule:: libzentsuite.database.db
    :members: Database
-.. automodule:: database.models
+.. automodule:: libzentsuite.database.models
    :members: AccountRecord, PluginMetadata, RatePolicyRecord
-.. automodule:: database.repositories.accounts
+.. automodule:: libzentsuite.database.repositories.accounts
    :members: AccountsRepository
-.. automodule:: database.repositories.account_plugins
+.. automodule:: libzentsuite.database.repositories.account_plugins
    :members: AccountPluginsRepository
-.. automodule:: database.repositories.plugin_profiles
+.. automodule:: libzentsuite.database.repositories.plugin_profiles
    :members: PluginProfilesRepository
-.. automodule:: database.repositories.cache
+.. automodule:: libzentsuite.database.repositories.cache
    :members: CacheRepository
-.. automodule:: database.repositories.logs
+.. automodule:: libzentsuite.database.repositories.logs
    :members: AuditRepository, LogRepository
-.. automodule:: database.repositories.tasks
+.. automodule:: libzentsuite.database.repositories.tasks
    :members: TaskHistoryRepository
 
 Schema/migrations: ``knowledgebase/DATABASE.md`` (tables, indexes,

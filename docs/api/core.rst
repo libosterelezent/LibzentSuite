@@ -3,54 +3,54 @@ core — framework
 
 Control facade
 --------------
-.. autoclass:: core.api.ControlAPI
+.. autoclass:: libzentsuite.core.api.ControlAPI
    :members:
 
 Composition
 -----------
-.. automodule:: core.bootstrap
+.. automodule:: libzentsuite.core.bootstrap
    :members:
 
 Event bus
 ---------
 
-.. automodule:: core.event_bus
+.. automodule:: libzentsuite.core.event_bus
    :members:
 
 Accounts
 --------
-.. automodule:: core.account_manager.manager
+.. automodule:: libzentsuite.core.account_manager.manager
    :members: Account, AccountRuntime, AccountStatus, AccountManager
 
 Rate limiting
 -------------
-.. automodule:: core.rate_limit_manager.engine
+.. automodule:: libzentsuite.core.rate_limit_manager.engine
    :members: RateLimitManager, Grant, DEFAULT_ACTION_INTERVALS
-.. automodule:: core.rate_limit_manager.policies
+.. automodule:: libzentsuite.core.rate_limit_manager.policies
    :members: RatePolicy, parse_scope, MIN_ACTION_INTERVAL
 
 Task scheduler
 --------------
-.. automodule:: core.task_scheduler.scheduler
+.. automodule:: libzentsuite.core.task_scheduler.scheduler
    :members: TaskScheduler
-.. automodule:: core.task_scheduler.tasks
+.. automodule:: libzentsuite.core.task_scheduler.tasks
    :members: Task
 
 Settings & config
 -----------------
-.. automodule:: core.settings_manager
+.. automodule:: libzentsuite.core.settings_manager
    :members: Setting, SettingsManager, ACCOUNT_SETTINGS
-.. automodule:: core.config
+.. automodule:: libzentsuite.core.config
    :members: load_config, ProjectConfig
 
 Access management (admin panel store)
 --------------------------------------
-.. automodule:: core.access_manager
+.. automodule:: libzentsuite.core.access_manager
    :members: AccessManager, PREFIX_MODES, DEFAULT_ACCOUNT_ROW
 
 Credentials views
 -----------------
-.. automodule:: core.credentials
+.. automodule:: libzentsuite.core.credentials
    :members: Credentials
 
 ``AccountPluginServices.credentials`` returns the credentials view the
@@ -63,34 +63,29 @@ direct account→plugin assignment (``account_plugins`` table; see
 Per-plugin **setting** profiles ARE implemented:
 ``ControlAPI.plugin_profiles_*`` over the ``plugin_profiles`` table
 (migration v7), with the channel-scope convention owned by
-``core.plugin_scopes``.
+``libzentsuite.core.plugin_scopes``.
 
 Plugins
 -------
-.. automodule:: core.plugin_manager.manager
+.. automodule:: libzentsuite.core.plugin_manager.manager
    :members: PluginManager
-.. automodule:: core.plugin_base
+.. automodule:: libzentsuite.core.plugin_base
    :members: PluginBase, PluginContext, PluginServices
-.. automodule:: core.plugin_scopes
+.. automodule:: libzentsuite.core.plugin_scopes
    :members: validate, channel_allowed, CHANNELS_KEY
-
-Remote control
---------------
-.. automodule:: core.remote_control
-   :members: RemoteControl
 
 Logging
 -------
-.. automodule:: core.logging_service
+.. automodule:: libzentsuite.core.logging_service
    :members: LogService, ServiceLogger, StdlibBridge,
              attach_stdlib_bridge, detach_stdlib_bridge, configure_stderr
 
 Audit
 -----
-.. automodule:: core.audit
+.. automodule:: libzentsuite.core.audit
    :members: AuditRecorder, format_audit
 
 Errors
 ------
-.. automodule:: core.errors
+.. automodule:: libzentsuite.core.errors
    :members:

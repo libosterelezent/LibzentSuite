@@ -1,6 +1,6 @@
 """Benchmark CLI (house style of scripts/bench_db.py). Routed from
-``main.py --bench`` BEFORE any live boot, or runnable as
-``python -m benchmark``."""
+``libzentsuite --bench`` BEFORE any live boot —
+``python -m libzentsuite --bench``."""
 
 from __future__ import annotations
 

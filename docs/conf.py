@@ -1,8 +1,8 @@
 # LibzentSuite documentation build configuration (dev-only dependency).
 #
 # The RUNTIME project is stdlib-only; Sphinx + myst-parser are documentation
-# tools installed separately (see requirements-dev.txt):
-#   pip install --user sphinx myst-parser
+# tools installed with the docs dependency group:
+#   uv sync --group docs
 from __future__ import annotations
 
 import os

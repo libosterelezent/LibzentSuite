@@ -17,10 +17,16 @@ always share a worker — two classes from the same module may not):
    scripts/run_tests.sh                 # the locked environment, serial
    scripts/run_tests.sh -n auto         # parallel
    scripts/preflight.sh                 # ruff + pyright (seconds; the runner does the suite)
+   uv run --frozen pre-commit install   # once per clone: the commit-time gate
    python3 -m libzentsuite --sim export_basic   # one scenario, end to end
 
 The two shell scripts are bash: on Windows run them from Git Bash (they come
 with Git for Windows).
+
+The commit gate (pre-commit) blocks secrets, whitespace drift, and
+lint regressions at ``git commit`` time. Enable it once per clone
+with ``uv run --frozen pre-commit install``; its ruff hooks carry
+the same production-tree scope the CI ruff legs scan.
 
 One suite, every platform
 -------------------------
@@ -28,8 +34,10 @@ One suite, every platform
 The suite is platform-independent. A test that depends on an OS capability
 — POSIX permission bits, symlink creation — probes for that capability and
 skips with the reason where it is missing, so the same suite is green on
-Linux and on native Windows. CI runs it on Windows (the owner's
-platform) on 3.13; the preflight (ruff + pyright) runs locally in seconds, and the CI runner validates the suite.
+Linux and on native Windows. CI runs it on both platforms — Windows
+(the owner's platform, the leg the ruleset waits on) and Linux — on
+3.13; the preflight (ruff + pyright) runs locally in seconds, and the CI
+runner validates the suite.
 The probes live in ``tests/unit/helpers.py``
 (``can_symlink``, ``enforces_file_modes``) and test the capability rather
 than the platform's name: they skip exactly where the OS cannot do the
@@ -58,6 +66,30 @@ instead of a leg dying at its ceiling with no attribution.
 
 Soak tests are opt-in: ``LZ_SOAK=1`` (fleet soak) and ``LZ_CHAOS=1`` (chaos
 matrix).
+
+The property and tooling surfaces
+----------------------------------------
+
+Property-based tests live in ``tests/unit/test_property_*.py`` (rate
+engine, workspace transitions, signal delivery) and
+``tests/unit/test_schemathesis.py`` (the FastAPI schema conformance
+and the token gate). They run in the normal suite; on CI the
+derandomized ``ci`` profile keeps them deterministic
+(``HYPOTHESIS_PROFILE=ci`` on the legs — set it locally too when you
+want reproducible examples).
+
+The audit tools, each one command:
+
+.. code-block:: bash
+
+   uv run --frozen lint-imports              # import contracts
+   uv run --frozen zizmor -c .zizmor.yml .   # workflow security audit
+
+import-linter enforces the boundaries that still hold from
+``docs/architecture/boundaries.rst`` (three live violations are
+deliberately reported, not suppressed — awaiting an owner decision).
+zizmor runs in the security workflow; the config is passed explicitly
+because cwd-auto discovery does not pick it up in every mode.
 
 Suite inventory and techniques: ``knowledgebase/TESTING.md`` (if you
 maintain a local knowledgebase — not shipped in a fresh clone).

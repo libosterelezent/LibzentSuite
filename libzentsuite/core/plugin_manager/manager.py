@@ -356,6 +356,7 @@ class PluginManager:
 
         Preserves per-account assignments and enabled flags. Contract
         (audit-hardened):
+
         - the re-import is VALIDATED FIRST — a broken plugin file must
           not unload the working copy (the loader restores the previous
           records when a scan fails);
@@ -365,6 +366,7 @@ class PluginManager:
           where the plugin was active are re-activated immediately —
           reload used to leave ``instance=None, active=False`` corpses
           that received zero events until an account restart.
+
         Returns a summary dict. Raises PluginError when the plugin is
         unknown or the re-import fails (the OLD state is preserved).
         """

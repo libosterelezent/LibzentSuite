@@ -27,7 +27,7 @@ Ground rules
 
 ::
 
-    main.py -> core/bootstrap.py::build()  (the ONE composition root)
+    libzentsuite/__main__.py -> core/bootstrap.py::build()  (the ONE composition root)
             -> ControlAPI (core/api.py — the shared facade, 105 methods)
             -> interfaces/cli (the wired interface; the FastAPI surface in
                interfaces/api/ + the Flet shell in interfaces/ui/ are

@@ -6,7 +6,7 @@ client that wraps the REST surface. Pages (accounts, workspaces,
 plugins, control plane, system) register here and render into the
 shell — one navigation model, the same data the CLI sees.
 
-Run standalone (dev): python -m interfaces.ui
+Run standalone (dev): python -m libzentsuite.interfaces.ui
 Run embedded (production): flet.app() boots after the FastAPI server.
 """
 

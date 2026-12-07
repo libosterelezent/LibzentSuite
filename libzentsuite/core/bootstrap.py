@@ -1,6 +1,6 @@
 """Composition root: builds the ENTIRE framework from config + credentials.
 
-Construction order (the only place that knows how the managers interconnect):
+Construction order (the only place that knows how the managers interconnect)::
 
   Credentials -> Config -> Database(await connect) -> LogService(+db sink)
     -> EventBus -> RateLimitManager(+config policies, await load_persisted)
@@ -25,7 +25,7 @@ scheduler for submits/cancels) is broken with a late-bound holder — the same
 seam the simulation runner uses.
 
 ``build_simulation`` produces a fully in-memory stack over the simulator for
-tests, `main.py --sim` and the dashboard's Simulation page.
+tests and `python -m libzentsuite --sim`.
 """
 
 from __future__ import annotations
@@ -676,7 +676,7 @@ async def build(
     quiet: bool = False,
     credential_key_path: Path | None = None,
 ) -> Framework:
-    """Compose the live framework (the boot flow of ``main.py``).
+    """Compose the live framework (the boot flow of ``libzentsuite/__main__.py``).
 
     ASYNC: opens the database connection (with migrations) and awaits every
     boot-time repository read before the stack serves anything.
@@ -820,6 +820,15 @@ async def _assemble(
     overseer = Overseer(database, bus)
     await overseer.start_persistence()
     cleanups.append(("overseer", overseer.aclose))
+    # the OTel bridge (opt-in: the [otel] extra + LZ_OTEL_EXPORT) —
+    # the off default imports nothing; a missing extra degrades to a
+    # reported no-op (the bridge's own gates)
+    from .overseer.otel import build_bridge
+
+    otel_bridge = build_bridge(overseer, bus)
+    if otel_bridge is not None:
+        await otel_bridge.start()
+        cleanups.append(("otel bridge", otel_bridge.aclose))
     overseer.bind("bus", bus)
     overseer.bind("database", overseer.telemetry)
 

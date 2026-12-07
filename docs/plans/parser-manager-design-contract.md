@@ -9,7 +9,7 @@ Parser Manager design contract
 > ``tests/unit/test_parser_rules.py`` (the §2-§6 contract points plus
 > the Mudae-style trio from §1).
 
-## **1. Parser vs. parsing rules**
+# **1. Parser vs. parsing rules**
 
 - **Parser:** The plugin-owned component responsible for interpreting an incoming Discord object.
 - **Parsing Rule:** An individual recognition condition that determines whether the input represents an event the plugin understands.
@@ -45,7 +45,7 @@ Matched rule → event type + extracted data
 
 The same architecture works for another plugin with entirely different rules.
 
-## **2. How a parsing rule should work**
+# **2. How a parsing rule should work**
 
 I recommend that each rule have a consistent contract.
 
@@ -67,7 +67,7 @@ class ParsingRule(Protocol):    rule_id: str    def evaluate(        self,      
 
 A `RuleMatch` contains the recognized event and extracted data. Returning `None` means no match.
 
-## **3. Rule evaluation flow**
+# **3. Rule evaluation flow**
 
 ```
 Discord Message / Embed
@@ -109,7 +109,7 @@ This introduces an important configuration decision:
 
 This avoids assuming that every Discord message represents exactly one event.
 
-## **4. Rules should be plugin-owned**
+# **4. Rules should be plugin-owned**
 
 I would not put parsing rules in a global Core registry.
 
@@ -143,7 +143,7 @@ This gives plugins freedom to use:
 
 The core doesn't need to know which technique a plugin uses.
 
-## **5. A further distinction: rules vs. reactions**
+# **5. A further distinction: rules vs. reactions**
 
 Keep these separate:
 
@@ -156,7 +156,7 @@ Keep these separate:
 
 A parsing rule should never send a message, update a cooldown, or execute a task.
 
-## **6. Architecture change I recommend**
+# **6. Architecture change I recommend**
 
 Add a dedicated section to the design contract:
 

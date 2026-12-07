@@ -1,7 +1,8 @@
 """End-to-end integration of the direct Account→Plugins capability model.
 
 Boots the REAL production stack (``core.bootstrap.build`` — the boot path
-of main.py) over the fixture plugins (probe + spy) and a temporary
+``libzentsuite/__main__.py`` takes) over the fixture plugins (probe + spy)
+and a temporary
 database, following the harness style of tests/integration/
 test_account_persistence.py. Accounts are never STARTED (no Discord
 client is needed): attachment happens at add/load time, which is exactly
