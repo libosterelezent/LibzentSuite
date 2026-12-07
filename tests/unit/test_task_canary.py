@@ -389,11 +389,17 @@ class RestartTests(CanaryStackTestCase):
             schedules = fresh.list_schedules(plugin_id="ping")
             self.assertEqual(len(schedules), 1)  # no duplicate
             self.assertIs(schedules[0].state, TaskScheduleState.ACTIVE)
-            # the recovered cadence continues: an occurrence lands
-            for _ in range(400):
-                if schedules and fresh.get_schedule(SCHEDULE_ID).occurrence_count >= 1:
-                    break
-                await asyncio.sleep(0)
+            # the recovered cadence continues: an occurrence lands. A
+            # wall-clock-bounded poll (the CI flake 2026-12-07: 400
+            # zero-sleep ticks are MILLISECONDS of wall time - a
+            # recovered schedule whose next occurrence is a full
+            # interval away legitimately needs that interval, and the
+            # tight loop gave up before it)
+            deadline = time.monotonic() + 5.0
+            while (
+                fresh.get_schedule(SCHEDULE_ID).occurrence_count < 1 and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.01)
             self.assertGreaterEqual(fresh.get_schedule(SCHEDULE_ID).occurrence_count, 1)
         finally:
             await fresh.stop(timeout=5.0)
