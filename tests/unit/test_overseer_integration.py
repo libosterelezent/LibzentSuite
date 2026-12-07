@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -29,6 +31,7 @@ from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
 from libzentsuite.core.overseer.service import Overseer
 from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS
 from libzentsuite.core.overseer.incidents import Incident, IncidentSeverity
+from libzentsuite.core.overseer.otel import OverseerOtelBridge
 from libzentsuite.core.overseer.states import HealthState
 from libzentsuite.database.db import Database
 
@@ -103,6 +106,40 @@ class BootWiringTests(_BootedCase):
         # did — the loop outlived teardown and swept a closed database)
         self.assertIsNone(reconciler._task)
         await fw.shutdown()  # idempotent
+
+    async def test_cancelled_shutdown_records_the_logger_flush_failure(self) -> None:
+        fw = await self._framework()
+        loop = asyncio.get_running_loop()
+        logger_entered = asyncio.Event()
+        logger_release = threading.Event()
+
+        def flush_logger() -> None:
+            loop.call_soon_threadsafe(logger_entered.set)
+            logger_release.wait(timeout=10)
+            raise RuntimeError("logger flush failed")
+
+        assert fw.overseer is not None
+        bridge = OverseerOtelBridge(fw.overseer, fw.bus, mode="console")
+        bridge._logger_provider = SimpleNamespace(shutdown=flush_logger)
+        fw._otel_bridge = bridge
+
+        with self.assertLogs("libzent", level="WARNING") as logs:
+            task = asyncio.create_task(fw.shutdown())
+            try:
+                await asyncio.wait_for(logger_entered.wait(), timeout=5.0)
+                task.cancel()
+                await asyncio.sleep(0)
+                logger_release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                logger_release.set()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertIn(
+            "step 'otel bridge' was cancelled: logger provider close failed: logger flush failed",
+            fw.shutdown_failures,
+        )
+        self.assertTrue(any("otel bridge" in line and "logger flush failed" in line for line in logs.output))
 
     async def test_shutdown_persists_incidents_the_pass_could_not_write(self) -> None:
         fw = await self._framework()

@@ -530,8 +530,11 @@ class Framework:
             except asyncio.CancelledError as exc:
                 if interrupted is None:
                     interrupted = exc
-                self.shutdown_failures.append(f"step {label!r} was cancelled")
-                ROOT_LOGGER.warning("shutdown step %r was cancelled (continuing teardown)", label)
+                detail = f": {exc}" if str(exc) else ""
+                self.shutdown_failures.append(f"step {label!r} was cancelled{detail}")
+                ROOT_LOGGER.warning(
+                    "shutdown step %r was cancelled%s (continuing teardown)", label, detail
+                )
             except KeyboardInterrupt as exc:  # a second Ctrl-C / the
                 if interrupted is None:  # dashboard's exit signal landing
                     interrupted = exc  # mid-teardown must NOT skip the

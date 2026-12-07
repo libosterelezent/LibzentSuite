@@ -528,6 +528,9 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- OpenTelemetry shutdown waits for each provider to finish flushing, even when
+  its close task is cancelled. Flush failures remain in the framework shutdown
+  record and warning when the caller cancels teardown.
 - The entrypoint references healed: 20 live docs, docstring, and
   ``.env.example`` references still named ``main.py`` (folded into
   ``libzentsuite/__main__.py`` with the package wave) — including the
