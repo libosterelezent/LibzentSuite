@@ -631,13 +631,19 @@ class TestBootstrapRobustness(_TmpCase):
         self.assertEqual(fw.shutdown_failures, [])
 
     async def test_a_cancelled_caller_does_not_skip_the_runner_teardown_join(self) -> None:
-        """The round's Major (verified): a caller cancellation landing
-        mid runner-stop used to propagate straight through the step -
-        the shutdown loop raced ahead to the database close while the
-        runner's writer still drained. _stop_task_runner now catches
-        the cancellation, FINISHES joining the in-flight teardown (a
-        second stop() call joins the same single-flight task), then
-        re-raises for the step loop to record."""
+        """The round's Major, at its full depth (verified): a caller
+        cancellation landing mid runner-stop used to propagate straight
+        through the step - the shutdown loop raced ahead to the database
+        close while the runner's writer still drained. The follow-up
+        rounds added: the join must survive a SECOND cancellation (the
+        first fix's suppress let it break), and the test must park
+        INSIDE the real teardown (parking before stop() starts never
+        exercises the in-flight join).
+
+        Deterministic throughout: the teardown's ENTRY event is the
+        seam (no wall-clock sleeps), the first cancel lands in the
+        shield await, the second in the re-join, and the database-open
+        assertion DURING the parked join is the ordering proof."""
         from contextlib import suppress as _suppress
 
         db = Database(self.dir / "tj.db")
@@ -654,26 +660,41 @@ class TestBootstrapRobustness(_TmpCase):
             )
         runner = fw.plugins._task_runner
 
-        # park the runner's stop until the shutdown reaches it
-        release = asyncio.Event()
-        real_stop = runner.stop
+        # park INSIDE the real teardown: the runner step's stop() call
+        # creates the single-flight teardown task, which signals entry
+        # and parks - the shutdown is provably IN the runner step
+        teardown_entered = asyncio.Event()
+        teardown_release = asyncio.Event()
+        real_teardown = runner._teardown
 
-        async def parking_stop(timeout: float = 10.0) -> None:
-            await release.wait()
-            await real_stop(timeout)
+        async def parking_teardown(timeout: float) -> None:
+            teardown_entered.set()
+            await teardown_release.wait()
+            await real_teardown(timeout)
 
-        runner.stop = parking_stop  # type: ignore[method-assign]
+        runner._teardown = parking_teardown  # type: ignore[method-assign]
 
         task = asyncio.create_task(fw.shutdown())
-        await asyncio.sleep(0.1)  # the teardown reaches the runner step, parks
-        task.cancel()  # the caller's cancellation lands mid-join
-        release.set()  # the stop may proceed now
+        # the shutdown reached the RUNNER step (deterministic): its
+        # teardown is in flight and parked
+        await asyncio.wait_for(teardown_entered.wait(), timeout=5.0)
+        # the FIRST cancellation lands in the step's shield await
+        task.cancel()
+        await asyncio.sleep(0)  # the catch handler starts the re-join
+        # the SECOND cancellation lands in the re-join's await - the
+        # join must survive it (the suppress bug let this break)
+        task.cancel()
+        await asyncio.sleep(0)
+        # THE ORDERING PROOF: the database is STILL OPEN - the loop is
+        # held by the join, not racing to the close
+        self.assertTrue(db.connection.connected)
+        # the teardown may complete now
+        teardown_release.set()
         with _suppress(asyncio.CancelledError):
             await task
         # the join COMPLETED before the loop continued: the runner is
-        # stopped, and the database closed after it - WHICHEVER step
-        # caught the caller's cancellation (the sleep does not pin the
-        # in-flight step; the fault-tolerant loop records it either way)
+        # stopped, the database closed after it, the cancellations
+        # recorded by the fault-tolerant loop
         self.assertTrue(runner._stopped)
         self.assertFalse(db.connection.connected)
         self.assertTrue(any("cancelled" in f for f in fw.shutdown_failures))

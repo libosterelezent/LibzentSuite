@@ -629,8 +629,22 @@ class Framework:
             try:
                 await self._task_runner.stop(5.0)
             except asyncio.CancelledError:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._task_runner.stop(5.0)
+                # the caller was cancelled mid-join: the shield keeps
+                # the teardown running. Finish the join - surviving
+                # REPEATED cancellations (each cancels only this await;
+                # the teardown task itself stays shielded inside stop();
+                # suppressing one cancel used to let a SECOND close the
+                # database under the still-draining writer, review
+                # round) - then re-raise for the step loop to record.
+                current = asyncio.current_task()
+                while True:
+                    try:
+                        await self._task_runner.stop(5.0)
+                        break
+                    except asyncio.CancelledError:
+                        if current is not None:
+                            current.uncancel()
+                        continue
                 raise
 
     async def _stop_workspace_reconciler(self) -> None:
