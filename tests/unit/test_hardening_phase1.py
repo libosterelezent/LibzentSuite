@@ -712,26 +712,33 @@ class TestBootstrapRobustness(_TmpCase):
         fw.database.close = recording_db_close  # type: ignore[method-assign]
 
         task = asyncio.create_task(fw.shutdown())
-        # the shutdown reached the RUNNER step (deterministic): its
-        # teardown is in flight and parked
-        await asyncio.wait_for(teardown_entered.wait(), timeout=5.0)
-        # the FIRST cancellation lands in the step's shield await
-        task.cancel()
-        await asyncio.sleep(0)  # the catch handler starts the re-join
-        # the SECOND cancellation lands in the re-join's await - the
-        # join must survive it (the suppress bug let this break)
-        task.cancel()
-        await asyncio.sleep(0)
-        # THE ORDERING PROOFS while the join holds: the database is
-        # STILL OPEN, and NEITHER later step entered (a broken re-join
-        # could reach plugin_data.close() while the main database is
-        # still connected - exactly what the round names)
-        self.assertTrue(db.connection.connected)
-        self.assertEqual(order, [])
-        # the teardown may complete now
-        teardown_release.set()
-        with _suppress(asyncio.CancelledError):
-            await task
+        try:
+            # the shutdown reached the RUNNER step (deterministic): its
+            # teardown is in flight and parked
+            await asyncio.wait_for(teardown_entered.wait(), timeout=5.0)
+            # the FIRST cancellation lands in the step's shield await
+            task.cancel()
+            await asyncio.sleep(0)  # the catch handler starts the re-join
+            # the SECOND cancellation lands in the re-join's await - the
+            # join must survive it (the suppress bug let this break)
+            task.cancel()
+            await asyncio.sleep(0)
+            # THE ORDERING PROOFS while the join holds: the database is
+            # STILL OPEN, and NEITHER later step entered (a broken
+            # re-join could reach plugin_data.close() while the main
+            # database is still connected - the round's hazard)
+            self.assertTrue(db.connection.connected)
+            self.assertEqual(order, [])
+            # the teardown may complete now
+            teardown_release.set()
+            with _suppress(asyncio.CancelledError):
+                await task
+        finally:
+            # a FAILED assertion must not strand the parked teardown or
+            # leave the database open (local review): release and reap
+            # the shutdown task on every path
+            teardown_release.set()
+            await asyncio.gather(task, return_exceptions=True)
         # the join COMPLETED before the loop continued: the runner is
         # stopped BEFORE the database close entered (stamped in the
         # record), plugin-data closed strictly between them, the

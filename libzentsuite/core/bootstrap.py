@@ -636,14 +636,24 @@ class Framework:
                 # suppressing one cancel used to let a SECOND close the
                 # database under the still-draining writer, review
                 # round) - then re-raise for the step loop to record.
+                # BOUNDED and YIELDING (local review): if the runner's
+                # retained teardown task is itself cancelled (event-loop
+                # cleanup cancels outstanding tasks), every stop() call
+                # raises CancelledError IMMEDIATELY - an unbounded retry
+                # would busy-spin without suspension and starve the
+                # remaining shutdown steps. Three yielding retries cover
+                # a caller's cancellation storm; exhaustion falls through
+                # to the original re-raise (a dead teardown cannot be
+                # joined - the loop proceeds to the database close).
                 current = asyncio.current_task()
-                while True:
+                for _ in range(3):
                     try:
                         await self._task_runner.stop(5.0)
                         break
                     except asyncio.CancelledError:
                         if current is not None:
                             current.uncancel()
+                        await asyncio.sleep(0)  # yield: never busy-spin
                         continue
                 raise
 
