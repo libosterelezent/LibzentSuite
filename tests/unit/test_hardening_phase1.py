@@ -584,12 +584,40 @@ class TestBootstrapRobustness(_TmpCase):
             )
         runner = fw.plugins._task_runner
 
+        # a RECURRENCE-ENABLED definition (review rounds: the PROBE
+        # fixture sets recurrence_allowed=False - schedule() rejected
+        # silently and the test never exercised a live occurrence, the
+        # dispatch worker, or their teardown)
+        from libzentsuite.core.task_runtime.context import TaskContext
+        from libzentsuite.core.task_runtime.definitions import (
+            TaskDefinition,
+            TaskExecutionPolicy,
+        )
         from libzentsuite.core.task_runtime.schedules import Recurrence
-        from tests.fixtures.plugins.tasksy import PROBE
 
-        runner.register_definition(PROBE)
-        await runner.schedule("tasksy", "probe", payload={}, recurrence=Recurrence(every_s=0.05))
-        await asyncio.sleep(0.15)  # occurrences run
+        occurred = asyncio.Event()
+
+        async def beat(ctx: TaskContext, payload: object) -> object:
+            occurred.set()  # the deterministic occurrence seam
+            return {"beat": True}
+
+        BEAT = TaskDefinition(
+            id="beat",
+            name="Beat",
+            callable=beat,
+            plugin_id="shutdownaudit",
+            recurrence_allowed=True,
+            execution_policy=TaskExecutionPolicy(requires_account=False),
+        )
+        runner.register_definition(BEAT)
+        submission = await runner.schedule(
+            "shutdownaudit", "beat", payload={}, recurrence=Recurrence(every_s=0.05)
+        )
+        self.assertTrue(submission.accepted, submission.rejection_reason)
+        # synchronize on the OCCURRENCE, not a wall-clock sleep (review
+        # round: a sleep proves nothing ran; the event proves it did)
+        await asyncio.wait_for(occurred.wait(), timeout=5.0)
+        self.assertGreater(len(runner._records), 0)
 
         await fw.shutdown()
         # the runner reached its own terminal state
@@ -601,6 +629,54 @@ class TestBootstrapRobustness(_TmpCase):
         # the database closed (the last step) and the teardown was clean
         self.assertFalse(db.connection.connected)
         self.assertEqual(fw.shutdown_failures, [])
+
+    async def test_a_cancelled_caller_does_not_skip_the_runner_teardown_join(self) -> None:
+        """The round's Major (verified): a caller cancellation landing
+        mid runner-stop used to propagate straight through the step -
+        the shutdown loop raced ahead to the database close while the
+        runner's writer still drained. _stop_task_runner now catches
+        the cancellation, FINISHES joining the in-flight teardown (a
+        second stop() call joins the same single-flight task), then
+        re-raises for the step loop to record."""
+        from contextlib import suppress as _suppress
+
+        db = Database(self.dir / "tj.db")
+        creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
+        with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "off"}):
+            fw = await build(
+                config_dir=str(self._config()),
+                plugin_dir=str(FIXTURE_PLUGINS),
+                client_factory=lambda n, t: None,
+                credentials=creds,
+                database=db,
+                db_path=str(self.dir / "tj.db"),
+                quiet=True,
+            )
+        runner = fw.plugins._task_runner
+
+        # park the runner's stop until the shutdown reaches it
+        release = asyncio.Event()
+        real_stop = runner.stop
+
+        async def parking_stop(timeout: float = 10.0) -> None:
+            await release.wait()
+            await real_stop(timeout)
+
+        runner.stop = parking_stop  # type: ignore[method-assign]
+
+        task = asyncio.create_task(fw.shutdown())
+        await asyncio.sleep(0.1)  # the teardown reaches the runner step, parks
+        task.cancel()  # the caller's cancellation lands mid-join
+        release.set()  # the stop may proceed now
+        with _suppress(asyncio.CancelledError):
+            await task
+        # the join COMPLETED before the loop continued: the runner is
+        # stopped, and the database closed after it - WHICHEVER step
+        # caught the caller's cancellation (the sleep does not pin the
+        # in-flight step; the fault-tolerant loop records it either way)
+        self.assertTrue(runner._stopped)
+        self.assertFalse(db.connection.connected)
+        self.assertTrue(any("cancelled" in f for f in fw.shutdown_failures))
 
     async def test_boot_logs_are_persisted(self) -> None:
         db = Database(self.dir / "l.db")

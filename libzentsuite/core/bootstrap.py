@@ -619,10 +619,19 @@ class Framework:
     async def _stop_task_runner(self) -> None:
         if self._task_runner is not None:
             # bounded + single-flight + shielded internally: a slow
-            # teardown joins, a caller cancellation is absorbed by the
-            # step loop (the runner's own stop never re-raises a
-            # cancellation into a second teardown)
-            await self._task_runner.stop(5.0)
+            # teardown joins, and a CALLER cancellation mid-join must
+            # not let the step loop race ahead to the database close
+            # while the runner's writer still drains (review round: the
+            # shield keeps the teardown running - the join must FINISH).
+            # A second stop() call JOINS the same in-flight teardown
+            # (single-flight), bounded by its own budget; the original
+            # cancellation re-raises for the step loop to record.
+            try:
+                await self._task_runner.stop(5.0)
+            except asyncio.CancelledError:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._task_runner.stop(5.0)
+                raise
 
     async def _stop_workspace_reconciler(self) -> None:
         if self.workspace_reconciler is not None:
