@@ -649,7 +649,14 @@ class Framework:
                 # the deadline ends it (a dead teardown cannot be joined;
                 # the loop proceeds to the database close).
                 current = asyncio.current_task()
-                deadline = time.monotonic() + 5.0  # the stop() budget
+                # the deadline MIRRORS stop(5.0)'s TOTAL budget (one
+                # deadline covers all teardown phases; the writer drain
+                # is the last, drawing the remainder with its own bounded
+                # stop) and TRAILS it - this handler starts after the
+                # runner's teardown already did - so local expiry always
+                # follows the runner's own budget expiry: the bounded
+                # writer-drain attempt has already run
+                deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     try:
                         await self._task_runner.stop(5.0)
