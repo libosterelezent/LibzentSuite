@@ -1013,7 +1013,14 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                     # The current _close_one waits for the WORKER (the
                     # logger is still parked) - the meter is not
                     # submitted yet
-                    await asyncio.sleep(0)  # the owner advances past the wrapper wait
+                    # synchronize on the owner PROCESSING the wrapper
+                    # cancellation (review round: a single tick does not
+                    # order the owner's wakeup against ours - both derive
+                    # from the same done-callback; a bounded spin of
+                    # loop ticks guarantees the owner ran its
+                    # continuation and parked on the WORKER wait)
+                    for _ in range(8):
+                        await asyncio.sleep(0)
                     self.assertEqual(len(submissions), 1)
                     logger_release.set()
                     expected = asyncio.CancelledError if cancel_caller else RuntimeError
