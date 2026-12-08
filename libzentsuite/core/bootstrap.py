@@ -36,6 +36,7 @@ import inspect
 import logging
 import os
 import stat
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -636,24 +637,36 @@ class Framework:
                 # suppressing one cancel used to let a SECOND close the
                 # database under the still-draining writer, review
                 # round) - then re-raise for the step loop to record.
-                # BOUNDED and YIELDING (local review): if the runner's
-                # retained teardown task is itself cancelled (event-loop
-                # cleanup cancels outstanding tasks), every stop() call
-                # raises CancelledError IMMEDIATELY - an unbounded retry
-                # would busy-spin without suspension and starve the
-                # remaining shutdown steps. Three yielding retries cover
-                # a caller's cancellation storm; exhaustion falls through
-                # to the original re-raise (a dead teardown cannot be
-                # joined - the loop proceeds to the database close).
+                # The join exits on COMPLETION or the teardown's own
+                # budget - never on a cancellation count (local review:
+                # three interrupted waits establish neither completion
+                # nor death, and a count-exhaustion closed the database
+                # under a still-active runner). If the runner's retained
+                # teardown task is itself cancelled (event-loop cleanup
+                # cancels outstanding tasks), every stop() call raises
+                # CancelledError IMMEDIATELY - the retry yields so that
+                # case paces at the yield cadence, never busy-spins, and
+                # the deadline ends it (a dead teardown cannot be joined;
+                # the loop proceeds to the database close).
                 current = asyncio.current_task()
-                for _ in range(3):
+                deadline = time.monotonic() + 5.0  # the stop() budget
+                while time.monotonic() < deadline:
                     try:
                         await self._task_runner.stop(5.0)
-                        break
+                        break  # the join COMPLETED
                     except asyncio.CancelledError:
                         if current is not None:
                             current.uncancel()
-                        await asyncio.sleep(0)  # yield: never busy-spin
+                        try:
+                            # the yield is itself a suspension point: a
+                            # cancellation delivered DURING it must not
+                            # escape the retry loop (local review) - the
+                            # join preserves the original cancellation
+                            # until completion or budget expiry
+                            await asyncio.sleep(0.01)
+                        except asyncio.CancelledError:
+                            if current is not None:
+                                current.uncancel()
                         continue
                 raise
 
