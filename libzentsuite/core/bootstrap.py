@@ -637,44 +637,44 @@ class Framework:
                 # suppressing one cancel used to let a SECOND close the
                 # database under the still-draining writer, review
                 # round) - then re-raise for the step loop to record.
-                # The join exits on COMPLETION or the teardown's own
-                # budget - never on a cancellation count (local review:
-                # three interrupted waits establish neither completion
-                # nor death, and a count-exhaustion closed the database
-                # under a still-active runner). If the runner's retained
-                # teardown task is itself cancelled (event-loop cleanup
-                # cancels outstanding tasks), every stop() call raises
-                # CancelledError IMMEDIATELY - the retry yields so that
-                # case paces at the yield cadence, never busy-spins, and
-                # the deadline ends it (a dead teardown cannot be joined;
-                # the loop proceeds to the database close).
+                # The join waits for the TEARDOWN'S OWN terminal
+                # outcome (review rounds): completion (stop() returns),
+                # death (the shielded task completed as cancelled - its
+                # result propagates to us with OUR cancelling() count
+                # unmoved, the discriminator below), or the safety-net
+                # deadline. The net is GENEROUS - the runner's total
+                # stop() budget (5.0) plus its tail phases that may
+                # outlive the budget (the 0.5s hard-cancel reap, the
+                # writer's zero-remainder final attempt) plus margin -
+                # so in the live case completion always lands first; the
+                # net exists only so a wedged teardown cannot hang the
+                # shutdown (never as the normal exit).
                 current = asyncio.current_task()
-                # the deadline MIRRORS stop(5.0)'s TOTAL budget (one
-                # deadline covers all teardown phases; the writer drain
-                # is the last, drawing the remainder with its own bounded
-                # stop) and TRAILS it - this handler starts after the
-                # runner's teardown already did - so local expiry always
-                # follows the runner's own budget expiry: the bounded
-                # writer-drain attempt has already run
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 6.5
                 while time.monotonic() < deadline:
                     try:
                         await self._task_runner.stop(5.0)
                         break  # the join COMPLETED
                     except asyncio.CancelledError:
-                        if current is not None:
+                        if current is not None and current.cancelling() > 0:
+                            # OUR cancellation (the count moved): the
+                            # teardown lives - uncancel and re-join, the
+                            # yield protected so a cancellation delivered
+                            # DURING it cannot escape the retry loop
                             current.uncancel()
-                        try:
-                            # the yield is itself a suspension point: a
-                            # cancellation delivered DURING it must not
-                            # escape the retry loop (local review) - the
-                            # join preserves the original cancellation
-                            # until completion or budget expiry
-                            await asyncio.sleep(0.01)
-                        except asyncio.CancelledError:
-                            if current is not None:
-                                current.uncancel()
-                        continue
+                            try:
+                                await asyncio.sleep(0.01)
+                            except asyncio.CancelledError:
+                                if current is not None:
+                                    current.uncancel()
+                            continue
+                        # the shielded TEARDOWN TASK completed as
+                        # cancelled: its result propagated to us without
+                        # touching our count - a dead teardown cannot be
+                        # joined. Exit NOW (never pace to the deadline);
+                        # the original cancellation re-raises below and
+                        # the loop proceeds to the database close
+                        break
                 raise
 
     async def _stop_workspace_reconciler(self) -> None:

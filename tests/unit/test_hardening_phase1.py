@@ -748,6 +748,47 @@ class TestBootstrapRobustness(_TmpCase):
         self.assertEqual(order, ["plugin_data_close", "db_close(stopped=True)"])
         self.assertTrue(any("cancelled" in f for f in fw.shutdown_failures))
 
+    async def test_a_dead_teardown_task_exits_the_join_immediately(self) -> None:
+        """The discriminator (review round): a shielded teardown task
+        that completed AS CANCELLED propagates its result to the join
+        without moving OUR cancelling() count - the join must exit
+        immediately (never pace the deadline waiting on a task that can
+        never finish), the step records the cancellation, and the
+        database still closes."""
+        from contextlib import suppress as _suppress2
+
+        db = Database(self.dir / "dt.db")
+        creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
+        with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "off"}):
+            fw = await build(
+                config_dir=str(self._config()),
+                plugin_dir=str(FIXTURE_PLUGINS),
+                client_factory=lambda n, t: None,
+                credentials=creds,
+                database=db,
+                db_path=str(self.dir / "dt.db"),
+                quiet=True,
+            )
+        runner = fw.plugins._task_runner
+
+        # kill the runner's OWN stop task before the shutdown reaches
+        # the step: the join then faces an already-cancelled teardown
+        # (the event-loop-cleanup shape the round describes)
+        stop_task = asyncio.get_running_loop().create_task(runner.stop(5.0))
+        await asyncio.sleep(0.1)  # the teardown starts
+        stop_task.cancel()
+        with _suppress2(asyncio.CancelledError):
+            await stop_task
+
+        started = asyncio.get_event_loop().time()
+        with _suppress2(asyncio.CancelledError):
+            await fw.shutdown()
+        elapsed = asyncio.get_event_loop().time() - started
+        # the join exited IMMEDIATELY (no multi-second pacing): the
+        # generous net is a safety net, not a wait
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(db.connection.connected)
+
     async def test_boot_logs_are_persisted(self) -> None:
         db = Database(self.dir / "l.db")
         creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
