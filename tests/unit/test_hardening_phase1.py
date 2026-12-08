@@ -619,9 +619,24 @@ class TestBootstrapRobustness(_TmpCase):
         await asyncio.wait_for(occurred.wait(), timeout=5.0)
         self.assertGreater(len(runner._records), 0)
 
+        # ORDER RECORDS (review round: endpoints can pass while the
+        # ORDER is wrong): the runner's stopped-state is stamped INTO
+        # the database-close entry - the runner must have stopped
+        # BEFORE the database closed
+        order: list[str] = []
+        real_db_close = fw.database.close
+
+        async def recording_db_close() -> None:
+            order.append(f"db_close(stopped={runner._stopped})")
+            await real_db_close()
+
+        fw.database.close = recording_db_close  # type: ignore[method-assign]
+
         await fw.shutdown()
         # the runner reached its own terminal state
         self.assertTrue(runner._stopped)
+        # ...and STRICTLY BEFORE the database close entered
+        self.assertEqual(order, ["db_close(stopped=True)"])
         # and NOTHING dangles: no recurrence timers, no dispatch worker
         pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
         dangling = [t.get_name() for t in pending if "task-schedule-timer" in t.get_name()]
@@ -674,6 +689,28 @@ class TestBootstrapRobustness(_TmpCase):
 
         runner._teardown = parking_teardown  # type: ignore[method-assign]
 
+        # ORDER RECORDS (review round: the final assertions can pass
+        # if the teardown merely finishes before the database close -
+        # the ORDER is the proof, not the endpoints). plugin-data and
+        # the database record their entry; the runner's stopped-state
+        # is stamped INTO the database record.
+        order: list[str] = []
+        real_plugin_data = fw._close_plugin_data
+
+        async def recording_plugin_data() -> None:
+            order.append("plugin_data_close")
+            await real_plugin_data()
+
+        fw._close_plugin_data = recording_plugin_data  # type: ignore[method-assign]
+
+        real_db_close = fw.database.close
+
+        async def recording_db_close() -> None:
+            order.append(f"db_close(stopped={runner._stopped})")
+            await real_db_close()
+
+        fw.database.close = recording_db_close  # type: ignore[method-assign]
+
         task = asyncio.create_task(fw.shutdown())
         # the shutdown reached the RUNNER step (deterministic): its
         # teardown is in flight and parked
@@ -685,18 +722,23 @@ class TestBootstrapRobustness(_TmpCase):
         # join must survive it (the suppress bug let this break)
         task.cancel()
         await asyncio.sleep(0)
-        # THE ORDERING PROOF: the database is STILL OPEN - the loop is
-        # held by the join, not racing to the close
+        # THE ORDERING PROOFS while the join holds: the database is
+        # STILL OPEN, and NEITHER later step entered (a broken re-join
+        # could reach plugin_data.close() while the main database is
+        # still connected - exactly what the round names)
         self.assertTrue(db.connection.connected)
+        self.assertEqual(order, [])
         # the teardown may complete now
         teardown_release.set()
         with _suppress(asyncio.CancelledError):
             await task
         # the join COMPLETED before the loop continued: the runner is
-        # stopped, the database closed after it, the cancellations
-        # recorded by the fault-tolerant loop
+        # stopped BEFORE the database close entered (stamped in the
+        # record), plugin-data closed strictly between them, the
+        # cancellations recorded by the fault-tolerant loop
         self.assertTrue(runner._stopped)
         self.assertFalse(db.connection.connected)
+        self.assertEqual(order, ["plugin_data_close", "db_close(stopped=True)"])
         self.assertTrue(any("cancelled" in f for f in fw.shutdown_failures))
 
     async def test_boot_logs_are_persisted(self) -> None:
