@@ -745,8 +745,6 @@ class TestBootstrapRobustness(_TmpCase):
         immediately (never pace the deadline waiting on a task that can
         never finish), the step records the cancellation, and the
         database still closes."""
-        from contextlib import suppress as _suppress2
-
         db = Database(self.dir / "dt.db")
         creds = Credentials.from_values({"PRIMARY_BOT_ID": "1"})
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "off"}):
@@ -759,25 +757,42 @@ class TestBootstrapRobustness(_TmpCase):
                 db_path=str(self.dir / "dt.db"),
                 quiet=True,
             )
+        self.addAsyncCleanup(fw.shutdown)
         runner = fw.plugins._task_runner
 
-        # kill the runner's OWN stop task before the shutdown reaches
-        # the step: the join then faces an already-cancelled teardown
-        # (the event-loop-cleanup shape the round describes)
-        stop_task = asyncio.get_running_loop().create_task(runner.stop(5.0))
-        await asyncio.sleep(0.1)  # the teardown starts
-        stop_task.cancel()
-        with _suppress2(asyncio.CancelledError):
-            await stop_task
+        teardown_entered = asyncio.Event()
+        teardown_release = asyncio.Event()
+        real_teardown = runner._teardown
+
+        async def parking_teardown(timeout: float) -> None:
+            teardown_entered.set()
+            await teardown_release.wait()
+            await real_teardown(timeout)
+
+        with mock.patch.object(runner, "_teardown", parking_teardown):
+            stop_caller = asyncio.create_task(runner.stop(5.0))
+            try:
+                await asyncio.wait_for(teardown_entered.wait(), timeout=5.0)
+                teardown_task = runner._stop_task
+                assert teardown_task is not None
+                # stop() shields the shared task, so cancel the teardown directly.
+                teardown_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await stop_caller
+                self.assertTrue(teardown_task.cancelled())
+            finally:
+                teardown_release.set()
+                await asyncio.gather(stop_caller, return_exceptions=True)
 
         started = asyncio.get_event_loop().time()
-        with _suppress2(asyncio.CancelledError):
+        with self.assertRaises(asyncio.CancelledError):
             await fw.shutdown()
         elapsed = asyncio.get_event_loop().time() - started
         # the join exited IMMEDIATELY (no multi-second pacing): the
         # generous net is a safety net, not a wait
         self.assertLess(elapsed, 3.0)
         self.assertFalse(db.connection.connected)
+        self.assertIn("step 'task runner' was cancelled", fw.shutdown_failures)
 
     async def test_boot_logs_are_persisted(self) -> None:
         db = Database(self.dir / "l.db")
