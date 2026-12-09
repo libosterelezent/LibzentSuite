@@ -528,6 +528,14 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- Plugins see owner ids only: the raw ``.env``-holding ``Credentials``
+  object crossed the plugin boundary as ``services.credentials`` — a
+  plugin scoped to account A could read account B's legacy
+  ``DISCORD_TOKEN_<NAME>``, the dashboard token, and the full env
+  snapshot, while the contract advertised "fleet credentials (owner
+  ids)". Plugins now get a frozen ``PluginCredentialsView`` (owner
+  ids, nothing else); the module docstring's promised-but-never-built
+  view class exists at last.
 - The REST surface implements errors.py's documented contract ("both
   interfaces render them as plain 'error: ...' lines / 400 responses"):
   domain errors (unknown account, invalid usage, unknown plugin/task)

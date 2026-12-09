@@ -43,6 +43,7 @@ import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from ..credentials import PluginCredentialsView
 from ..errors import (
     AccessDenied,
     AccountError,
@@ -330,6 +331,8 @@ class AccountPluginServices:
         self._bus = bus
         self._scheduler = scheduler
         self._credentials = credentials
+        #: the plugin-facing owner-ids view, built lazily once (audit S4)
+        self._credentials_view: Any = None
         self._cache = cache
         #: live settings view — the plugin manager refreshes this dict IN PLACE
         self._settings_dict: dict[str, Any] = (
@@ -1176,8 +1179,20 @@ class AccountPluginServices:
     # ------------------------------------------------------------ properties
     @property
     def credentials(self) -> Any:
-        """Fleet credentials (owner ids) — never hardcoded."""
-        return self._credentials
+        """Fleet credentials — the OWNER-IDS VIEW, cached on first read.
+
+        The raw .env-holding object never crosses the plugin boundary
+        (multi-account isolation: a plugin scoped to account A has no
+        business reading account B's DISCORD_TOKEN or the dashboard
+        token — audit S4, 2026-12-09). Unwired stays None."""
+        if self._credentials_view is None and self._credentials is not None:
+            if isinstance(self._credentials, PluginCredentialsView):
+                self._credentials_view = self._credentials
+            else:
+                self._credentials_view = PluginCredentialsView(
+                    frozenset(getattr(self._credentials, "owner_user_ids", ()) or ())
+                )
+        return self._credentials_view
 
     @property
     def account(self) -> str:

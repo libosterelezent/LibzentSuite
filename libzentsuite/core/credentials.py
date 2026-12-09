@@ -21,9 +21,10 @@ DB-backed store for
     invoke that one account's self-commands),
   * per-account ADMIN flags and PREFIX configurations,
 
-and :class:`FrameworkCredentials` is the DB-first view handed to plugin
-services as ``services.credentials`` (plugins keep reading
-``.owner_user_ids``; the values come from the admin-managed store).
+and :class:`PluginCredentialsView` is the owner-ids view handed to
+plugin services as ``services.credentials`` (plugins keep reading
+``.owner_user_ids``; the raw .env-holding object never crosses the
+plugin boundary — multi-account isolation).
 """
 
 from __future__ import annotations
@@ -48,6 +49,31 @@ TOKEN_PREFIX = "DISCORD_TOKEN_"
 
 #: guards the one-time unrecognized-REMOTE_CONTROL warning (module logger,
 #: once per process — the gate itself stays non-raising on every read)
+
+
+class PluginCredentialsView:
+    """The plugin-facing fleet-credentials surface: OWNER IDS ONLY.
+
+    The plugin contract advertises "fleet credentials (owner ids)";
+    the raw :class:`Credentials` object's .env view (any account's
+    ``DISCORD_TOKEN_<NAME>``, the dashboard token, the full snapshot)
+    is the operator's, never a plugin's — a plugin scoped to account
+    A has no business reading account B's token. Plugins get this
+    frozen view and nothing else crosses the boundary (audit S4,
+    2026-12-09)."""
+
+    __slots__ = ("_owner_user_ids",)
+
+    def __init__(self, owner_user_ids: frozenset[int]) -> None:
+        self._owner_user_ids = frozenset(owner_user_ids)
+
+    @property
+    def owner_user_ids(self) -> frozenset[int]:
+        """The fleet's admin/owner user ids (the admin gate's set)."""
+        return self._owner_user_ids
+
+    def __repr__(self) -> str:
+        return f"<PluginCredentialsView owners={len(self._owner_user_ids)}>"
 
 
 class Credentials:
@@ -232,4 +258,4 @@ class Credentials:
         return self._path
 
 
-__all__ = ["Credentials", "CredentialsError"]
+__all__ = ["Credentials", "CredentialsError", "PluginCredentialsView"]
