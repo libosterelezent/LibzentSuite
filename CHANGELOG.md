@@ -528,6 +528,22 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The Task Runtime audit trio (concurrency audit): a submission whose
+  durable create awaited across ``stop()`` used to enqueue a QUEUED
+  zombie no teardown step ever touched — its ``wait()`` parked forever,
+  the record never evicted, and the scheduler's admission chain wedged
+  on it; it now lands CANCELLED (the trail row never reads "queued"
+  forever) and answers REJECTED, and an abandoned submission whose row
+  already committed lands CANCELLED too. The health snapshot's
+  oldest-queued/oldest-running ages kept the NEWEST record's age (the
+  comparisons were inverted), so a genuine dispatch stall with
+  continued submissions read young — the exact incident the Overseer's
+  dispatch-stall derivation exists to catch could never fire. And the
+  scheduler→runner wire seam fed the scheduler's lower-value-first
+  Priority scale into the runner's higher-value-first queue hint
+  untranslated, so a LOW send outranked every HIGH one in the dispatch
+  queue — the seam now translates, and the facade's urgency survives
+  the handover.
 - The workspace reconciler's first sweep runs on a fully-wired boot: it
   used to fire before the plugin manager existed, the send hook was
   wired, and the scheduler started — so a crash-recovered pending

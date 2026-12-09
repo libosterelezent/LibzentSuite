@@ -483,6 +483,54 @@ class ShutdownTests(RunnerTestCase):
         runner = self.make_runner(_definition())
         await runner.stop(timeout=0.0)
         await runner.stop(timeout=0.0)
+    async def test_a_submission_landing_after_stop_never_queues_a_zombie(self) -> None:
+        """M1 (audit 2026-12-09): the durable create awaited across a
+        stop() — the old code enqueued a QUEUED record no teardown step
+        ever touched (the queue drain had already run), so wait()
+        parked forever and the record never evicted."""
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowCreatePersistence:
+            """Parks the durable create until released — the race window."""
+
+            def __init__(self) -> None:
+                self.commands: list[Any] = []
+
+            @property
+            def healthy(self) -> bool:
+                return True
+
+            @property
+            def queue_depth(self) -> int:
+                return 0
+
+            async def create(self, entry: dict[str, Any]) -> None:
+                entered.set()
+                await release.wait()
+
+            def enqueue_nowait(self, command: Any) -> bool:
+                self.commands.append(command)
+                return True
+
+            async def stop(self, timeout: float) -> bool:
+                return True
+
+        slow = SlowCreatePersistence()
+        runner = self.make_runner(_definition(), persistence=slow)
+        submit_task = asyncio.get_running_loop().create_task(
+            runner.submit("example_plugin", "collect_data", account_id="a")
+        )
+        await entered.wait()  # the durable create is in flight
+        await runner.stop(timeout=1.0)  # the whole teardown runs first
+        release.set()  # ... and the create resolves AFTER it
+        submission = await submit_task
+        self.assertIs(submission.status, TaskExecutionState.REJECTED)
+        # the record is terminal — wait() returns instead of parking
+        outcome = await runner.wait(submission.execution_id or "", timeout=1.0)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
+        # the trail's queued row got its CANCELLED transition command
+        self.assertTrue(any(c.state == "cancelled" for c in slow.commands))
 
 
 class DispatchOrderTests(RunnerTestCase):

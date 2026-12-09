@@ -187,6 +187,11 @@ class _Execution:
 
     #: the explicit per-submission retry declaration (13), if any
     retry: RetryPolicy | None = None
+    #: the durable acceptance committed (10.3): set once the trail row
+    #: exists — a submission that dies after this lands CANCELLED so
+    #: the row never reads "queued" forever, while one that dies
+    #: before it lands REJECTED (no row was created)
+    durable_row: bool = False
 
     token: CancellationToken = field(default_factory=CancellationToken)
     state: TaskExecutionState = TaskExecutionState.SUBMITTED
@@ -431,10 +436,22 @@ class TaskRunner:
         except asyncio.CancelledError:
             # the caller was torn down mid-submission (a cancelled
             # admission bridge, review round): the record exists but was
-            # never accepted or queued — land it REJECTED so no zombie
-            # record survives on a runner that never dispatches it
+            # never queued — land it terminal so no zombie record
+            # survives on a runner that never dispatches it. A durable
+            # row that already committed lands CANCELLED (the trail
+            # never shows a queued zombie either); one that never
+            # created a row lands REJECTED — a refused execution has
+            # no row to transition
             if not record.state.is_terminal:
-                self._reject(record, "the submission was abandoned before acceptance")
+                if record.durable_row:
+                    self._apply_state(record, TaskExecutionState.QUEUED)
+                    self._apply_state(
+                        record,
+                        TaskExecutionState.CANCELLED,
+                        error="the submission was abandoned after its durable create",
+                    )
+                else:
+                    self._reject(record, "the submission was abandoned before acceptance")
             raise
 
     async def _accept(
@@ -482,6 +499,27 @@ class TaskRunner:
             except Exception as exc:
                 LOG.exception("durable acceptance failed for %s", record.execution_id)
                 return self._reject(record, f"persistence refused the execution: {exc}")
+            record.durable_row = True
+        if self._stopping:
+            # the create awaited across a stop(): teardown's queue
+            # drain (step 2) has already run, so an enqueue here would
+            # land a QUEUED zombie no later step ever touches — its
+            # wait() parks forever, the record never evicts, and the
+            # scheduler's admission chain wedges on it (audit M1,
+            # 2026-12-09). The durable row committed, so land the
+            # record through the legal sequence (QUEUED, matching the
+            # row the create wrote, then CANCELLED) — the trail never
+            # shows a queued zombie — and answer REJECTED: nothing
+            # dispatched, a fresh runner accepts the retry.
+            self._apply_state(record, TaskExecutionState.QUEUED)
+            self._apply_state(
+                record, TaskExecutionState.CANCELLED, error="the runner stopped during submission"
+            )
+            LOG.info("task submission landed after the runner stopped: %s", record.execution_id)
+            return TaskSubmission(
+                execution_id=record.execution_id,
+                status=TaskExecutionState.REJECTED,
+            )
         entry = _QueueEntry(
             priority=record.request.priority
             if record.request.priority is not None
@@ -786,13 +824,13 @@ class TaskRunner:
                 queue_depth += 1
                 if record.queued_monotonic is not None:
                     age = now_monotonic - record.queued_monotonic
-                    if oldest_queued_age_s is None or age < oldest_queued_age_s:
+                    if oldest_queued_age_s is None or age > oldest_queued_age_s:
                         oldest_queued_age_s = age
             elif record.state in _RUNNING_LIKE_STATES:
                 running_count += 1
                 if record.started_monotonic is not None:
                     age = now_monotonic - record.started_monotonic
-                    if oldest_running_age_s is None or age < oldest_running_age_s:
+                    if oldest_running_age_s is None or age > oldest_running_age_s:
                         oldest_running_age_s = age
         scheduled_count, blocked_schedule_count = self._scheduler.schedule_counts()
         if self._stopped:

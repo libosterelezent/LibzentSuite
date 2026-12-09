@@ -922,7 +922,14 @@ class TaskScheduler:
             WIRE_TASK_ID,
             account_id=account,
             payload={"scheduler_task_id": task.id, "action": task.action},
-            priority=int(task.priority),
+            # scale translation at the seam: the scheduler's Priority
+            # is lower-value-first (HIGH=0 ... LOW=2 — the account
+            # heap, the grant gate, the limiter's waiters), while the
+            # runner's queue hint is higher-value-first. Untranslated,
+            # a LOW send outranked every HIGH one in the runner's
+            # dispatch queue — the facade's urgency inverted at the
+            # wire (audit M3, 2026-12-09).
+            priority=-int(task.priority),
             requested_by="scheduler",
             correlation_id=task.correlation_id or None,
         )

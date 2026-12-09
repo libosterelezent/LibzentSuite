@@ -428,6 +428,64 @@ class TestLanes(SchedulerTestBase):
         await self.wait_finished(task)
         self.assertEqual(self.limiter.acquire_calls, [("message", "alpha", "exporter", 0)])
 
+class WirePriorityScaleTests(SchedulerTestBase):
+    """M3 (audit 2026-12-09): the scheduler's Priority scale (lower
+    value = more urgent) fed the runner's queue hint (higher value =
+    earlier) untranslated at the wire seam — a LOW send outranked
+    every HIGH one in the runner's dispatch queue."""
+
+    async def test_the_wire_seam_translates_priority_scales(self) -> None:
+        inner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(inner.stop, 2.0)
+        wire_priorities: dict[int, int] = {}
+
+        class RecordingRunner:
+            """Forwards to the real runner, recording each wire
+            submission's priority by its scheduler task id — the
+            seam's observable."""
+
+            def resolve_definition(self, plugin: str, task_id: str) -> Any:
+                return inner.resolve_definition(plugin, task_id)
+
+            def register_framework_definition(self, definition: Any) -> None:
+                inner.register_framework_definition(definition)
+
+            async def submit(self, plugin: str, task_id: str, **kwargs: Any) -> Any:
+                if task_id == "wire.send":
+                    payload = kwargs.get("payload") or {}
+                    wire_priorities[int(payload.get("scheduler_task_id", 0) or 0)] = int(
+                        kwargs.get("priority") or 0
+                    )
+                return await inner.submit(plugin, task_id, **kwargs)
+
+            async def wait(self, execution_id: str, *args: Any, **kwargs: Any) -> Any:
+                return await inner.wait(execution_id, *args, **kwargs)
+
+            def cancel(self, execution_id: str, force: bool = False) -> bool:
+                return inner.cancel(execution_id, force=force)
+
+        scheduler = TaskScheduler(
+            self.bus,
+            FakeLogger(),
+            self.limiter,
+            self.sender,
+            self.audit,
+            default_timeout=5.0,
+            retry_backoff=0.5,
+            history_repo=self.repo,
+            task_runner=RecordingRunner(),
+        )
+        scheduler.start()
+        try:
+            low = scheduler.submit("alpha", "p", "message", content="low", priority=Priority.LOW)
+            high = scheduler.submit("beta", "p", "message", content="high", priority=Priority.HIGH)
+            await self.wait_finished(low, high)
+        finally:
+            await scheduler.stop(drain=False, timeout=1.0)
+        # on the runner's higher-value-first scale, HIGH's wire entry
+        # must outrank LOW's — the facade's urgency survives the seam
+        self.assertGreater(wire_priorities[high.id], wire_priorities[low.id])
+
 
 # ------------------------------------------------------------------ cancel
 class TestCancel(SchedulerTestBase):
