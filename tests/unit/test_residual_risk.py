@@ -13,6 +13,8 @@ from types import SimpleNamespace as NS
 from typing import TYPE_CHECKING
 
 from libzentsuite.core.event_bus import Event, EventBus, MessageReceived
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import TaskScheduler
 from tests.unit.helpers import enforces_file_modes
 from tests.unit.test_task_scheduler import (
@@ -106,14 +108,16 @@ class DbTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
 class SchedulerPressureTests(unittest.IsolatedAsyncioTestCase):
     def _scheduler(self) -> TaskScheduler:
+        bus = EventBus()
         return TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
             FakeSender(),
             FakeAudit(),
             default_timeout=5.0,
             history_repo=FakeHistoryRepo(),
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
 
     async def test_pressure_transitions_and_hwm(self) -> None:

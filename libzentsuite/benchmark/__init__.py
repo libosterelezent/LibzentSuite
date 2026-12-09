@@ -1,9 +1,9 @@
 """LibzentSuite framework benchmark subsystem (opt-in, isolated).
 
 Public surface: ``BENCH_SCENARIOS``, ``run_suite`` (async) and
-``run_bench_cli``. Routed from ``main.py --bench`` or ``python -m
-benchmark``; never imported by production paths, so normal runtime
-carries zero benchmark overhead. See benchmark/README.md.
+``run_bench_cli``. Routed from ``python -m libzentsuite --bench``;
+never imported by production paths, so normal runtime
+carries zero benchmark overhead. See the README beside this module.
 """
 
 from libzentsuite.benchmark.cli import run_bench_cli

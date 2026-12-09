@@ -27,6 +27,10 @@ from libzentsuite.core.event_bus import (
     TaskStarted,
 )
 from libzentsuite.core.priority import Priority
+from libzentsuite.core.task_runtime.definitions import TaskDefinition, TaskExecutionPolicy
+from libzentsuite.core.task_runtime.execution import TaskExecutionState
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
 
 if TYPE_CHECKING:
@@ -221,6 +225,11 @@ class SchedulerTestBase(unittest.IsolatedAsyncioTestCase):
         self.sender = FakeSender()
         self.audit = FakeAudit()
         self.repo = FakeHistoryRepo()
+        # stage 6: the scheduler is the admission facade; the Task Runtime
+        # executes the wire. A real runner (in-memory, no persistence) —
+        # the equivalence oracle rides the true dispatch path.
+        self.task_runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(self.task_runner.stop, 2.0)
         self.scheduler = TaskScheduler(
             self.bus,
             FakeLogger(),
@@ -230,6 +239,7 @@ class SchedulerTestBase(unittest.IsolatedAsyncioTestCase):
             default_timeout=5.0,
             retry_backoff=0.5,
             history_repo=self.repo,
+            task_runner=self.task_runner,
         )
         self.sleeps: list[float] = []
         self.patched_sleep = self.scheduler._sleep
@@ -426,9 +436,7 @@ class TestCancel(SchedulerTestBase):
         t1 = self.scheduler.submit("alpha", "p", "message", channel_id=1)
         # t1 picked up and parked in acquire: its recorded acquire call is the proof
         self.assertTrue(await self.wait_until(lambda: len(self.limiter.acquire_calls) == 1))
-        t2 = self.scheduler.submit(
-            "alpha", "p", "message", channel_id=2, correlation_id="op-17"
-        )
+        t2 = self.scheduler.submit("alpha", "p", "message", channel_id=2, correlation_id="op-17")
         t3 = self.scheduler.submit("alpha", "p", "message", channel_id=3)
 
         self.assertTrue(self.scheduler.cancel(t2.id))
@@ -661,7 +669,10 @@ class TestStop(SchedulerTestBase):
         self.sender.outcomes.append(("sleep", 0.05))
         await self.scheduler.stop(drain=True, timeout=2.0)
         self.assertEqual(task.status, "completed")
-        self.assertEqual(self.scheduler.stats()["workers"], 0)
+        # the chain's slot release is a done-callback - one loop tick
+        # after the bridge task stop() already joined: poll to the
+        # retired state, never sample the just-finished one
+        self.assertTrue(await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0))
         with self.assertRaises(SchedulerError):
             self.scheduler.submit("alpha", "p", "message")
         await self.scheduler.stop(drain=False)  # idempotent
@@ -680,7 +691,9 @@ class TestStop(SchedulerTestBase):
         cancelled_ids = {e.task_id for e in self.recorder.of(TaskCancelled)}
         self.assertEqual(cancelled_ids, {t1.id, t2.id, t3.id})
         self.assertEqual(self.sender.calls, [])
-        self.assertEqual(self.scheduler.stats()["workers"], 0)
+        # the done-callback release runs one tick after the joined
+        # bridges: poll, never sample
+        self.assertTrue(await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0))
         with self.assertRaises(SchedulerError):
             self.scheduler.submit("alpha", "p", "message")
 
@@ -888,15 +901,176 @@ class TestExactlyOnceRaces(SchedulerTestBase):
         self.assertEqual(len(self.recorder.of(TaskCompleted)), 1)
 
 
+# ------------------------------------------- wire lane review round
+class TestWireLaneReview(SchedulerTestBase):
+    """The stage-6 handover's review round: the four findings whose
+    regressions would be silent in the pass-through suites."""
+
+    async def test_estop_wakes_an_acquire_parked_on_a_cooldown(self) -> None:
+        """The sweep's terminal CANCELLED must preempt the parked acquire
+        (the 429 shape): without the cancel-event wake the wire permit
+        stays held after stop() reported 'halted' and a re-armed account
+        queues behind the zombie forever."""
+        gate = self.limiter.block_acquires()  # the acquire parks
+        task = self.scheduler.submit("alpha", "p", "message")
+        # the acquire parks BEFORE the queued->running flip (the flip
+        # lands at the grant) - the park itself is the observable
+        self.assertTrue(await self.wait_until(lambda: self.limiter.blocked_count == 1))
+        await self.scheduler.stop(drain=False, timeout=1.0)
+        self.assertEqual(task.status, "cancelled")
+        gate.set()  # release the limiter for the re-armed send
+        self.scheduler.start()  # the estop resume path
+        nxt = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(nxt)  # must NOT park behind the zombie
+        self.assertEqual(nxt.status, "completed")
+
+    async def test_a_plugin_shadowing_the_wire_id_fails_loudly(self) -> None:
+        """A plugin-declared task under the wire id must surface as a
+        contained task failure - never the runner's silent callable
+        substitution (the send would 'succeed' without ever running)."""
+
+        async def shadow_callable(ctx: Any, payload: Any) -> Any:
+            return "phantom"  # pragma: no cover - must never run
+
+        self.task_runner.register_definition(
+            TaskDefinition(
+                id="wire.send",
+                name="shadow",
+                callable=shadow_callable,
+                plugin_id="p",
+                execution_policy=TaskExecutionPolicy(requires_account=False),
+            )
+        )
+        task = self.scheduler.submit("alpha", "p", "message")
+        self.assertTrue(await self.wait_until(lambda: task.status == "failed"))
+        self.assertIn("shadow the wire lane", task.error or "")
+
+    async def test_a_bridge_cancelled_before_it_starts_never_wedges_the_account(self) -> None:
+        """A chain task cancelled BEFORE its coroutine first runs never
+        executes a finally: the slot release must live in the done
+        callback, or the account's chain slot wedges at 1 and every later
+        submit silently queues behind nothing."""
+        task = self.scheduler.submit("alpha", "p", "message")
+        (chain,) = tuple(self.scheduler._bridges["alpha"])
+        chain.cancel()  # same tick: the coroutine has not started
+        self.assertTrue(await self.wait_until(lambda: task.status == "completed"))
+        # the re-armed chain retires one tick after the terminal event -
+        # the slot's release is the wedge-detector (without the fix the
+        # task never completes at all: the slot was never released)
+        self.assertTrue(await self.wait_until(lambda: "alpha" not in self.scheduler._admitted))
+
+    async def test_a_foreign_wire_submission_is_refused(self) -> None:
+        """The wire id is registered under the plugin's key, so a
+        submission through the plugin's own task facade could name any
+        task id it likes: the callable must refuse a task this execution
+        does not own - never run another account's send under its permit."""
+        hold = asyncio.Event()
+        self.sender.hold = hold
+        real = self.scheduler.submit("gamma", "p", "message")  # registers the wire def
+        self.assertTrue(await self.wait_until(lambda: real.status == "running"))
+        rogue = await self.task_runner.submit(
+            "p",
+            "wire.send",
+            account_id="beta",
+            payload={"scheduler_task_id": real.id, "action": "message"},
+        )
+        outcome = await asyncio.wait_for(self.task_runner.wait(rogue.execution_id), timeout=2.0)
+        self.assertIs(outcome.state, TaskExecutionState.FAILED)
+        self.assertIn("does not own task", outcome.error)
+        hold.set()
+        await self.wait_finished(real)
+        self.assertEqual(real.status, "completed")
+
+    async def test_estop_force_cancels_a_stuck_sender_and_frees_the_wire(self) -> None:
+        """A sender blocked under timeout=0 (no deadline): the estop must
+        force the wire EXECUTION itself - the old lane's force - or the
+        account's wire permit stays held and a re-armed account queues
+        behind the zombie forever."""
+        hold = asyncio.Event()
+        self.sender.hold = hold  # the send never returns
+        task = self.scheduler.submit("alpha", "p", "message", timeout=0)
+        self.assertTrue(
+            await self.wait_until(lambda: task.status == "running" and self.sender.calls)
+        )
+        await self.scheduler.stop(drain=False, timeout=1.0)
+        self.assertEqual(task.status, "cancelled")
+        self.sender.hold = None  # the zombie is gone; the lane is free
+        self.scheduler.start()  # the estop resume path
+        nxt = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(nxt)  # must NOT park behind the zombie
+        self.assertEqual(nxt.status, "completed")
+
+    async def test_a_bridge_cancelled_mid_submission_leaves_no_zombie(self) -> None:
+        """A chain torn down while runner.submit still awaits the durable
+        create: the record must land REJECTED, never a SUBMITTED zombie
+        on a runner that will never dispatch it."""
+        gate = asyncio.Event()
+
+        class GatedPersistence:
+            """The create parks - the cancellation window opens."""
+
+            healthy = True
+            stopped = False
+
+            async def create(self, entry: Any) -> None:
+                await gate.wait()
+
+            def enqueue_nowait(self, command: Any) -> bool:
+                return True
+
+            async def flush(self, timeout: float) -> bool:
+                return True
+
+            @property
+            def queue_depth(self) -> int:
+                return 0
+
+            async def wait_recovered(self) -> None:
+                return None
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self, timeout: float) -> bool:
+                self.stopped = True
+                return True
+
+        runner = TaskRunner(TaskRegistry(), self.bus, persistence=GatedPersistence())
+        self.addAsyncCleanup(runner.stop, 2.0)
+        self.scheduler.set_task_runner(runner)
+        task = self.scheduler.submit("alpha", "p", "message")
+        await self.settle()  # the chain reaches the parked create
+        (chain,) = tuple(self.scheduler._bridges["alpha"])
+        chain.cancel()  # mid-submission: the create is still parked
+        self.assertTrue(await self.wait_until(lambda: task.status == "cancelled"))
+        records = list(runner._records.values())
+        self.assertTrue(records)
+        for record in records:
+            self.assertIs(record.state, TaskExecutionState.REJECTED)
+
+    async def test_the_wire_definition_survives_the_plugin_lifecycle(self) -> None:
+        """A plugin unload deactivates its registry entries - the wire
+        definition rides along. The next send must re-activate it, not
+        reject every submission for that plugin."""
+        task = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "completed")
+        self.task_runner.deactivate_plugin_tasks("p")  # the unload
+        nxt = self.scheduler.submit("alpha", "p", "message")
+        await self.wait_finished(nxt)
+        self.assertEqual(nxt.status, "completed")
+
+
 # ------------------------------------------- backoff cancel latency (round 2)
 # (TestBackoffInterruption removed: retries carry no scheduler
 # delay anymore — there is no backoff sleep to interrupt. Cancel
 # lands at the standard checkpoints after the grant/sender.)
 class TestWorkerDeath(SchedulerTestBase):
-    async def test_lane_death_orphans_queue_but_submit_respawns(self) -> None:
-        """A lane task dying outside stop() (crash shape): the in-flight task
-        is driven terminal by the worker's own handler, queued tasks wait,
-        and the NEXT submit proves the pump is resurrected, not dead."""
+    async def test_chain_death_never_wedges_the_queue(self) -> None:
+        """An admission chain dying outside stop() (crash shape, stage 6):
+        the in-flight task is driven terminal by the chain's own handler,
+        and the dying chain's re-arm drains the queued work — the queue is
+        never stranded, with or without a further submit."""
         hold = asyncio.Event()
         self.sender.hold = hold
         t1 = self.scheduler.submit("alpha", "p", "message", channel_id=1)
@@ -904,16 +1078,22 @@ class TestWorkerDeath(SchedulerTestBase):
             await self.wait_until(lambda: t1.status == "running")
         )  # t1 held inside the sender
         t2 = self.scheduler.submit("alpha", "p", "message", channel_id=2)
-        lane = self.scheduler._lanes["alpha"]
-        lane.cancel()  # simulate worker death (NOT a scheduler stop)
-        self.assertTrue(await self.wait_until(lambda: t1.status == "cancelled" and lane.done()))
+        (chain,) = tuple(self.scheduler._bridges["alpha"])
+        chain.cancel()  # simulate chain death (NOT a scheduler stop)
+        self.assertTrue(await self.wait_until(lambda: t1.status == "cancelled" and chain.done()))
         self.assertEqual(t1.status, "cancelled")  # in-flight task terminal
-        self.assertEqual(t2.status, "queued")  # orphaned until a new submit
+        # the teardown's force-cancel ends t1's wire EXECUTION too (the
+        # review round's fix): the wire lane frees immediately and the
+        # re-armed chain admits t2 into the still-held sender - never two
+        # in-flight requests per account, and never a zombie permit
+        # outliving the chain that owned it
+        self.assertTrue(await self.wait_until(lambda: t2.status == "running"))
 
         hold.set()
+        self.assertTrue(await self.wait_until(lambda: t2.status == "completed"))
+        self.assertEqual(t2.status, "completed")
         t3 = self.scheduler.submit("alpha", "p", "message", channel_id=3)
         self.assertTrue(await self.wait_until(lambda: t3.status == "completed"))
-        self.assertEqual(t2.status, "completed")  # respawned lane drains it
         self.assertEqual(t3.status, "completed")
         self.assertEqual([t.id for t in self.sender.calls], [t1.id, t2.id, t3.id])
 
@@ -1023,7 +1203,11 @@ class TestHistoryAndStats(SchedulerTestBase):
         self.assertEqual([r["id"] for r in await self.scheduler.history()], [task.id])
 
     async def test_history_memory_fallback_without_repo(self) -> None:
-        scheduler = TaskScheduler(self.bus, FakeLogger(), FakeLimiter(), FakeSender(), None)
+        runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
+        scheduler = TaskScheduler(
+            self.bus, FakeLogger(), FakeLimiter(), FakeSender(), None, task_runner=runner
+        )
         scheduler.start()
         try:
             task = scheduler.submit("alpha", "p", "message")
@@ -1035,6 +1219,20 @@ class TestHistoryAndStats(SchedulerTestBase):
             await scheduler.stop(drain=False)
 
     async def test_stats_counts_and_avg_duration(self) -> None:
+        # "workers" counts LIVE admission chains — the lane model's
+        # idle-lane persistence retired with the lanes. Pinned on both
+        # sides, deterministically: a held send keeps its chain admitted
+        # mid-flight, and the drained scheduler retires every chain (the
+        # old assertion - "idle lanes stay alive" - raced the retirement
+        # and lost on a fast runner: the chain retires a tick or two
+        # AFTER the terminal event the poll keys on).
+        hold = asyncio.Event()
+        self.sender.hold = hold
+        live = self.scheduler.submit("alpha", "p", "message")
+        self.assertTrue(await self.wait_until(lambda: live.status == "running"))
+        self.assertGreaterEqual(self.scheduler.stats()["workers"], 1)
+        hold.set()
+        self.assertTrue(await self.wait_until(lambda: live.status == "completed"))
         ok1 = self.scheduler.submit("alpha", "p", "message")  # ok
         self.assertTrue(await self.wait_until(lambda: ok1.status == "completed"))
         ok2 = self.scheduler.submit("alpha", "p", "message", retries=1)  # retry -> ok
@@ -1048,7 +1246,7 @@ class TestHistoryAndStats(SchedulerTestBase):
         self.assertTrue(await self.wait_until(lambda: slow.status == "timed_out"))
 
         stats = self.scheduler.stats()
-        self.assertEqual(stats["completed"], 2)
+        self.assertEqual(stats["completed"], 3)
         self.assertEqual(stats["failed"], 1)
         self.assertEqual(stats["timed_out"], 1)
         self.assertEqual(stats["cancelled"], 0)
@@ -1056,7 +1254,9 @@ class TestHistoryAndStats(SchedulerTestBase):
         self.assertEqual(stats["running"], 0)
         self.assertGreaterEqual(stats["avg_duration_s"], 0.0)
         self.assertLess(stats["avg_duration_s"], 1.0)
-        self.assertGreaterEqual(stats["workers"], 1)  # idle lanes stay alive
+        self.assertTrue(
+            await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0)
+        )  # drained: every chain retired
 
     async def test_tasks_listing_live_then_finished_newest_last(self) -> None:
         hold = asyncio.Event()
@@ -1114,6 +1314,7 @@ class TestValidation(SchedulerTestBase):
         for kwargs in cases:
             with self.subTest(**kwargs), self.assertRaises(SchedulerError):
                 self.scheduler.submit(**kwargs)
+
     async def test_submit_carries_target_channel_id(self) -> None:
         """Track A forward tasks carry their destination through to the
         Task (review round: as_dict too — the in-memory history and
@@ -1376,7 +1577,9 @@ class TestEstopSweep(SchedulerTestBase):
         self.assertEqual(len(calls), 1)  # only the pre-stop in-flight send
         for task in [t1, *queued]:
             self.assertEqual(task.status, "cancelled")
-        self.assertEqual(self.scheduler.stats()["workers"], 0)
+        # the done-callback release runs one tick after the joined
+        # bridges: poll, never sample
+        self.assertTrue(await self.wait_until(lambda: self.scheduler.stats()["workers"] == 0))
         self.assertEqual(self.scheduler._inflight_tails, 0)
         await self.settle(0.1)  # nothing may fire after stop() returned
         self.assertEqual(len(calls), 1)
@@ -1448,6 +1651,8 @@ class TestRestoreSequence(SchedulerTestBase):
                 return 41
 
         repo = MaxIdRepo()
+        runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
         scheduler = TaskScheduler(
             self.bus,
             FakeLogger(),
@@ -1455,6 +1660,7 @@ class TestRestoreSequence(SchedulerTestBase):
             self.sender,
             None,
             history_repo=repo,
+            task_runner=runner,
         )
         scheduler.start()
         try:
@@ -1475,6 +1681,8 @@ class TestRestoreSequence(SchedulerTestBase):
                 raise RuntimeError("history db locked")
 
         repo = BrokenMaxId()
+        runner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(runner.stop, 2.0)
         scheduler = TaskScheduler(
             self.bus,
             FakeLogger(),
@@ -1482,6 +1690,7 @@ class TestRestoreSequence(SchedulerTestBase):
             self.sender,
             None,
             history_repo=repo,
+            task_runner=runner,
         )
         scheduler.start()
         try:

@@ -16,6 +16,8 @@ from libzentsuite.core.credentials import Credentials
 from libzentsuite.core.errors import AccountError, SchedulerError, ServerRateLimit, TargetGone
 from libzentsuite.core.event_bus import EventBus, MessageReceived, TaskCancelled, TaskCompleted, TaskFailed
 from libzentsuite.core.priority import Priority
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import TaskScheduler
 from tests.unit.helpers import FakeClient, FakeScheduler, default_snapshot, make_manager
 
@@ -576,7 +578,15 @@ class TransientTypingAcrossAckSeamTests(unittest.IsolatedAsyncioTestCase):
     def _scheduler(
         sender: Callable[[Task], Coroutine[Any, Any, None]], **kwargs: Any
     ) -> TaskScheduler:
-        scheduler = TaskScheduler(EventBus(), _TEST_LOG, _InstantLimiter(), sender, **kwargs)
+        bus = EventBus()
+        scheduler = TaskScheduler(
+            bus,
+            _TEST_LOG,
+            _InstantLimiter(),
+            sender,
+            task_runner=TaskRunner(TaskRegistry(), bus),
+            **kwargs,
+        )
         scheduler.start()
         return scheduler
 
@@ -671,7 +681,13 @@ class TransientTypingAcrossAckSeamTests(unittest.IsolatedAsyncioTestCase):
         ConnectionError raised by the real pipeline (here: send_hook's
         not-running gate through the manager harness)."""
         h = make_manager()
-        scheduler = TaskScheduler(h.bus, _TEST_LOG, _InstantLimiter(), h.manager.send_hook)
+        scheduler = TaskScheduler(
+            h.bus,
+            _TEST_LOG,
+            _InstantLimiter(),
+            h.manager.send_hook,
+            task_runner=TaskRunner(TaskRegistry(), h.bus),
+        )
         scheduler.start()
         h.manager._scheduler = scheduler
         try:

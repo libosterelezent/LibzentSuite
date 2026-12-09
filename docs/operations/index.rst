@@ -7,4 +7,5 @@ Operations
    configuration
    cli
    overseer
+   observability
    testing

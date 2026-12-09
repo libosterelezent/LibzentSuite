@@ -1,4 +1,4 @@
-name: tests
+name: Tests
 
 on:
   push:
@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with:
           # the .python-version pin: uv (only-system) must find the pinned
@@ -34,20 +36,31 @@ jobs:
           uv build
           ls -1 dist/
 
-  # The job name is load-bearing. master's ruleset requires the context
-# BY NAME ("unittest (3.13)"): the leg carries its name LITERALLY in
-  # the matrix — no expression logic between the matrix and the name a
-  # ruleset depends on.
+  # The WINDOWS leg's name is load-bearing. master's ruleset requires
+  # the context BY NAME — with the 2026-12-07 re-naming, that context is
+  # "Tests (3.13, windows)": the leg carries its name LITERALLY in the
+  # matrix, no expression logic between the matrix and the name a
+  # ruleset depends on. THE RULESET ITSELF still names the pre-rename
+  # context ("unittest (3.13)") until the owner updates it in repo
+  # settings — until then, merges to master wait on a check that no
+  # longer reports. The Linux leg carries the platform proof; names
+  # stay unique (the suite runs green on both platforms).
   unittest:
-    name: unittest (${{ matrix.python-version }}${{ matrix.label }})
+    name: Tests (${{ matrix.python-version }}, ${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, python-version: "3.13", label: "" }
+          - { os: windows-latest, python-version: "3.13", platform: "windows" }
+          - { os: ubuntu-latest, python-version: "3.13", platform: "linux" }
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # the property tests (Hypothesis) run DETERMINISTICALLY on the
+    # runner: the ci profile derandomizes examples and lifts the
+    # per-example deadline (tests/conftest.py)
+    env:
+      HYPOTHESIS_PROFILE: ci
     # every step below is bash: a Windows runner defaults to pwsh, where
     # $(...), && and [ ] all fail. `bash` there is the Git for Windows
     # shell the local gate was validated in.
@@ -56,6 +69,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -65,36 +80,6 @@ jobs:
         env:
           UV_PYTHON_PREFERENCE: only-system
         run: uv sync --locked
-      - name: Ruff lint (production tree)
-        run: |
-          uv run --frozen ruff check libzentsuite scripts plugins \
-            && echo "ruff check clean"
-      - name: Ruff format check (production tree)
-        run: |
-          uv run --frozen ruff format --check libzentsuite scripts plugins \
-            && echo "ruff format clean"
-      - name: requirements.txt export sync (the AGENTS.md §8 contract)
-        run: |
-          uv export --locked --format requirements-txt --no-hashes --no-dev --no-emit-project -o requirements.txt
-          git diff --exit-code -- requirements.txt
-      - name: Pyright ratchet (.github/pyright-baseline)
-        run: |
-          # parsed by the project's locked interpreter and fed on stdin: a
-          # bare `python3` is whatever the runner has on PATH, which is not
-          # necessarily that interpreter
-          ERRORS=$(uv run --frozen pyright --outputjson \
-            libzentsuite scripts plugins \
-            2>/dev/null | uv run --frozen python -c "import json, sys; print(json.load(sys.stdin)['summary']['errorCount'])")
-          BASELINE=$(cat .github/pyright-baseline)
-          echo "pyright errors: $ERRORS (baseline: $BASELINE)"
-          if [ "$ERRORS" -gt "$BASELINE" ]; then
-            echo "::error::The pyright error count grew ($BASELINE -> $ERRORS)."
-            exit 1
-          fi
-          if [ "$ERRORS" -lt "$BASELINE" ]; then
-            echo "::error::pyright improved but the baseline was not lowered — update .github/pyright-baseline to $ERRORS."
-            exit 1
-          fi
       - name: Unit / integration / simulation / stress tests (coverage)
         # one -q: pyproject's addopts already carry one, and a second hides
         # the "N passed" summary line from the log
@@ -104,3 +89,30 @@ jobs:
       - name: Coverage summary (job annotation)
         if: always()
         run: uv run --frozen coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
+
+  # The Sphinx site build (docs dependency group): autodoc imports the
+  # real package, so this leg also guards import-time breakage the
+  # unittest suite might not touch. Warnings are errors — a broken
+  # reference never ships silently.
+  docs:
+    name: Docs build (Sphinx, warnings as errors)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        run: python -m pip install uv==0.13.5
+      - name: Sync exact lock with the docs group
+        env:
+          UV_PYTHON_PREFERENCE: only-system
+        run: uv sync --locked --group docs
+      - name: Build docs
+        run: uv run --frozen sphinx-build -W --keep-going -b html docs docs/_build/html

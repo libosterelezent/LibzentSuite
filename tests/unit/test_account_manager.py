@@ -21,6 +21,8 @@ from libzentsuite.core.event_bus import (
     AccountFailed,
     EventBus,
 )
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import (
     STATUS_COMPLETED,
     STATUS_RUNNING,
@@ -72,8 +74,16 @@ class _InstantLimiter:
 
 
 def _real_scheduler(bus: EventBus, sender: Any, **kwargs: Any) -> TaskScheduler:
-    """A started real TaskScheduler wired to the given sender."""
-    scheduler = TaskScheduler(bus, _TEST_LOG, _InstantLimiter(), sender, **kwargs)
+    """A started real TaskScheduler wired to the given sender (the
+    Task Runtime rides behind it, stage 6)."""
+    scheduler = TaskScheduler(
+        bus,
+        _TEST_LOG,
+        _InstantLimiter(),
+        sender,
+        task_runner=TaskRunner(TaskRegistry(), bus),
+        **kwargs,
+    )
     scheduler.start()
     return scheduler
 
@@ -1118,7 +1128,7 @@ class RemoveLaneIsolationTests(unittest.IsolatedAsyncioTestCase):
             await h.manager.stop("ghost")
             # stop-time deactivation is NOT the removal window: no submit
             self.assertEqual(farewell.farewell_tasks, [])
-            self.assertIn("ghost", scheduler._lanes)  # lane persists by design
+            self.assertIn("ghost", scheduler._queues)  # queue bookkeeping persists by design
 
             await h.manager.remove_account("ghost")
             # a farewell task WAS submitted inside the removal window...
@@ -1127,9 +1137,8 @@ class RemoveLaneIsolationTests(unittest.IsolatedAsyncioTestCase):
             await _poll_until(lambda: task.status in TERMINAL_STATUSES)
             # ...yet every lane bookkeeping entry for the account is GONE
             # (no parked zombie lane until the global stop)
-            self.assertNotIn("ghost", scheduler._lanes)
-            self.assertNotIn("ghost", scheduler._lane_events)
             self.assertNotIn("ghost", scheduler._queues)
+            self.assertNotIn("ghost", scheduler._bridges)  # no zombie chain either
         finally:
             with contextlib.suppress(AccountError):  # already removed
                 await h.manager.stop("ghost")

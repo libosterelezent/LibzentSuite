@@ -20,7 +20,6 @@ ONE Core API.
    :caption: Site
 
    architecture/index
-   design/index
    plans/index
    plugins/index
    operations/index

@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 from typing import Any
 
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from libzentsuite.interfaces.api.app import build_app
 
@@ -90,6 +91,22 @@ def _stub_api() -> NS:
     ) -> dict[str, Any] | None:
         return {"name": profile, "settings": {"x": 1}} if profile == "main" else None
 
+    async def _account_plugin_profile_update(
+        name: str,
+        plugin: str,
+        profile: str,
+        description: str | None = None,
+        settings: dict[str, Any] | None = None,
+        schema_version: int | None = None,
+        surface: str = "api",
+    ) -> dict[str, Any]:
+        return {
+            "name": profile,
+            "description": description,
+            "settings": settings or {},
+            "schema_version": schema_version,
+        }
+
     async def _account_plugin_profile_delete(
         name: str,
         plugin: str,
@@ -149,6 +166,7 @@ def _stub_api() -> NS:
         plugins_manifests=_plugins_manifests,
         account_plugin_profiles=_account_plugin_profiles,
         account_plugin_profile_create=_account_plugin_profile_create,
+        account_plugin_profile_update=_account_plugin_profile_update,
         account_plugin_profile_get=_account_plugin_profile_get,
         account_plugin_profile_delete=_account_plugin_profile_delete,
         accounts_plugins_list=_accounts_plugins_list,
@@ -225,6 +243,79 @@ class FastApiTests(unittest.TestCase):
             "/api/accounts/probe/plugins/ping/profiles/main", headers=self.headers
         )
         self.assertTrue(r.json()["existed"])
+
+
+class AuthGateTests(unittest.TestCase):
+    """The token gate's contract on both surfaces: missing, wrong, and
+    correct tokens over HTTP and the WebSocket, plus the unconfigured
+    (fail-closed) case — the gate denies everything when no token is
+    configured."""
+
+    def setUp(self) -> None:
+        self.app = build_app(_stub_api(), token="secret")  # type: ignore[arg-type]
+        self.client = TestClient(self.app)
+
+    # ------------------------------------------------------------- HTTP
+    def test_http_missing_token_rejected(self) -> None:
+        self.assertEqual(self.client.get("/api/status").status_code, 401)
+
+    def test_http_wrong_token_rejected(self) -> None:
+        response = self.client.get("/api/status", headers={"X-API-Token": "wrong"})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "invalid token")
+
+    def test_http_correct_token_accepted(self) -> None:
+        response = self.client.get("/api/status", headers={"X-API-Token": "secret"})
+        self.assertEqual(response.status_code, 200)
+
+    def test_http_unconfigured_gate_fails_closed(self) -> None:
+        client = TestClient(build_app(_stub_api()))  # type: ignore[arg-type]
+        response = client.get("/api/status", headers={"X-API-Token": "secret"})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "no API token configured")
+
+    def test_http_empty_key_rejected(self) -> None:
+        # compare_digest("", ...)-class edge: an empty credential must
+        # not authenticate anything (an empty CONFIGURED token is
+        # unconfigured — fail closed)
+        response = self.client.get("/api/status", headers={"X-API-Token": ""})
+        self.assertEqual(response.status_code, 401)
+
+    def test_http_empty_configured_token_fails_closed(self) -> None:
+        client = TestClient(build_app(_stub_api(), token=""))  # type: ignore[arg-type]
+        response = client.get("/api/status", headers={"X-API-Token": ""})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "no API token configured")
+
+    def test_http_non_ascii_key_rejected_not_500(self) -> None:
+        # hmac.compare_digest raises TypeError on non-ASCII str operands;
+        # a malformed header must land as 401, never as a 500
+        response = self.client.get(
+            "/api/status", headers={"X-API-Token": "wröng".encode("latin-1")}
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "invalid token")
+
+    # -------------------------------------------------------- WebSocket
+    def test_ws_missing_token_rejected_before_accept(self) -> None:
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/api/ws"):
+                pass
+
+    def test_ws_wrong_token_rejected_before_accept(self) -> None:
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/api/ws", headers={"X-API-Token": "wrong"}):
+                pass
+
+    def test_ws_correct_token_accepted(self) -> None:
+        with self.client.websocket_connect("/api/ws", headers={"X-API-Token": "secret"}):
+            pass  # entering the session IS the authenticated handshake
+
+    def test_ws_unconfigured_gate_fails_closed(self) -> None:
+        client = TestClient(build_app(_stub_api()))  # type: ignore[arg-type]
+        with self.assertRaises(WebSocketDisconnect):
+            with client.websocket_connect("/api/ws", headers={"X-API-Token": "secret"}):
+                pass
 
 
 if __name__ == "__main__":

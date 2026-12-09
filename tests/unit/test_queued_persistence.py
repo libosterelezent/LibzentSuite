@@ -20,6 +20,8 @@ from typing import Any
 from libzentsuite.core.audit import AuditRecorder
 from libzentsuite.core.event_bus import EventBus
 from libzentsuite.core.logging_service import LogService
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import TaskScheduler
 
 
@@ -445,13 +447,15 @@ class TestSchedulerQueuedPersistence(unittest.IsolatedAsyncioTestCase):
         and records exactly ONE outbound audit row."""
         audit = FakeAudit()
         repo = AsyncHistoryRepo()
+        bus = EventBus()
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
             FakeSender(),
             audit,
             history_repo=repo,
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         scheduler.start()
         try:
@@ -487,7 +491,13 @@ class TestSchedulerQueuedPersistence(unittest.IsolatedAsyncioTestCase):
         repo = AsyncHistoryRepo()
         limiter = FakeLimiter()
         scheduler = TaskScheduler(
-            bus, FakeLogger(), limiter, FakeSender(), audit, history_repo=repo
+            bus,
+            FakeLogger(),
+            limiter,
+            FakeSender(),
+            audit,
+            history_repo=repo,
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         scheduler.start()
         try:
@@ -526,13 +536,15 @@ class TestSchedulerQueuedPersistence(unittest.IsolatedAsyncioTestCase):
 
         audit = FakeAudit()
         repo = SlowRepo()
+        bus = EventBus()
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             FakeLogger(),
             FakeLimiter(),
             FakeSender(),
             audit,
             history_repo=repo,
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         scheduler.start()
         try:

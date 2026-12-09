@@ -10,6 +10,8 @@ the REST surface is operator-facing).
 from __future__ import annotations
 
 import asyncio
+import secrets
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -38,12 +40,28 @@ class WorkspaceCreate(BaseModel):
 
 
 def build_app(api: ControlAPI, *, token: str | None = None) -> FastAPI:
-    """Wire the routers over ONE ControlAPI instance."""
+    """Wire the routers over ONE ControlAPI instance.
+
+    The token gate fails closed: ``token=None`` locks every route and
+    the WebSocket — an unconfigured API never serves unauthenticated.
+    """
     app = FastAPI(title="LibzentSuite", version="1.0.0", docs_url="/api/docs")
 
+    def _token_is_valid(key: str | None) -> bool:
+        """Timing-safe match; an unconfigured OR EMPTY gate denies
+        everything (fail closed — no usable token, no access). The
+        compare rides utf-8 BYTES: hmac rejects non-ASCII str operands
+        with a TypeError, and a malformed header must fail as 401,
+        never as a 500."""
+        if not token or not key:
+            return False
+        return secrets.compare_digest(key.encode(), token.encode())
+
     def _auth(key: str | None = Depends(_api_key)) -> None:
-        if token is not None and key != token:
-            raise HTTPException(status_code=401, detail="invalid token")
+        if _token_is_valid(key):
+            return
+        detail = "no API token configured" if not token else "invalid token"
+        raise HTTPException(status_code=401, detail=detail)
 
     # ------------------------------------------------------------ system
     @app.get("/api/status", dependencies=[Depends(_auth)])
@@ -215,6 +233,14 @@ def build_app(api: ControlAPI, *, token: str | None = None) -> FastAPI:
     # -------------------------------------------------------- websocket
     @app.websocket("/api/ws")
     async def ws_events(ws: WebSocket) -> None:
+        """Live-event socket — authenticated BEFORE the handshake
+        completes, via the X-API-Token header (the seam the flet
+        design contract mandates for WebSocket connections; the token
+        never rides the query string). A missing, wrong, or
+        unconfigured token rejects the handshake itself."""
+        if not _token_is_valid(ws.headers.get("X-API-Token")):
+            await ws.close(code=1008)  # policy violation, pre-accept
+            return
         await ws.accept()
         # the live-event bridge lands with the bus wiring (the W4
         # reconciler already publishes; the WS consumer follows)
@@ -229,12 +255,7 @@ def build_app(api: ControlAPI, *, token: str | None = None) -> FastAPI:
         except WebSocketDisconnect:
             return
         except Exception:
-            with contextlib_suppress():
+            with suppress(Exception):
                 await ws.close()
-
-    def contextlib_suppress() -> Any:
-        import contextlib
-
-        return contextlib.suppress(Exception)
 
     return app

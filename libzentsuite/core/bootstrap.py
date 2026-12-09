@@ -1,6 +1,6 @@
 """Composition root: builds the ENTIRE framework from config + credentials.
 
-Construction order (the only place that knows how the managers interconnect):
+Construction order (the only place that knows how the managers interconnect)::
 
   Credentials -> Config -> Database(await connect) -> LogService(+db sink)
     -> EventBus -> RateLimitManager(+config policies, await load_persisted)
@@ -25,7 +25,7 @@ scheduler for submits/cancels) is broken with a late-bound holder — the same
 seam the simulation runner uses.
 
 ``build_simulation`` produces a fully in-memory stack over the simulator for
-tests, `main.py --sim` and the dashboard's Simulation page.
+tests and `python -m libzentsuite --sim`.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ import inspect
 import logging
 import os
 import stat
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -61,6 +62,9 @@ from .plugin_manager import PluginManager
 from .plugin_state import PluginStateService
 from .rate_limit_manager import RateLimitManager
 from .settings_manager import SettingsManager
+from .task_runtime.persistence import TaskExecutionWriter
+from .task_runtime.registry import TaskRegistry
+from .task_runtime.runner import TaskRunner
 from .task_scheduler import TaskScheduler
 from .workspace.service import WorkspaceService
 from .workspace.signals import SignalOutbox
@@ -383,6 +387,8 @@ class Framework:
         chain_triggers: _TerminalTriggerNursery | None = None,
         overseer: Any = None,
         workspace_reconciler: Any = None,
+        otel_bridge: Any = None,
+        task_runner: Any = None,
     ) -> None:
         self.api = api
         self.bus = bus
@@ -417,6 +423,21 @@ class Framework:
         self.workspace_reconciler = workspace_reconciler
         #: owns the terminal-trigger tasks; shutdown closes it FIRST
         self.chain_triggers = chain_triggers or _TerminalTriggerNursery()
+        #: the OTel bridge (None when export is off): closed during
+        #: shutdown AFTER health-event production stops - on the SUCCESS
+        #: path only this owner exists (build()'s cleanups list is the
+        # failed-boot rollback, review round)
+        self._otel_bridge = otel_bridge
+        #: the Task Runtime runner: stopped AFTER the plugin drain (its
+        #: sends and task submissions ride a live runner until the very
+        #: end; submissions fail closed once it stops, 13.2) and BEFORE
+        #: the database closes (the runner's writer drains inside its
+        #: own teardown). The AUDIT found this step MISSING entirely:
+        #: the runner's stop lived only in build()'s cleanups - the
+        #: FAILURE rollback - so a graceful shutdown left the dispatch
+        #: worker, the recurrence timers, and the persistence writer
+        #: dangling over a closed database
+        self._task_runner = task_runner
 
         # this framework holds one CLAIM on the process-global stderr
         # pipeline — shutdown releases it (the last release stops)
@@ -481,20 +502,36 @@ class Framework:
             # observed the shutdown's own events) and before log
             # persistence (its final telemetry lines ride these sinks)
             ("overseer worker", self._stop_overseer_worker),
-            # QUEUED PERSISTENCE shutdown (agent C contract): drain the log
-            # + audit queues BEFORE closing the DB — bounded, never hangs
-            ("log persistence", self.logs.stop_persistence),
-            ("audit persistence", self.audit.stop_persistence),
-            # the overseer's telemetry drains join the persistence block,
-            # strictly BEFORE the database closes
-            ("overseer telemetry", self._stop_overseer_telemetry),
-            ("stdlib bridge", self._detach_bridge),
-            ("plugin manager", self._close_plugins),
-            # the store is a SECOND aiosqlite connection: leaving it open
-            # leaks a non-daemon worker thread that hangs interpreter exit
-            ("plugin-data store", self._close_plugin_data),
-            ("database", self.database.close),
         ]
+        if self._otel_bridge is not None:
+            # the OTel bridge closes AFTER health-event production stops
+            # (the overseer worker above) and BEFORE the persistence sinks
+            # drain: aclose detaches the bus subscription and flushes the
+            # providers off-thread (review round: the bridge previously
+            # had no owner on the success path)
+            steps.append(("otel bridge", self._otel_bridge.aclose))
+        steps.extend(
+            [
+                # QUEUED PERSISTENCE shutdown (agent C contract): drain the log
+                # + audit queues BEFORE closing the DB — bounded, never hangs
+                ("log persistence", self.logs.stop_persistence),
+                ("audit persistence", self.audit.stop_persistence),
+                # the overseer's telemetry drains join the persistence block,
+                # strictly BEFORE the database closes
+                ("overseer telemetry", self._stop_overseer_telemetry),
+                ("stdlib bridge", self._detach_bridge),
+                ("plugin manager", self._close_plugins),
+                # the Task Runtime retires LAST of the live services:
+                # the plugin drain's sends rode the wire above, and its
+                # writer drains (inside the runner's own stop) while
+                # the database below is still open
+                ("task runner", self._stop_task_runner),
+                # the store is a SECOND aiosqlite connection: leaving it open
+                # leaks a non-daemon worker thread that hangs interpreter exit
+                ("plugin-data store", self._close_plugin_data),
+                ("database", self.database.close),
+            ]
+        )
         if self._claims_stderr:
             # LAST: release this framework's claim on the process-global
             # pipeline (the LAST release stops it) — placing it after the
@@ -510,8 +547,17 @@ class Framework:
             except asyncio.CancelledError as exc:
                 if interrupted is None:
                     interrupted = exc
-                self.shutdown_failures.append(f"step {label!r} was cancelled")
-                ROOT_LOGGER.warning("shutdown step %r was cancelled (continuing teardown)", label)
+                # the message rides the record (review round 9): a
+                # cancellation that CARRIES a payload - the otel bridge's
+                # aclose raises CancelledError with the provider-failure
+                # text aboard - must not be reduced to "was cancelled":
+                # operators would see the bridge step cancelled with no
+                # indication the logger flush failed
+                detail = f": {exc}" if str(exc) else ""
+                self.shutdown_failures.append(f"step {label!r} was cancelled{detail}")
+                ROOT_LOGGER.warning(
+                    "shutdown step %r was cancelled%s (continuing teardown)", label, detail
+                )
             except KeyboardInterrupt as exc:  # a second Ctrl-C / the
                 if interrupted is None:  # dashboard's exit signal landing
                     interrupted = exc  # mid-teardown must NOT skip the
@@ -570,6 +616,66 @@ class Framework:
     async def _stop_overseer_telemetry(self) -> None:
         if self.overseer is not None:
             await self.overseer.stop_telemetry()
+
+    async def _stop_task_runner(self) -> None:
+        if self._task_runner is not None:
+            # bounded + single-flight + shielded internally: a slow
+            # teardown joins, and a CALLER cancellation mid-join must
+            # not let the step loop race ahead to the database close
+            # while the runner's writer still drains (review round: the
+            # shield keeps the teardown running - the join must FINISH).
+            # A second stop() call JOINS the same in-flight teardown
+            # (single-flight), bounded by its own budget; the original
+            # cancellation re-raises for the step loop to record.
+            try:
+                await self._task_runner.stop(5.0)
+            except asyncio.CancelledError:
+                # the caller was cancelled mid-join: the shield keeps
+                # the teardown running. Finish the join - surviving
+                # REPEATED cancellations (each cancels only this await;
+                # the teardown task itself stays shielded inside stop();
+                # suppressing one cancel used to let a SECOND close the
+                # database under the still-draining writer, review
+                # round) - then re-raise for the step loop to record.
+                # The join waits for the TEARDOWN'S OWN terminal
+                # outcome (review rounds): completion (stop() returns),
+                # death (the shielded task completed as cancelled - its
+                # result propagates to us with OUR cancelling() count
+                # unmoved, the discriminator below), or the safety-net
+                # deadline. The net is GENEROUS - the runner's total
+                # stop() budget (5.0) plus its tail phases that may
+                # outlive the budget (the 0.5s hard-cancel reap, the
+                # writer's zero-remainder final attempt) plus margin -
+                # so in the live case completion always lands first; the
+                # net exists only so a wedged teardown cannot hang the
+                # shutdown (never as the normal exit).
+                current = asyncio.current_task()
+                deadline = time.monotonic() + 6.5
+                while time.monotonic() < deadline:
+                    try:
+                        await self._task_runner.stop(5.0)
+                        break  # the join COMPLETED
+                    except asyncio.CancelledError:
+                        if current is not None and current.cancelling() > 0:
+                            # OUR cancellation (the count moved): the
+                            # teardown lives - uncancel and re-join, the
+                            # yield protected so a cancellation delivered
+                            # DURING it cannot escape the retry loop
+                            current.uncancel()
+                            try:
+                                await asyncio.sleep(0.01)
+                            except asyncio.CancelledError:
+                                if current is not None:
+                                    current.uncancel()
+                            continue
+                        # the shielded TEARDOWN TASK completed as
+                        # cancelled: its result propagated to us without
+                        # touching our count - a dead teardown cannot be
+                        # joined. Exit NOW (never pace to the deadline);
+                        # the original cancellation re-raises below and
+                        # the loop proceeds to the database close
+                        break
+                raise
 
     async def _stop_workspace_reconciler(self) -> None:
         if self.workspace_reconciler is not None:
@@ -673,7 +779,7 @@ async def build(
     quiet: bool = False,
     credential_key_path: Path | None = None,
 ) -> Framework:
-    """Compose the live framework (the boot flow of ``main.py``).
+    """Compose the live framework (the boot flow of ``libzentsuite/__main__.py``).
 
     ASYNC: opens the database connection (with migrations) and awaits every
     boot-time repository read before the stack serves anything.
@@ -817,6 +923,15 @@ async def _assemble(
     overseer = Overseer(database, bus)
     await overseer.start_persistence()
     cleanups.append(("overseer", overseer.aclose))
+    # the OTel bridge (opt-in: the [otel] extra + LZ_OTEL_EXPORT) —
+    # the off default imports nothing; a missing extra degrades to a
+    # reported no-op (the bridge's own gates)
+    from .overseer.otel import build_bridge
+
+    otel_bridge = build_bridge(overseer, bus)
+    if otel_bridge is not None:
+        await otel_bridge.start()
+        cleanups.append(("otel bridge", otel_bridge.aclose))
     overseer.bind("bus", bus)
     overseer.bind("database", overseer.telemetry)
 
@@ -1023,8 +1138,32 @@ async def _assemble(
     # every boot, colliding with old rows; the swallowed insert error meant
     # a restarted process archived none of its tasks)
     await scheduler.restore_sequence()
-    cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
     overseer.bind("scheduler", scheduler)
+
+    # the Task Runtime (13.1's startup order): persistence, the bus,
+    # and the schedule store all exist by now; the registry starts
+    # EMPTY — plugins register definitions through the Stage-2 seam as
+    # they load, and nothing dispatches until a submission arrives
+    # (lazy workers, zero boot cost). The canary stack (section 16)
+    # is the first live user.
+    task_runner = TaskRunner(
+        TaskRegistry(),
+        bus,
+        persistence=TaskExecutionWriter(database.task_executions),
+        schedule_repository=database.task_schedules,
+    )
+    # stage 6 (the handover): the runner is the wire dispatch authority -
+    # bind it the moment it exists, before any submit can arrive. The
+    # teardown entries order the REVERSED shutdown as
+    # accounts -> plugins -> SCHEDULER -> RUNNER: the plugin drain's own
+    # sends ride a live wire (both up), the scheduler's estop then drives
+    # every shim terminal and settles its bridges, and only when the
+    # admission facade is fully down does the runner retire the dispatch
+    # itself - nothing on the wire ever outlives its dispatcher, and the
+    # dispatcher never stops under a facade that still wants it.
+    scheduler.set_task_runner(task_runner)
+    cleanups.append(("task runner", task_runner.stop))
+    cleanups.append(("scheduler", lambda: scheduler.stop(drain=False)))
 
     plugins = PluginManager(
         bus,
@@ -1035,10 +1174,21 @@ async def _assemble(
         credential_service=credential_service,
         cooldowns=cooldowns,
         plugin_state=plugin_state,
+        task_runner=task_runner,
     )
     # C2: the cog host rides the plugin manager (host_cog/unhost_cog
     # drive add_cog/remove_cog per (account, plugin))
     plugins.cog_host = cog_host
+    # 9: the runner's callable contexts resolve the SAME paced
+    # per-(account, plugin) pipeline the cog face rides
+    task_runner.bind_services(plugins.task_services)
+    # plugin task submissions fail closed once the teardown reaches the
+    # runner (13.2); until then the plugin drain's own SENDS ride a
+    # fully live wire. The runner's success-path teardown is the
+    # Framework's "task runner" step (after the plugin drain, before
+    # the database); this cleanups entry is the FAILED-BUILD rollback
+    # only (the audit found the success path had no runner step at
+    # all - the stage-6 comment here claimed it did)
     cleanups.append(("plugins", plugins.close))
     plugins.discover()
     # Plugin dashboard UIs register at BOOT (discovery time) so plugin
@@ -1049,6 +1199,13 @@ async def _assemble(
     # settings view — bound now that the manager exists
     _workspace_gate_reader.bind_plugins(plugins)
     overseer.bind("plugin_manager", plugins)
+    # the Task Runtime's health source (14): the eighth component,
+    # bound before the evaluator's worker starts below
+    overseer.bind("task_runtime", task_runner.health_source)
+    # 9.3/13.1: recover the persisted schedules — ones whose
+    # definitions are not registered yet BLOCK and resume through the
+    # registry observer when the owning plugin activates
+    await task_runner.start()
     # the dispatch guard needs the scheduler (and its halt state) —
     # wired here, after both sides of the seam exist
     scheduler.set_dispatch_guard(WorkspaceDispatchGuard(workspaces))
@@ -1240,4 +1397,6 @@ async def _assemble(
         chain_triggers=chain_triggers,
         overseer=overseer,
         workspace_reconciler=workspace_reconciler,
+        otel_bridge=otel_bridge,
+        task_runner=task_runner,
     )

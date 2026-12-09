@@ -17,6 +17,42 @@ nothing can ship until that hold is lifted; see
 ## [Unreleased]
 
 ### Added
+- The dev toolchain grows teeth: zizmor audits the workflows from a new
+  security.yml leg (its findings fixed — the Dependabot cooldown,
+  persist-credentials: false on every checkout — or justified in
+  .zizmor.yml), import-linter enforces the boundaries that still hold
+  (three live violations reported for an owner decision), Hypothesis
+  property tests pin the rate engine's strictest-wins/floor-holds
+  composition, the workspace transition tables, and the signal
+  outbox's at-least-once delivery (deterministic on CI via the ci
+  profile), and Schemathesis drives the FastAPI app's own schema —
+  no credential ever gets a 2xx, and valid traffic never gets a 5xx.
+  The test matrix gains the Linux leg (the Windows leg keeps the
+  ruleset-required ``unittest (3.13)`` name verbatim).
+- The observability surface: an OpenTelemetry export (the ``[otel]`` extra
+  arms it, ``LZ_OTEL_EXPORT`` gates it — off by default; an observable
+  component-health gauge and correlation-id-tagged transition records,
+  built through a hard attribute allow-list so account identifiers,
+  message content, and credentials never ride; smoke-verified against
+  the real SDK in console mode), the ``--aiomonitor`` debug console
+  (opt-in, localhost-only, capability-gated: aiomonitor 0.7 deadlocks
+  at attach without SO_REUSEPORT, so the probe turns that into a
+  reported no-op), a docs dependency group + a warnings-as-errors
+  Sphinx CI leg, and an operations guide (py-spy and memray profiling
+  — memray carries the explicit non-Windows marker — the console, the
+  export, and read-only Datasette exploration on a credentials-dropped
+  database copy). The docs build is clean after repairing 34 pre-fold
+  autodoc paths, an orphaned plans toctree, the dead design section,
+  and six RST-defective docstrings.
+- The commit gate runs at last: pre-commit joins the dev group (the
+  committed `.pre-commit-config.yaml` never had its tool — nothing
+  installed a hook, so the gate never ran) and its ruff lint+format
+  hooks carry the exact CI scan scope (`libzentsuite scripts plugins`
+  — tests are deliberately not format-clean, and an unscoped hook
+  would reformat whole test files instead of the lines their authors
+  touched). Whitespace hygiene, yaml/toml/merge-conflict checks,
+  gitleaks, and a new detect-private-key hook complete the gate; the
+  first all-files pass landed final newlines on five committed files.
 - The Overseer — the suite's monitoring infrastructure
   (`docs/plans/overseer-future-planned-lifecycle-upgrade.md`, phase 1-4
   landed; task execution and chain execution remain explicit
@@ -143,6 +179,11 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- The Discord fork dependency is pinned: the pyproject declaration
+  carried the fork's moving default branch while the lock resolved
+  one commit — the declaration now pins the locked SHA (a8873b510ad1),
+  with nothing else moving in the re-resolve and requirements.txt
+  re-exported byte-identical.
 - CodeRabbit review configuration migrated to V3 (`version: 3`,
   CLI-validated): the seven per-path review instructions moved to
   `.coderabbit/instructions/*.md`, the knowledge-base scopes to the web
@@ -176,6 +217,255 @@ nothing can ship until that hold is lifted; see
   (try/finally); and a cancelled `PersistQueue.stop()` no longer
   orphans its worker — it cancels and joins it before propagating,
   which covers the log and audit sinks too.
+- The Task Runtime (phases B-E of the design contract, plus the
+  phase-F foundation): the definition contract (TaskDefinition,
+  TaskReference, TaskExecutionPolicy, the TaskRegistry with
+  ownership validation and controlled version replacement), the
+  execution contract (the ten-state lifecycle with exhaustive
+  transition testing, TaskRequest/TaskSubmission/TaskOutcome,
+  cooperative CancellationToken, explicit RetryPolicy), the central
+  runner (one dispatch authority: priority-queue dispatch, scoped
+  admission, bounded concurrency, lifecycle events on the bus,
+  cooperative cancellation, bounded shutdown), the workspace step
+  types (multi-account fan-out, failure policies, the
+  never-lifts-to-success aggregate rule), and the execution trail
+  (migration v19: the `task_executions` table with the
+  TaskExecutionRepository). The Overseer registration is deferred
+  to the wiring wave — an unwired source warned on every boot. 160
+  deterministic tests across the subsystem, built in parallel by
+  three subagents.
+- CLI log verbs (`log`, `global-log`, the `logs` alias) accept a
+  lowercase trailing severity again — RA-2, the round-3 regression
+  that made `logs 50 error` silently account-filter: the trailing
+  token matches case-insensitively when it is not the only argument
+  (a bare lowercase word stays an account name — account names are
+  lowercase). `logs alpha error` now combines account + severity,
+  previously a usage error. The RA-2 expectedFailure is flipped
+  green.
+- The Task Runtime's Stage 1 — execution persistence (the integration
+  addendum section 10): the bounded TaskExecutionWriter (one drain
+  worker over a 10,000-command queue, overflow fails closed with
+  hysteresis recovery, dropped transitions counted and logged), the
+  durable acceptance (submit awaits the initial task_executions row
+  before the acceptance response; a create failure rejects the
+  submission and nothing dispatches), every lifecycle transition
+  enqueued through the one choke point (the QUEUED write is the
+  create itself; REJECTED rides the response), the fail-closed
+  paths (an unhealthy writer rejects submissions and pauses
+  dispatch), and stop's ordered flush (final states persist, then
+  the writer drains within the remaining budget). The first
+  performance campaign confirms the contract's budgets with room:
+  dispatch p99 0.76ms (budget 5ms), durable acceptance p99 4.52ms
+  (25ms), writer drain 170,820/s (1,000/s), event emit p99 1.6us
+  (100us) — scripts/bench_tasks.py carries the legs.
+- The Task Runtime's Stage 2 — the plugin submission surface (the
+  integration addendum section 11): the RunnerTaskFacade pins the
+  authenticated (plugin, account) identity so a plugin's ONLY
+  submission route is `ctx.tasks` — it passes task ids and payloads,
+  never its own identity; ownership is unrepresentable on the call.
+  The facade's wait is gentler than the runner's (a timeout returns
+  None; a KeyError on an unknown id still propagates — awaiting
+  asserts the id came from your own submission, inspecting via get
+  is a query). The seams: CogServices binds the facade at attach
+  (the cog path), PluginContext carries it (the event/lifecycle
+  path — a handler can submit in response to an event and stay
+  short-lived), and the PluginManager threads an optional runner
+  through both. The end-to-end confirmation: the spy plugin submits
+  a one-shot task through its context and the callable runs through
+  the central runner — no plugin loop anywhere; the unwired stack
+  fails closed (ctx.tasks is None).
+- The Task Runtime's Stage 3 — recurrence (the integration addendum
+  sections 3-9, 15): the TaskScheduler, a timing authority that feeds
+  the existing runner — it decides WHEN an execution is requested;
+  the runner still owns admission and execution. Schedules pin the
+  definition version at creation: a replacement BLOCKS the schedule
+  (the registry rolls stale references forward for the trail, but a
+  live schedule never substitutes silently), an unloaded definition
+  stops it. One occurrence at a time per schedule by construction —
+  a schedule with an active occurrence holds no heap entry, and the
+  outcome tail owns the next slot: fixed delay lands it after the
+  outcome, fixed rate on the schedule's own timeline with the
+  SKIP/COALESCE misfire policy when a callable overruns its slot.
+  Rejected admissions retry with bounded exponential backoff and
+  escalate to BLOCKED; failures apply the declared
+  CONTINUE/PAUSE/STOP policy; ends_at completes the schedule. The
+  persistence: the task_schedules table (migration v21) with
+  revision-guarded writes, the occurrence identity (schedule_id,
+  occurrence_number) riding the execution trail — the unique index is
+  the duplicate-dispatch guard — and the ten TaskSchedule* events
+  (never the payload). Recurrence is a declared capability
+  (recurrence_allowed, off by default); the runner delegates
+  schedule/cancel/pause/resume/get/list and stops its timers before
+  draining, and the plugin facade carries the same surface with its
+  identity pinned. 41 tests (28 over the data layer, 13 over the
+  engine).
+- The Task Runtime's Stage 4 — the Overseer integration (the
+  integration addendum section 14): the runtime registers as the
+  Overseer's eighth component (``task_runtime``, depending on database
+  and scheduler) and the runner exposes ``health_source()`` — the
+  frozen 13-field TaskRunnerHealth snapshot (queue and running counts,
+  live and blocked schedules, the admission-refusal streak, the
+  writer's fail-closed latch and queue depth, the dispatch and
+  completion stamps, the queued and running ages), cheap by contract:
+  counters read from memory, never a repository call. The verdict
+  ladder lives in the Overseer's adapter, never re-derived at the
+  source: the intentional lifecycle states map to UNAVAILABLE; a
+  stalled persistence writer or accepting work without dispatching
+  fails the component; queue pressure, the persistence queue
+  approaching its bound, repeated admission refusals, and blocked
+  schedules degrade it. Failure injection pinned end to end: an
+  unhealthy writer lands FAILED with a high-severity incident, blocked
+  schedules land DEGRADED with a medium one, and the boot pass
+  assesses the bound source healthy. The framework boot constructs the
+  runner itself (13.1's order - an empty registry, lazy workers, zero
+  boot cost; the plugins' Stage-2 seam carries it and the canary stack
+  is its first live user), binds its health_source as the eighth
+  component, and stops it first in the reversed teardown; the Database
+  grows the task_schedules repository attribute the schedule store
+  rides. 26 new tests (8 over the
+- The Task Runtime's Stage 5 foundations — the plugin integration
+  seams (the addendum's sections 4, 9, 16): the scheduling surface is
+  now the section-4 Protocol shape (all async, ``limit``-bounded
+  listing, ``get_schedule``/``list_schedules`` on the facade) and the
+  create is DURABLE — the row commits before the acceptance response,
+  a create failure is a refusal, and a terminal schedule id
+  re-incarnates rather than duplicating (one row per id; its state is
+  the schedule's current truth). Recovery (9.3) now loads every state
+  — terminal rows stay visible, PAUSED stays paused, and a schedule
+  whose definition is unavailable BLOCKS, resuming through the
+  registry's mutation observer the moment the plugin registers (never
+  activated before registration, never left blocked after); a missing
+  definition at dispatch BLOCKs (resumable) instead of cancelling.
+  Plugins declare ``TASKS`` on ``PluginBase``: the manager registers
+  them before ``on_enable`` and deactivates them when the LAST active
+  instance unloads (another account's instance keeps them live).
+  ``TaskContext`` carries the approved services facade (9): the
+  bus-backed events seam (isolated per subscriber — a raising
+  subscriber never fails the execution) and the SAME paced send
+  pipeline the cog face rides, resolved per (account, plugin) and
+  late-bound at bootstrap; no resolver or no account scope means no
+  send lane, fail-closed. 11 new tests.
+- The Task Runtime's Stage 5 — the ping canary, complete (the
+  addendum's sections 16-17): the production ping plugin carries the
+  ``heartbeat`` task (16.2's exact definition — one log line, one
+  plugin-owned ``PingHeartbeat`` event, one small typed result, zero
+  Discord outbound operations by construction) on a per-account
+  schedule its ``heartbeat_enabled`` setting reconciles (16.3:
+  default OFF, exactly one stable-id schedule, paused-resume on
+  re-init, cadence changes re-create, deactivation cancels and stays
+  visible). The manager routes ``SettingChanged`` to the ONE
+  (account, plugin) its scope names — the reconcile seam (a setting
+  change never auto-activates a deactivated plugin; an active
+  plugin's own change is its to interpret). Three scheduler/writer
+  defects the canary's acceptance surfaced, each fixed at the root:
+  a double-reconcile race built two live schedule instances (the
+  occurrence numbering restarted over history and the duplicate-
+  dispatch guard fired on legitimate rows — the id is now CLAIMED
+  synchronously before the durable create, un-claimed on refusal);
+  the writer's drain worker only spawned on start()/flush (rows sat
+  'queued' until shutdown — the lazy lane now completes on the
+  enqueue path); and the durable schedule row froze at creation (the
+  outcome record now advances next_run_at, the last execution, and
+  the counts — 17.4's receipt). The 17-category acceptance suite
+  runs the REAL production plugin against a real runner, real v21
+  persistence, a real bus, and the real manager: registration and
+  settings, execution with the zero-outbound assertion, the event
+  family sharing the execution identity, three-iteration persistence
+  with distinct rows and a drained writer, the Overseer verdict with
+  counts, deactivation idempotence and re-enable, and shutdown
+  rejection with restart recovery — one schedule, no duplicates, the
+  misfire policy applied. 11 canary tests + 3 wiring tests for the
+  setting route.
+- The Task Runtime's completion arc continues (sections 17, 19): the
+  canary's LIVE phase passes every category against the real
+  ``build()`` composition — the actual bootstrap, the actual settings
+  path (schema-validated, persisted, ``SettingChanged`` routed to the
+  scoped plugin), three iterations with the event family sharing the
+  execution identity, the durable trail advancing, the Overseer
+  reporting healthy live, then a full shutdown/restart cycle: the
+  schedule row survives, recovery reloads exactly one, and the cadence
+  continues. The wire seam lands as stage 6's enabling surface: the
+  ``wire`` concurrency scope (one bucket per ACCOUNT, deliberately
+  distinct from the account scope so a plugin task holding its account
+  bucket never deadlocks against its own wire work — the lane
+  serializes cross-definition, the outbound scheduler's model) and
+  per-submission priority (``TaskRequest.priority`` overrides the
+  definition's declared priority in the dispatch queue; the wire path
+  carries the caller's LOW/NORMAL/HIGH — the facade never exposes it
+  to plugins). The plugin-author reference gains its task-runtime
+  section: declaring ``TASKS``, the callable and its cancellation
+  checkpoints, ``ctx.tasks`` submit/wait, recurring schedules with
+  the durable-create guarantee and restart semantics.
+- Stage 6, the scheduler handover: the Task Runtime is now the wire's
+  dispatch authority and the outbound scheduler is its admission
+  facade — submit() queues into the per-account heaps exactly as
+  before, an admission chain per account drives ONE wire execution at
+  a time through the runner (the ``wire`` concurrency scope is the
+  serialization backstop; ``exempt_from_runner_bounds`` keeps the
+  limiter the send authority — the pacing invariant — so the runner's
+  caps bound plugin-declared work, never the wire), and the callable
+  is the scheduler's own attempt loop unchanged: guard, gate, acquire,
+  sender, classification, the audit/history tails. The lane worker,
+  its spawn/teardown machinery, and the ghost-task shapes are gone;
+  stop()/estop/cleanup semantics, stats/pressure, and the LOW
+  anti-starvation rule are preserved — the 60-test scheduler suite,
+  the account-manager/services/hardening batteries, and the live
+  real-bootstrap canary all pass unchanged through the facade. The
+  bootstrap binds the runner at construction and stops it LAST (the
+  wire dispatch outlives the plugin drain); a scheduler without a
+  runner fails closed on submit. (This entry also restores the Stage 4
+  entry's head, lost to an earlier edit in this wave: the Overseer
+  integration below is that entry, whole again.)
+- The CI checks are categorized by name: the lint checks (ruff lint,
+  ruff format, the requirements export sync, the pyright ratchet) moved
+  out of the unittest job into their own ``Lint`` workflow (reused by
+  the weekly health sweep like the test gate); the test matrix legs are
+  ``Tests (3.13, windows)`` / ``Tests (3.13, linux)`` (was ``unittest
+  (3.13)`` / ``unittest (3.13 linux)`` — the Windows leg's name is the
+  ruleset's required context, and the ruleset was updated to the new
+  name in the same change); the security workflow is ``Security``. The
+  new lint.yml's actions joined ``actions.lock`` (zizmor's pin audit
+  reads it per workflow path), and the opt-in live-ruleset cross-check
+  was realigned to containment semantics (its equality assertion
+  predated the second matrix leg and never survived an opt-in run).
+- The handover's review rounds (two CodeRabbit passes over the pending
+  range, fifteen findings total): the estop now forces the wire
+  EXECUTION — not just its admission bridge — so a sender blocked under
+  ``timeout=0`` cannot hold the account's wire lane after "halted"
+  (the runner's ``cancel`` grew a framework-only ``force`` seam: the
+  wire callable IS the scheduler's attempt loop, so a hard cancel is
+  exactly the old lane's estop semantics; plugin callables never
+  receive it — their cancellation stays the checkpoint contract). The
+  wire callable refuses a payload naming a task the execution does not
+  own (the wire id lives under the plugin's key, so the plugin's own
+  facade could submit it — the account and plugin are the runner-pinned
+  identity, never the payload's say-so). A bridge torn down mid-durable-
+  create leaves no SUBMITTED zombie: the runner's submit lands the
+  abandoned record REJECTED. The wire policy's no-deadline is explicit
+  (``timeout=None`` — the shim's own timeout governs the sender, a
+  policy deadline would cancel a legitimate 429 park). The remaining
+  findings were refuted by the code: the bootstrap and the simulator
+  both bind the runner before any submission, and the persistence
+  protocol's recovery wake is implemented and pinned by its own test.
+- The Task Runtime's Stage 4 — the Overseer integration (the
+  integration addendum section 14): the runtime registers as the
+  Overseer's eighth component (``task_runtime``, depending on database
+  and scheduler) and the runner exposes ``health_source()`` — the
+  frozen 13-field TaskRunnerHealth snapshot (queue and running counts,
+  live and blocked schedules, the admission-refusal streak, the
+  writer's fail-closed latch and queue depth, the dispatch and
+  completion stamps, the queued and running ages), cheap by contract:
+  counters read from memory, never a repository call. The verdict
+  ladder lives in the Overseer's adapter, never re-derived at the
+  source: the intentional lifecycle states map to UNAVAILABLE; a
+  stalled persistence writer or accepting work without dispatching
+  fails the component; queue pressure, the persistence queue
+  approaching its bound, repeated admission refusals, and blocked
+  schedules degrade it. Failure injection pinned end to end: an
+  unhealthy writer lands FAILED with a high-severity incident, blocked
+  schedules land DEGRADED with a medium one, and the boot pass
+  assesses the bound source healthy. 26 new tests (8 over the
+  snapshot's facts, 14 over the ladder, 4 over the binding).
 - Dependency wave (issue #41): coverage 7.17.5 -> 7.18.0, flet
 - The fourth round: the V3 scopes now match the tree (the architecture
   guidelines apply to `libzentsuite/**` via the object form; the four
@@ -238,6 +528,39 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- OpenTelemetry shutdown waits for each provider to finish flushing, even when
+  its close task is cancelled. Flush failures remain in the framework shutdown
+  record and warning when the caller cancels teardown.
+- The entrypoint references healed: 20 live docs, docstring, and
+  ``.env.example`` references still named ``main.py`` (folded into
+  ``libzentsuite/__main__.py`` with the package wave) — including the
+  live-debugging toolkit's subprocess call, which exec'd the dead
+  file path. The README's layout tree shows the folded package now,
+  and bench_hot's docstring stopped describing the retired
+  dashboard's serializer.
+- The API token gate fails closed: a missing configuration no longer
+  serves every route unauthenticated, the compare is timing-safe
+  (secrets.compare_digest), and /api/ws authenticates on the
+  X-API-Token header BEFORE the handshake completes — a missing,
+  wrong, or unconfigured token rejects the handshake itself (the
+  token never rides the query string; the flet design contract's
+  mandated seam). The token matrix (missing/wrong/correct, HTTP and
+  WebSocket, plus the unconfigured case) is pinned in
+  test_fastapi.AuthGateTests.
+- The security workflow's bandit leg scans the real production tree
+  again (libzentsuite scripts plugins — the list still named the
+  pre-fold layout, so the leg scanned nothing) and the medium the
+  broken scan had been missing is gone at the root: evaluator's
+  telemetry dict named requests tripped B113's HTTP heuristic; it is
+  request_stats now, no suppression. test_ci_workflow gains the
+  stale-list guard (a scan path that stops existing fails the suite)
+  and test_workflow_scan_paths generalizes it to every workflow scan
+  surface — ruff, pyright, pytest, coverage, bandit.
+- The local gate sees the whole production tree: the preflight ruff
+  and pyright legs and the `[tool.pyright]` include carried only
+  `libzentsuite/` while CI scans `libzentsuite scripts plugins` — an
+  edit under `scripts/` or `plugins/` could pass the local gate and
+  fail the runner. The gate, the include, and CI now share one scope.
 - The workspace reconciler now stops on `Framework.shutdown()`. Its
   slot in the ordered teardown list carried a comment but never the
   step — the 30 s loop (outbox sweeps, deletion resumption, interrupted

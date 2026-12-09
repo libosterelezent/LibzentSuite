@@ -38,6 +38,8 @@ from libzentsuite.core.api import ControlAPI
 from libzentsuite.core.errors import SchedulerError, TargetGone
 from libzentsuite.core.event_bus import EventBus, MessageReceived
 from libzentsuite.core.settings_manager import Setting, SettingsManager
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler import Task, TaskScheduler
 
 if TYPE_CHECKING:
@@ -110,8 +112,14 @@ def make_scheduler(
     history_repo: Any = None,
     bus: EventBus | None = None,
 ) -> TaskScheduler:
+    wire_bus = bus or EventBus()
     return TaskScheduler(
-        bus or EventBus(), QuietLog(), NoopLimiter(), sender, history_repo=history_repo
+        wire_bus,
+        QuietLog(),
+        NoopLimiter(),
+        sender,
+        history_repo=history_repo,
+        task_runner=TaskRunner(TaskRegistry(), wire_bus),
     )
 
 
@@ -316,7 +324,10 @@ class TestJitterStampWireGaps(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
             return "sent"
 
-        sched = TaskScheduler(EventBus(), QuietLog(), limiter, sender)
+        bus = EventBus()
+        sched = TaskScheduler(
+            bus, QuietLog(), limiter, sender, task_runner=TaskRunner(TaskRegistry(), bus)
+        )
         sched.start()
         ids: dict[int, str] = {}
         for i, acct in enumerate(("alpha", "beta") * 3):
@@ -347,7 +358,10 @@ class TestJitterStampWireGaps(unittest.IsolatedAsyncioTestCase):
             wire[task.id] = time.monotonic()
             return "sent"
 
-        sched = TaskScheduler(EventBus(), QuietLog(), limiter, sender)
+        bus = EventBus()
+        sched = TaskScheduler(
+            bus, QuietLog(), limiter, sender, task_runner=TaskRunner(TaskRegistry(), bus)
+        )
         sched.start()
         ta = sched.submit("alpha", "p", "message", channel_id=1, content="a")
         tb = sched.submit("alpha", "p", "message", channel_id=1, content="b")

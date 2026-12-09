@@ -1537,6 +1537,7 @@ class AccountManager:
         """Start every ENABLED account through the bounded lifecycle scheduler.
 
         FINAL-PHASE (F4) semantics:
+
         * BOUNDED CONCURRENCY (``_START_ALL_WIDTH`` lanes): one hung
           connect (90s worst case) delays only its own lane — the fleet
           keeps progressing (the old sequential sweep blocked on every

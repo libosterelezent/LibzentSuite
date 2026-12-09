@@ -1,7 +1,8 @@
 """End-to-end integration of the direct Account→Plugins capability model.
 
 Boots the REAL production stack (``core.bootstrap.build`` — the boot path
-of main.py) over the fixture plugins (probe + spy) and a temporary
+``libzentsuite/__main__.py`` takes) over the fixture plugins (probe + spy)
+and a temporary
 database, following the harness style of tests/integration/
 test_account_persistence.py. Accounts are never STARTED (no Discord
 client is needed): attachment happens at add/load time, which is exactly
@@ -197,7 +198,7 @@ class TestAssignmentBootSemantics(AccountPluginsE2EBase):
         fw, _attach_calls = await self.boot()
         api = fw.api
         discovered = {m["name"] for m in await api.plugins_manifests()}
-        self.assertEqual(discovered, {"probe", "spy", "echo", "config_demo"})  # sanity
+        # sanity: the fixture universe (tasksy joined it — the TASKS-seam`n        # fixture the wiring tests use)`n        self.assertEqual(discovered, {"probe", "spy", "echo", "config_demo", "tasksy"})
 
         await api.accounts_add({"name": "alpha", "plugins": [PROBE, SPY]})
         await api.accounts_add({"name": "gamma", "plugins": [PROBE]})

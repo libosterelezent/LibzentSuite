@@ -1,6 +1,7 @@
 """Full-stack integration tests: the PRODUCTION composition over the simulator.
 
-These exercise core.bootstrap.build() — the exact boot path of main.py — with
+These exercise core.bootstrap.build() — the boot path libzentsuite/__main__.py
+takes — with
 only the Discord boundary replaced by the in-memory simulator (spec §9's
 Testing adapter). Everything else (managers, scheduler, limiter, database,
 audit, logging) is the real production code.

@@ -132,7 +132,8 @@ Module map (current):
    * - ``core/rate_limit_manager/``
      - policies (global/account/plugin/pair), pacing, workspace clocks, 429s, warnings
    * - ``core/task_scheduler/``
-     - queue, per-account lanes (concurrency 1), retries, cancellation, history
+     - admission queue + pacing + terminal trail; the Task Runtime executes
+       the wire (one send at a time per account), retries, cancellation
    * - ``core/event_bus.py``
      - typed in-process pub/sub (coalesced, bounded)
    * - ``core/access_manager.py``
@@ -183,7 +184,7 @@ authoritative contract):
   idempotently and never guesses.
 - **Four execution contracts, deliberately separate** (the shared
   clock is NOT a mutex): rate coordination (workspace clock), task
-  concurrency (per-account lanes), chain ordering (the run engine),
+  concurrency (the per-account wire lane), chain ordering (the run engine),
   and mutation serialization (the one-writer lock). Sharing a clock
   never implies sharing execution.
 - **The dispatch guard** — the scheduler's pre-dispatch gate. It

@@ -405,6 +405,8 @@ class TestSimulatorRichBoundary(unittest.IsolatedAsyncioTestCase):
         from libzentsuite.core.audit import AuditRecorder
         from libzentsuite.core.event_bus import EventBus, TaskCompleted
         from libzentsuite.core.priority import Priority
+        from libzentsuite.core.task_runtime.registry import TaskRegistry
+        from libzentsuite.core.task_runtime.runner import TaskRunner
         from libzentsuite.core.task_scheduler import TaskScheduler
 
         world = self._world()
@@ -440,7 +442,14 @@ class TestSimulatorRichBoundary(unittest.IsolatedAsyncioTestCase):
                 return client.add_reaction(task.channel_id, task.message_id, task.content)
             return client.click_button(task.channel_id, task.message_id, task.content)
 
-        scheduler = TaskScheduler(bus, None, FakeLimiter(), deliver, audit=audit)
+        scheduler = TaskScheduler(
+            bus,
+            None,
+            FakeLimiter(),
+            deliver,
+            audit=audit,
+            task_runner=TaskRunner(TaskRegistry(), bus),
+        )
         scheduler.start()
         try:
             t1 = scheduler.submit(

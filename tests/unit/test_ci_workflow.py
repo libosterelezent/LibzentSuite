@@ -4,9 +4,12 @@ The CI workflow's contracts that nothing online enforces.
 ``.github/workflows/tests.yml`` is read as data. What is pinned here:
 
 * the check name. master's ruleset requires it BY NAME
-  (``unittest (3.13)``): a renamed leg never reports, and every pull
-  request to master then waits on a check that does not exist.
-* the leg runs on Windows, the owner's platform, under bash.
+  (``Tests (3.13, windows)`` since the 2026-12-07 re-naming): a renamed
+  leg never reports, and every pull request to master then waits on a
+  check that does not exist. THE RULESET itself must be updated in repo
+  settings to the new context before the next merge to master.
+* the required (Windows) leg runs on the owner's platform under bash; the
+  Linux leg carries the platform proof, distinct by its platform name.
 * one step per name, and no bare ``python3``. A duplicated step ran pyright
   twice per leg, and ``python3`` is whichever interpreter the runner has.
 
@@ -36,10 +39,16 @@ RULESET_BRANCH = "master"
 #: classifiers match it).
 CI_PYTHON = "3.13"
 
-#: A mirror of master's ruleset (``required_status_checks``). Re-verify it
-#: against the live one with ``LZ_CHECK_RULESET=1`` whenever either side
-#: changes.
-RULESET_CONTEXTS = (f"unittest ({CI_PYTHON})",)
+#: A mirror of master's ruleset (``required_status_checks``) — BOTH
+#: contexts: the required Windows test leg AND the lint gate (a separate
+#: workflow's check since the 2026-12-07 split; requiring it keeps lint
+#: failures blocking merges). Re-verify against the live one with
+#: ``LZ_CHECK_RULESET=1`` whenever either side changes.
+RULESET_CONTEXTS = (f"Tests ({CI_PYTHON}, windows)", "Lint")
+
+#: The subset of the mirror that must be a LEG of the test matrix (the
+#: ``Lint`` context is the lint workflow's own check, verified there).
+MATRIX_REQUIRED = (f"Tests ({CI_PYTHON}, windows)",)
 
 #: ``python3`` as a whole shell word: not part of a path, a version,
 #: another name or a ``#``-joined word (``/usr/bin/python3``, ``python3.10``,
@@ -102,7 +111,7 @@ def _load_job() -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
 def _leg_name(job: dict[str, Any], leg: dict[str, Any]) -> str:
     out: str = job["name"]
-    for key in ("python-version", "label"):
+    for key in ("python-version", "platform"):
         out = out.replace("${{ matrix." + key + " }}", str(leg[key]))
     return out
 
@@ -122,13 +131,17 @@ class TestWorkflowMatrix(unittest.TestCase):
     def test_leg_names_are_unique(self) -> None:
         self.assertEqual(sorted(self.names), sorted(set(self.names)))
 
-    def test_legs_are_exactly_the_required_contexts(self) -> None:
-        self.assertEqual(
-            sorted(self.names),
-            sorted(RULESET_CONTEXTS),
-            "master's ruleset requires this context by name: a renamed "
-            "leg never reports and every PR to master then blocks",
-        )
+    def test_every_required_context_exists_by_name(self) -> None:
+        # containment, not exclusivity: the Windows leg carries the
+        # ruleset-required name LITERALLY; other legs (the Linux matrix
+        # entry) must not displace it — a renamed required leg never
+        # reports and every PR to master then blocks
+        for context in MATRIX_REQUIRED:
+            self.assertIn(
+                context,
+                self.names,
+                f"master's ruleset requires {context!r} by name",
+            )
 
     def test_the_leg_runs_ci_python(self) -> None:
         self.assertEqual(
@@ -136,11 +149,24 @@ class TestWorkflowMatrix(unittest.TestCase):
             {CI_PYTHON},
         )
 
-    def test_the_leg_runs_on_windows(self) -> None:
+    def test_the_required_leg_runs_on_windows(self) -> None:
+        # the owner's platform coverage rides the REQUIRED leg (the one
+        # the ruleset waits on); other legs may run anywhere
+        required = [leg for leg, name in zip(self.legs, self.names) if name in MATRIX_REQUIRED]
         self.assertTrue(
-            all(leg["os"].startswith("windows") for leg in self.legs),
-            f"leg on windows, saw: {[leg['os'] for leg in self.legs]}",
+            required and all(leg["os"].startswith("windows") for leg in required),
+            f"the required leg on windows, saw: {[leg['os'] for leg in required]}",
         )
+
+    def test_the_lint_gate_is_part_of_the_mirror(self) -> None:
+        """Offline: the mirrored Lint context is the lint workflow's own
+        check name — a rename on either side drifts the mirror."""
+        lint_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
+        )
+        names = [job.get("name") for job in lint_doc["jobs"].values() if job.get("name")]
+        self.assertIn("Lint", names)
+        self.assertIn("Lint", RULESET_CONTEXTS)
 
     def test_legs_match_the_live_ruleset(self) -> None:
         """Opt-in: ``LZ_CHECK_RULESET=1`` (needs ``gh`` and the network)."""
@@ -169,7 +195,34 @@ class TestWorkflowMatrix(unittest.TestCase):
             for rule in json.loads(rules)
             if rule["type"] == "required_status_checks"
         )
-        self.assertEqual(sorted(self.names), sorted(c["context"] for c in required))
+        # every live-required context must be reported by SOMEWHERE in
+        # the CI: a matrix leg or the lint workflow's check — a context
+        # nothing reports blocks every merge to master
+        reported = list(self.names)
+        lint_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
+        )
+        for job in lint_doc["jobs"].values():
+            name = job.get("name")
+            if name:
+                reported.append(name)
+        for context in required:
+            self.assertIn(
+                context["context"],
+                reported,
+                f"the live ruleset requires {context['context']!r}, no check reports it",
+            )
+        # and the mirror is bidirectional: every offline-mirrored context
+        # must be REQUIRED live - a ruleset that dropped the Windows leg
+        # (or trimmed to the Linux one) would otherwise pass the
+        # containment above (review round)
+        live = [c["context"] for c in required]
+        for context in RULESET_CONTEXTS:
+            self.assertIn(
+                context,
+                live,
+                f"the live ruleset does not require the mirrored {context!r}",
+            )
 
 
 class TestWorkflowSteps(unittest.TestCase):
@@ -275,3 +328,45 @@ class TestWorkflowSteps(unittest.TestCase):
         for line in spares:
             with self.subTest(line=line):
                 self.assertNotRegex(line, _BARE_PYTHON3)
+
+
+SECURITY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "security.yml"
+
+
+class SecurityWorkflowTests(unittest.TestCase):
+    """The security legs' contracts: the Bandit scan list must name
+    paths that EXIST and cover the production package — a restructure
+    without its workflow update ships a security leg that scans
+    nothing (the package wave folded core/adapters/interfaces/
+    database/parsers under ``libzentsuite/`` and the list kept naming
+    the old top-level dirs; the owner caught it)."""
+
+    def _bandit_scan_list(self) -> list[str]:
+        security = yaml.safe_load(SECURITY_WORKFLOW.read_text(encoding="utf-8"))
+        steps = security["jobs"]["static-security"]["steps"]
+        runs = [str(s["run"]) for s in steps if "bandit" in str(s.get("run", ""))]
+        self.assertEqual(len(runs), 1, "one bandit step, exactly")
+        words = " ".join(runs[0].split())
+        self.assertIn("-r", words)
+        after = words.split("-r", 1)[1].split()
+        scanned: list[str] = []
+        for word in after:
+            if word.startswith("-"):
+                break
+            scanned.append(word)
+        return scanned
+
+    def test_the_bandit_scan_list_names_existing_paths(self) -> None:
+        scanned = self._bandit_scan_list()
+        self.assertTrue(scanned, "the bandit scan list must not be empty")
+        for name in scanned:
+            with self.subTest(path=name):
+                self.assertTrue(
+                    (REPO_ROOT / name).exists(),
+                    f"security.yml scans {name!r}, which does not exist in the tree",
+                )
+
+    def test_the_bandit_scan_covers_the_production_package(self) -> None:
+        scanned = self._bandit_scan_list()
+        self.assertIn("libzentsuite", scanned)
+        self.assertIn("plugins", scanned)

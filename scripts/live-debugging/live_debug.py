@@ -398,7 +398,8 @@ class Harness:
     the anomaly-capture layer.
 
     The stack is composed by ``core.bootstrap.build`` — the same boot
-    path ``main.py`` uses — with the Discord boundary swapped for
+    path ``libzentsuite/__main__.py`` uses — with the Discord boundary
+    swapped for
     ``SimClient`` over a shared ``SimWorld`` (the pattern the repo's
     own full-stack integration tests pin). Everything else (managers,
     scheduler, limiter, database, audit, credentials, workspace
@@ -956,10 +957,14 @@ async def phase_boot(h: Harness) -> None:
     """The real bootstrap over the simulator: discovery + status."""
     manifests = await h.step("plugin manifests", h.api.plugins_manifests)
     names = sorted(m.get("name") for m in manifests or [])
+    # PRESENCE, not the exact roster: the production ping and the
+    # toolkit fixtures must be discovered — an operator's local
+    # drop-in plugins (the ping docstring's own model) ride along
+    # legitimately and never fail this expectation
     h.expect(
-        names == ["ldp_follower", "ldp_worker", "ping"],
+        {"ldp_follower", "ldp_worker", "ping"} <= set(names),
         what="discovered plugins (production ping + toolkit fixtures)",
-        expectation="['ldp_follower', 'ldp_worker', 'ping']",
+        expectation="ldp_follower, ldp_worker, ping (others may ride along)",
         actual=str(names),
     )
     # side-car isolation (PR review 2026-11-18): plugin-data.db and
@@ -2103,8 +2108,8 @@ async def phase_simulation(h: Harness) -> None:
         actual=str(names),
     )
 
-    # POSITIVE check at the CURRENT `--sim` default: main.py points the
-    # runner at the workload fixtures (tests/fixtures/sim_plugins)
+    # POSITIVE check at the CURRENT `--sim` default: __main__.py points
+    # the runner at the workload fixtures (tests/fixtures/sim_plugins)
     # POSITIVE check through the CLI ENTRYPOINT — the exact command the
     # operator types (``python -m libzentsuite --sim export_basic``), so the
     # default plugin dir, exit code, and summary line are all exercised
@@ -2112,7 +2117,8 @@ async def phase_simulation(h: Harness) -> None:
     async def run_cli_sim() -> tuple[int | None, str]:
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
-            str(REPO_ROOT / "main.py"),
+            "-m",
+            "libzentsuite",
             "--sim",
             "export_basic",
             cwd=str(REPO_ROOT),
@@ -2139,14 +2145,14 @@ async def phase_simulation(h: Harness) -> None:
         returncode, summary_line = await run_cli_sim()
         h.expect(
             returncode == 0,
-            what="main.py --sim export_basic exits clean (the operator's command)",
+            what="python -m libzentsuite --sim export_basic exits clean (the operator's command)",
             expectation="exit 0 with a passing summary",
             actual=f"exit={returncode} last line={summary_line!r}",
         )
     except TimeoutError:
         h.expect(
             False,
-            what="main.py --sim export_basic respects its budget",
+            what="python -m libzentsuite --sim export_basic respects its budget",
             expectation="returns in <=120s",
             actual="timed out",
         )

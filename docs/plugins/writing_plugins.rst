@@ -201,13 +201,12 @@ Running it
 
 .. code-block:: bash
 
-   python3 main.py plugins list                       # your manifest
-   python3 main.py accounts add alpha myplugin        # assign at creation
-   python3 main.py accounts plugin-add alpha myplugin # or later (immediate)
+   python3 -m libzentsuite plugins list                       # your manifest
+   python3 -m libzentsuite accounts add alpha myplugin        # assign at creation
+   python3 -m libzentsuite accounts plugin-add alpha myplugin # or later (immediate)
 
 A discovered plugin runs on an account only via a DIRECT assignment
 (``account_plugins`` rows — applied immediately, no restart); presets
 (previewed, then applied by copy with provenance) ship reusable
 settings bundles. Test offline with the simulator
-(``python3 main.py --sim-list``).
-
+(``python3 -m libzentsuite --sim-list``).

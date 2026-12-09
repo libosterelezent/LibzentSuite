@@ -933,7 +933,7 @@ Verify:
 
 Implement incrementally.
 
-### Phase 1 — Interface foundation
+## Phase 1 — Interface foundation
 
 - Confirm the Flet dependency and supported version.
 - Confirm the launch and lifecycle model.
@@ -943,7 +943,7 @@ Implement incrementally.
 - Establish centralized themes and design tokens.
 - Establish session and subscription ownership.
 
-### Phase 2 — Operational foundation
+## Phase 2 — Operational foundation
 
 Implement:
 
@@ -955,7 +955,7 @@ Implement:
 
 These pages establish the primary operational experience.
 
-### Phase 3 — Configuration
+## Phase 3 — Configuration
 
 Implement:
 
@@ -965,7 +965,7 @@ Implement:
 - Rate-limit policies.
 - Framework settings.
 
-### Phase 4 — Workspace coordination
+## Phase 4 — Workspace coordination
 
 Implement:
 
@@ -975,7 +975,7 @@ Implement:
 - Workspace presets.
 - Execution checkpoints and recovery visibility.
 
-### Phase 5 — Live integration
+## Phase 5 — Live integration
 
 - Actual event-driven WebSocket integration.
 - Reconnection and snapshot reconciliation.
@@ -983,7 +983,7 @@ Implement:
 - Notifications.
 - Cross-page state consistency.
 
-### Phase 6 — Acceptance and stabilization
+## Phase 6 — Acceptance and stabilization
 
 - Functional tests.
 - Isolation tests.

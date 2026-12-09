@@ -18,6 +18,8 @@ from libzentsuite.core.event_bus import EventBus
 from libzentsuite.core.plugin_state import PluginStateService
 from libzentsuite.core.rate_limit_manager.engine import ManualClock, RateLimitManager
 from libzentsuite.core.settings_manager import Setting, SettingsManager
+from libzentsuite.core.task_runtime.registry import TaskRegistry
+from libzentsuite.core.task_runtime.runner import TaskRunner
 from libzentsuite.core.task_scheduler.scheduler import TaskScheduler
 from libzentsuite.database.db import Database
 
@@ -159,8 +161,10 @@ class PluginStateStringRoundTrip(unittest.IsolatedAsyncioTestCase):
 
 
 # ---------------------------------------------------------------------------
-# RA-2: CLI `logs` severity exact-case — lowercase severity silently became
-# an account filter (old behavior: .upper() matched it as a severity)
+# RA-2: CLI `logs` severity exact-case — FIXED 2026-12-04: a lowercase
+# trailing severity filters by severity again (the old .upper() behavior,
+# restored by _pop_trailing_severity); a bare lowercase token stays an
+# account filter
 # ---------------------------------------------------------------------------
 class LogsSeverityCase(unittest.IsolatedAsyncioTestCase):
     class _Api:
@@ -179,7 +183,6 @@ class LogsSeverityCase(unittest.IsolatedAsyncioTestCase):
             self.calls.append({"limit": limit, "account": account, "severity": severity})
             return []
 
-    @unittest.expectedFailure
     async def test_lowercase_severity_still_filters_by_severity(self) -> None:
         from libzentsuite.interfaces.cli.commands import run_command
 
@@ -187,14 +190,15 @@ class LogsSeverityCase(unittest.IsolatedAsyncioTestCase):
         await run_command(api, "logs 50 error")
         self.assertEqual(api.calls, [{"limit": 50, "account": None, "severity": "ERROR"}])
 
-    async def test_lowercase_severity_now_account_filters(self) -> None:
-        """Pin the (introduced) new behavior: `logs 50 error` silently
-        account-filters instead of severity-filtering — see the report."""
+    async def test_lowercase_severity_combines_with_account(self) -> None:
+        """A lowercase severity combines with an account filter — the
+        combination exact-case made unreachable (`logs alpha error`
+        was a usage error before the fix)."""
         from libzentsuite.interfaces.cli.commands import run_command
 
         api = self._Api()
-        await run_command(api, "logs 50 error")
-        self.assertEqual(api.calls, [{"limit": 50, "account": "error", "severity": None}])
+        await run_command(api, "logs alpha error")
+        self.assertEqual(api.calls, [{"limit": 20, "account": "alpha", "severity": "ERROR"}])
 
     async def test_uppercase_severity_filters(self) -> None:
         from libzentsuite.interfaces.cli.commands import run_command
@@ -218,13 +222,15 @@ class LogsSeverityCase(unittest.IsolatedAsyncioTestCase):
 # ---------------------------------------------------------------------------
 class StopJoinerRace(unittest.IsolatedAsyncioTestCase):
     def _scheduler(self, sender: Any, repo: Any) -> TaskScheduler:
+        bus = EventBus()
         scheduler = TaskScheduler(
-            EventBus(),
+            bus,
             _LOG,
             _InstantLimiter(),
             sender,
             None,
             history_repo=repo,
+            task_runner=TaskRunner(TaskRegistry(), bus),
         )
         scheduler.start()
         return scheduler

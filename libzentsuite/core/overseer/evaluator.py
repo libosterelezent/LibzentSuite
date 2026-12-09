@@ -47,14 +47,18 @@ stalled operations. Deliberately simple, deliberately isolated:
 The severity classification is documented in one place:
 ``incidents.HEALTH_INCIDENT_SEVERITY`` (FAILED -> high,
 DEGRADED/UNAVAILABLE -> medium); stalled operations are medium
-(category ``stalled``). Task execution and chain execution are EXPLICIT
-EXCLUSIONS — this worker observes, it never remediates.
+(category ``stalled``). Task execution is observed through its
+section-14 health source (a read-only snapshot — observation only);
+chain execution remains an explicit exclusion — this worker observes,
+it never remediates.
 
 Source bindings (the sender-box precedent — the bootstrap binds each
 manager as its local appears): ``database`` binds the OverseerTelemetry
 (``.stats()`` — the persistence lanes' failure counters ARE database
 health), ``workspace_service`` binds anything exposing ``.signals`` and
-``.workspaces`` (the Database does), everything else binds its manager.
+``.workspaces`` (the Database does), ``task_runtime`` binds the
+runner's ``health_source`` (a sync callable returning the section-14
+snapshot), everything else binds its manager.
 """
 
 from __future__ import annotations
@@ -74,6 +78,7 @@ from .adapters import (
     assess_limiter,
     assess_plugins,
     assess_scheduler,
+    assess_task_runtime,
     assess_workspace_signals,
     stalled_runs,
 )
@@ -113,6 +118,7 @@ MONITORED_COMPONENTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("plugin_manager", "manager", ("database",)),
     ("account_manager", "manager", ("database", "plugin_manager", "scheduler")),
     ("workspace_service", "service", ("database", "scheduler", "plugin_manager")),
+    ("task_runtime", "service", ("database", "scheduler")),
 )
 
 #: evaluation order (accounts first: the plugin pass consumes the
@@ -125,6 +131,7 @@ _EVAL_ORDER = (
     "bus",
     "database",
     "workspace_service",
+    "task_runtime",
 )
 
 
@@ -156,6 +163,10 @@ class HealthEvaluator:
         signal_pending_threshold: int = 100,
         signal_stall_s: float = 300.0,
         run_stall_s: float = 3600.0,
+        task_queue_depth_threshold: int = 100,
+        task_persistence_warn_depth: int = 8_000,
+        task_rejection_threshold: int = 5,
+        task_dispatch_stall_s: float = 60.0,
         security_review: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         if float(period) <= 0:
@@ -169,6 +180,16 @@ class HealthEvaluator:
         self._signal_pending_threshold = max(0, int(signal_pending_threshold))
         self._signal_stall_s = float(signal_stall_s)
         self._run_stall_s = float(run_stall_s)
+        #: the task_runtime ladder's thresholds (14): the queue depth
+        #: that reads as pressure; the persistence queue approaching
+        #: the writer's bound (the default 8_000 warns at 80% of the
+        #: writer's default 10_000 — the writer itself fails closed
+        #: past it); the admission-refusal streak; the dispatch stall
+        #: (mirrors task_stall_s: old queued work AND no dispatch)
+        self._task_queue_depth_threshold = max(0, int(task_queue_depth_threshold))
+        self._task_persistence_warn_depth = max(1, int(task_persistence_warn_depth))
+        self._task_rejection_threshold = max(1, int(task_rejection_threshold))
+        self._task_dispatch_stall_s = float(task_dispatch_stall_s)
         self._sources: dict[str, Any] = {}
         self._baselines: dict[str, dict[str, int]] = {}
         #: active stall conditions (dedup keys) -> human detail
@@ -357,8 +378,11 @@ class HealthEvaluator:
             # DB-boundary telemetry errors (the opt-in boundary probe)
             # merge into the pipeline counters: one health view of the
             # store from both instrumentation layers
-            requests = TELEMETRY.snapshot().get("requests", {})
-            stats["db_errors"] = int(requests.get("errors", 0) or 0)
+            # a dict named "requests" trips bandit's B113 heuristic
+            # (an HTTP call without a timeout) - it is the telemetry's
+            # request COUNTERS; the name now says so
+            request_stats = TELEMETRY.snapshot().get("requests", {})
+            stats["db_errors"] = int(request_stats.get("errors", 0) or 0)
             return assess_database(stats, self._baselines.get("database"))
         if component_id == "workspace_service":
             signals = await assess_workspace_signals(
@@ -378,6 +402,15 @@ class HealthEvaluator:
                     details,
                 )
             return Assessment(signals.health, signals.reason, details)
+        if component_id == "task_runtime":
+            return assess_task_runtime(
+                source,
+                clock=self._clock,
+                queue_depth_threshold=self._task_queue_depth_threshold,
+                persistence_warn_depth=self._task_persistence_warn_depth,
+                rejection_threshold=self._task_rejection_threshold,
+                dispatch_stall_s=self._task_dispatch_stall_s,
+            )
         raise LookupError(f"no adapter for {component_id!r}")
 
     def _record(

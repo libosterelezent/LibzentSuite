@@ -18,17 +18,20 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 from libzentsuite.core.bootstrap import Framework, build
 from libzentsuite.core.errors import DatabaseError
 from libzentsuite.core.event_bus import ComponentHealthChanged, EventBus
-from libzentsuite.core.overseer.service import Overseer
 from libzentsuite.core.overseer.evaluator import MONITORED_COMPONENTS
 from libzentsuite.core.overseer.incidents import Incident, IncidentSeverity
+from libzentsuite.core.overseer.otel import OverseerOtelBridge
+from libzentsuite.core.overseer.service import Overseer
 from libzentsuite.core.overseer.states import HealthState
 from libzentsuite.database.db import Database
 
@@ -40,13 +43,22 @@ class _BootedCase(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name)
 
     async def _framework(self) -> Framework:
-        return await build(
-            env_file=str(self.root / "absent.env"),
-            config_dir=str(self.root / "config"),
-            db_path=str(self.root / "state" / "libzent.db"),
-            plugin_dir="tests/fixtures/plugins",
-            quiet=True,
-        )
+        # ISOLATION (review): a developer environment with LZ_OTEL_EXPORT
+        # set would start a REAL bridge whose handle the tests replace
+        # - orphaning its subscription and providers, possibly contacting
+        # a real collector ("no real credentials or network in routine
+        # tests")
+        import os as _os
+        from unittest import mock as _mock
+
+        with _mock.patch.dict(_os.environ, {"LZ_OTEL_EXPORT": "off"}):
+            return await build(
+                env_file=str(self.root / "absent.env"),
+                config_dir=str(self.root / "config"),
+                db_path=str(self.root / "state" / "libzent.db"),
+                plugin_dir="tests/fixtures/plugins",
+                quiet=True,
+            )
 
 
 class BootWiringTests(_BootedCase):
@@ -60,8 +72,10 @@ class BootWiringTests(_BootedCase):
                 tuple(sorted(cid for cid, _, _ in MONITORED_COMPONENTS)),
                 overseer.registry.component_ids(),
             )
-            self.assertTrue(overseer.evaluator.running)
-            # the boot pass ran: every component carries a verdict
+            # the boot pass ran: every component carries a verdict —
+            # task_runtime included: the bootstrap constructs the real
+            # runner (an empty registry; the canary stack, addendum 16,
+            # is its first live user) and binds its health_source
             for status in overseer.registry.statuses():
                 self.assertNotEqual(status.health.value, "unknown")
         finally:
@@ -102,9 +116,46 @@ class BootWiringTests(_BootedCase):
         self.assertIsNone(reconciler._task)
         await fw.shutdown()  # idempotent
 
+    async def test_cancelled_shutdown_records_the_logger_flush_failure(self) -> None:
+        fw = await self._framework()
+        loop = asyncio.get_running_loop()
+        logger_entered = asyncio.Event()
+        logger_release = threading.Event()
+
+        def flush_logger() -> None:
+            loop.call_soon_threadsafe(logger_entered.set)
+            logger_release.wait(timeout=10)
+            raise RuntimeError("logger flush failed")
+
+        assert fw.overseer is not None
+        bridge = OverseerOtelBridge(fw.overseer, fw.bus, mode="console")
+        bridge._logger_provider = SimpleNamespace(shutdown=flush_logger)
+        fw._otel_bridge = bridge
+
+        with self.assertLogs("libzent", level="WARNING") as logs:
+            task = asyncio.create_task(fw.shutdown())
+            try:
+                await asyncio.wait_for(logger_entered.wait(), timeout=5.0)
+                task.cancel()
+                await asyncio.sleep(0)
+                logger_release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                logger_release.set()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertIn(
+            "step 'otel bridge' was cancelled: logger provider close failed: logger flush failed",
+            fw.shutdown_failures,
+        )
+        self.assertTrue(
+            any("otel bridge" in line and "logger flush failed" in line for line in logs.output)
+        )
+
     async def test_shutdown_persists_incidents_the_pass_could_not_write(self) -> None:
         fw = await self._framework()
         try:
+
             async def store_down(entry: dict[str, Any]) -> int:
                 raise RuntimeError("incident store down")
 
@@ -134,6 +185,7 @@ class BootWiringTests(_BootedCase):
         abandon fires)."""
         fw = await self._framework()
         try:
+
             async def store_down(entry: dict[str, Any]) -> int:
                 raise RuntimeError("incident store down")
 
@@ -300,6 +352,7 @@ class ControlAPIAccessTests(_BootedCase):
     async def test_the_overview_reports_an_unreadable_tally_as_unknown(self) -> None:
         fw = await self._framework()
         try:
+
             async def closing() -> dict[str, int]:
                 raise RuntimeError("database is closing")
 
@@ -521,7 +574,9 @@ class ServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(overseer.telemetry.active)  # the lanes stopped — and drained
         self.assertEqual(overseer.evaluator._retry, [])  # abandoned: never re-dropped silently
         dropped = [
-            e for e in database.overseer_telemetry.entries if e.get("kind") == "incident_retry_dropped"
+            e
+            for e in database.overseer_telemetry.entries
+            if e.get("kind") == "incident_retry_dropped"
         ]
         self.assertEqual(len(dropped), 1)  # the loss record outlived the rollback
         self.assertEqual(dropped[0]["payload"]["dropped"], 1)
