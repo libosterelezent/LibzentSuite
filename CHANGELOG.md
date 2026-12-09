@@ -528,6 +528,20 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The plugin-data store inherits the main database's full discipline: its
+  ``put`` version guard is atomic IN the SQL (the read-then-write window
+  that let two concurrent writers both pass the check and double-bump —
+  silently clobbering one — is closed; a racing creator now surfaces as
+  VersionConflict, never a raw IntegrityError), every operation
+  serializes through a task lock (one aiosqlite connection is one shared
+  transaction — interleaved statements cross-committed other tasks'
+  partial writes), cursors close per the layer's own rule, a failed
+  ``connect()`` closes the connection instead of leaking the
+  interpreter-keeping worker thread (and a retry starts clean, not a
+  false success over a half-configured connection), and ``close()``
+  waits bounded for an in-flight write before closing anyway. The
+  concurrent-writer race, the create-expectation, and the connect
+  failure path are pinned by new regression tests.
 - OpenTelemetry shutdown waits for each provider to finish flushing, even when
   its close task is cancelled. Flush failures remain in the framework shutdown
   record and warning when the caller cancels teardown.

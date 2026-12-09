@@ -9,6 +9,8 @@ plugins reach the store ONLY through the (account, plugin) facade.
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -148,6 +150,90 @@ class PluginDataStoreTests(unittest.IsolatedAsyncioTestCase):
         assert row is not None
         mode = row[0]
         self.assertEqual(mode.lower(), "wal")
+
+    async def test_concurrent_guarded_writers_exactly_one_wins(self) -> None:
+        """The version guard is atomic IN the statement: two writers
+        holding the same expected version race, exactly one bump
+        lands, the loser gets VersionConflict — never the silent
+        double-bump the read-then-write check allowed."""
+        first = await self.store.put("a", "p", "1", "1", {"v": 1})
+        results = await asyncio.gather(
+            self.store.put("a", "p", "1", "1", {"w": "left"}, expected_version=first["version"]),
+            self.store.put("a", "p", "1", "1", {"w": "right"}, expected_version=first["version"]),
+            return_exceptions=True,
+        )
+        winners = [r for r in results if not isinstance(r, BaseException)]
+        conflicts = [r for r in results if isinstance(r, VersionConflict)]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(conflicts), 1)
+        kept = await self.store.get("a", "p", guild_id="1", channel_id="1")
+        assert kept is not None
+        self.assertEqual(kept["version"], 2)
+        self.assertEqual(kept["data"], winners[0]["data"])
+
+    async def test_concurrent_last_write_wins_writes_serialize(self) -> None:
+        docs = await asyncio.gather(
+            self.store.put("a", "p", "1", "1", {"w": 1}),
+            self.store.put("a", "p", "1", "1", {"w": 2}),
+        )
+        kept = await self.store.get("a", "p", guild_id="1", channel_id="1")
+        assert kept is not None
+        self.assertEqual(kept["version"], 2)
+        self.assertEqual({d["version"] for d in docs}, {1, 2})
+
+    async def test_expected_version_zero_is_the_create_expectation(self) -> None:
+        await self.store.put("a", "p", "1", "1", {"v": 1})
+        with self.assertRaises(VersionConflict):
+            await self.store.put("a", "p", "1", "1", {"v": 2}, expected_version=0)
+        fresh = await self.store.put("a", "p", "2", "2", {"v": 1}, expected_version=0)
+        self.assertEqual(fresh["version"], 1)
+
+    async def test_expected_version_type_is_validated(self) -> None:
+        stale: Any = "1"
+        with self.assertRaises(PluginError):
+            await self.store.put("a", "p", "1", "1", {}, expected_version=stale)
+
+    async def test_connect_failure_never_leaks_the_connection(self) -> None:
+        """A setup failure closes the connection before raising (the
+        worker thread would otherwise keep the interpreter alive at
+        exit) and a later retry starts clean — never a false success
+        over a half-configured connection."""
+        from libzentsuite.database import plugin_data as plugin_data_module
+
+        class _ExplodingConn:
+            closed = False
+
+            async def execute(self, sql: str, params: Any = ()) -> None:
+                raise sqlite3.OperationalError("pragma failed")
+
+            async def executescript(self, script: str) -> None:
+                raise sqlite3.OperationalError("schema failed")
+
+            async def commit(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake = _ExplodingConn()
+        original_connect = plugin_data_module.aiosqlite.connect
+
+        async def fake_connect(path: str) -> Any:
+            return fake
+
+        plugin_data_module.aiosqlite.connect = fake_connect
+        try:
+            store = PluginDataStore(str(Path(self.tmp.name) / "leak.db"))
+            with self.assertRaises(sqlite3.OperationalError):
+                await store.connect()
+        finally:
+            plugin_data_module.aiosqlite.connect = original_connect
+        self.assertTrue(fake.closed)
+        self.assertIsNone(store._conn)
+        await store.connect()
+        doc = await store.put("a", "p", "0", "0", {})
+        self.assertEqual(doc["version"], 1)
+        await store.close()
 
 
 class FacadeScopeTests(unittest.IsolatedAsyncioTestCase):
