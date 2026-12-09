@@ -1091,9 +1091,9 @@ async def _assemble(
         plugin_data=plugin_data_store,
         channels_repo=database.account_channels,
     )
-    await workspace_reconciler.reconcile()
-    workspace_reconciler.start()
-    cleanups.append(("workspace reconciler", workspace_reconciler.stop))
+    # the first sweep and start are delayed to after scheduler.start()
+    # below (see the comment there): the sweep must meet a fully-wired
+    # boot — chain invoker bound, send hook live, scheduler serving
 
     settings = SettingsManager(
         bus,
@@ -1340,6 +1340,22 @@ async def _assemble(
             )
 
     scheduler.start()
+    # the reconciler's first sweep runs HERE, on a fully-wired boot:
+    # the chain invoker's late binding resolves (the plugin manager
+    # exists), the send hook is wired, and the scheduler serves — the
+    # mirror of the shutdown order, which stops the reconciler BEFORE
+    # the scheduler drains. The old position (the sweep ran before the
+    # ``plugins`` variable was even assigned) consumed crash-recovered
+    # signals through a chain execution whose invoker failed on an
+    # unbound free variable: the step recorded FAILED, the signal was
+    # acked delivered — the durable trigger lost (audit M1, 2026-12-09).
+    await workspace_reconciler.reconcile()
+    workspace_reconciler.start()
+    # the rollback list reverses: appended here, a failed build stops
+    # the reconciler FIRST — its passes drive chains through the
+    # scheduler, so the scheduler must never be torn down under a
+    # live reconciler
+    cleanups.append(("workspace reconciler", workspace_reconciler.stop))
 
     # the overseer's evaluation worker starts AFTER the scheduler (the
     # same slot the cooldown-resync loop occupies): every source is

@@ -528,6 +528,18 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The workspace reconciler's first sweep runs on a fully-wired boot: it
+  used to fire before the plugin manager existed, the send hook was
+  wired, and the scheduler started — so a crash-recovered pending
+  signal was consumed by a chain execution whose invoker failed on an
+  unbound seam, the step recorded FAILED, and the signal was acked
+  delivered: the durable trigger permanently lost on the ordinary
+  recovery path. The sweep now runs after ``scheduler.start()`` — the
+  mirror of the shutdown order (which stops the reconciler before the
+  scheduler drains) — and a failed build rolls the reconciler back
+  before the services its passes drive. A two-life integration test
+  (boot, crash, recover over the same durable state) pins the fix and
+  fails on the old order with the exact unbound-variable error.
 - The plugin-data store inherits the main database's full discipline: its
   ``put`` version guard is atomic IN the SQL (the read-then-write window
   that let two concurrent writers both pass the check and double-bump —
