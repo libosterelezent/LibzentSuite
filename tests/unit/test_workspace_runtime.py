@@ -122,6 +122,23 @@ class SignalTriggerTests(RuntimeTestBase):
         await self._chain(on={"signal": "cleaner:claim_done"})
         self.assertEqual(await self.runtime.on_signal(signal_id), [])
 
+    async def test_a_redelivered_signal_does_not_refire_its_chain(self) -> None:
+        """M2 (audit 2026-12-09): delivery is at-least-once and the
+        runtime's own contract says a redelivered signal finds the
+        runs it started — the old code started a NEW run per delivery,
+        re-executing every step's paced send."""
+        from libzentsuite.core.workspace.signals import SignalOutbox
+
+        outbox = SignalOutbox(self.db.signals)
+        signal_id = await outbox.accept("A", "grinder", "claim_done")
+        await self._chain(on={"signal": "grinder:claim_done"}, plugin="cleaner")
+        first = await self.runtime.on_signal(signal_id)
+        self.assertEqual(len(first), 1)
+        second = await self.runtime.on_signal(signal_id)  # the redelivery
+        self.assertEqual(second, [])
+        self.assertEqual(len(self.invocations), 1)  # the handler ran ONCE
+        self.assertEqual(len(await self.db.workspaces.chain_runs()), 1)
+
 
 class VisibleSkipTests(RuntimeTestBase):
     async def test_plugin_not_assigned_is_a_visible_skip(self) -> None:

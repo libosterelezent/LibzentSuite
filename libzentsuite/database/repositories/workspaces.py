@@ -608,6 +608,19 @@ class WorkspaceRepository(BaseRepository):
         rows = await self._fetch_all(sql, tuple(params))
         return [dict(r) for r in rows]
 
+    async def chain_run_exists_by_trigger(self, chain_id: int, triggered_by: str) -> bool:
+        """Idempotence probe for signal-triggered runs: has this trigger
+        already started a run of this chain?
+
+        Signal delivery is at-least-once, and the runtime's ``on_signal``
+        contract dedupes by the run's existence — a redelivered signal
+        must never start a second run (duplicate paced sends)."""
+        row = await self._fetch_one(
+            "SELECT 1 FROM chain_runs WHERE chain_id = ? AND triggered_by = ? LIMIT 1",
+            (chain_id, triggered_by),
+        )
+        return row is not None
+
     async def finish_chain_run(self, run_id: str, status: str) -> None:
         async with self._tx(f"finish chain run {run_id}") as conn:
             await conn.execute(

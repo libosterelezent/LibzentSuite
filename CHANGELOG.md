@@ -528,6 +528,15 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- A redelivered signal no longer re-fires its chain: signal delivery is
+  at-least-once (a failed delivery counts an attempt and retries), and
+  ``ChainRuntime.on_signal``'s contract claimed redelivery was deduped by
+  the started run's existence — the code never implemented the check, so
+  every retry started a brand-new run and re-executed every step's paced
+  send. The fire path now probes for an existing run of the chain with
+  the same ``triggered_by`` and starts nothing on a redelivery; an
+  interrupted run is left for the reconciler's repair, never blindly
+  replayed.
 - The Task Runtime audit trio (concurrency audit): a submission whose
   durable create awaited across ``stop()`` used to enqueue a QUEUED
   zombie no teardown step ever touched — its ``wait()`` parked forever,

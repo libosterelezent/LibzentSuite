@@ -191,12 +191,25 @@ class ChainRuntime:
         return on.get("event", "task_completed") == trigger.kind
 
     async def _fire_matching(self, matches: Any, *, triggered_by: str) -> list[str]:
+        # signal delivery is at-least-once: a redelivered signal must
+        # find the run it already started (whatever state that run
+        # reached — an interrupted one is repaired by the reconciler,
+        # never blindly replayed) and start NOTHING. Terminal triggers
+        # are bus-driven, not redelivered, so they keep the unconditional
+        # shape (audit M2, 2026-12-09 — the docstring promised this
+        # dedupe; the code never implemented it, and every step's paced
+        # send re-executed on each retry).
+        dedupe = triggered_by.startswith("signal:")
         started: list[str] = []
         for row in await self._repo.chains():
             if not row.get("enabled"):
                 continue
             definition = self.parse_definition(json.loads(row["definition_json"]))
             if not definition.steps or not matches(definition.steps[0]):
+                continue
+            if dedupe and await self._repo.chain_run_exists_by_trigger(
+                int(row["id"]), triggered_by
+            ):
                 continue
             run_id = await self.start_run(row["workspace"], row["id"], triggered_by=triggered_by)
             if run_id is not None:
