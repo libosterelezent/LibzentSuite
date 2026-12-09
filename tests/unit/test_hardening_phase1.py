@@ -657,8 +657,8 @@ class TestBootstrapRobustness(_TmpCase):
 
         Deterministic throughout: the teardown's ENTRY event is the
         seam (no wall-clock sleeps), the first cancel lands in the
-        shield await, the second in the re-join, and the database-open
-        assertion DURING the parked join is the ordering proof."""
+        shield await, and the second in the re-join. Each close records
+        the teardown state at entry."""
         from contextlib import suppress as _suppress
 
         db = Database(self.dir / "tj.db")
@@ -680,33 +680,31 @@ class TestBootstrapRobustness(_TmpCase):
         # and parks - the shutdown is provably IN the runner step
         teardown_entered = asyncio.Event()
         teardown_release = asyncio.Event()
+        teardown_completed = asyncio.Event()
         real_teardown = runner._teardown
 
         async def parking_teardown(timeout: float) -> None:
             teardown_entered.set()
             await teardown_release.wait()
             await real_teardown(timeout)
+            teardown_completed.set()
 
         runner._teardown = parking_teardown  # type: ignore[method-assign]
 
-        # ORDER RECORDS (review round: the final assertions can pass
-        # if the teardown merely finishes before the database close -
-        # the ORDER is the proof, not the endpoints). plugin-data and
-        # the database record their entry; the runner's stopped-state
-        # is stamped INTO the database record.
-        order: list[str] = []
-        real_plugin_data = fw._close_plugin_data
+        # Capture state at entry so a later teardown cannot mask an early close.
+        order: list[tuple[str, bool]] = []
+        real_plugin_data_close = fw.plugin_data.close
 
         async def recording_plugin_data() -> None:
-            order.append("plugin_data_close")
-            await real_plugin_data()
+            order.append(("plugin_data_close", teardown_release.is_set()))
+            await real_plugin_data_close()
 
-        fw._close_plugin_data = recording_plugin_data  # type: ignore[method-assign]
+        fw.plugin_data.close = recording_plugin_data
 
         real_db_close = fw.database.close
 
         async def recording_db_close() -> None:
-            order.append(f"db_close(stopped={runner._stopped})")
+            order.append(("db_close", teardown_completed.is_set()))
             await real_db_close()
 
         fw.database.close = recording_db_close  # type: ignore[method-assign]
@@ -723,12 +721,8 @@ class TestBootstrapRobustness(_TmpCase):
             # join must survive it (the suppress bug let this break)
             task.cancel()
             await asyncio.sleep(0)
-            # THE ORDERING PROOFS while the join holds: the database is
-            # STILL OPEN, and NEITHER later step entered (a broken
-            # re-join could reach plugin_data.close() while the main
-            # database is still connected - the round's hazard)
+            # The runner still needs the database while teardown is parked.
             self.assertTrue(db.connection.connected)
-            self.assertEqual(order, [])
             # the teardown may complete now
             teardown_release.set()
             with _suppress(asyncio.CancelledError):
@@ -739,13 +733,9 @@ class TestBootstrapRobustness(_TmpCase):
             # the shutdown task on every path
             teardown_release.set()
             await asyncio.gather(task, return_exceptions=True)
-        # the join COMPLETED before the loop continued: the runner is
-        # stopped BEFORE the database close entered (stamped in the
-        # record), plugin-data closed strictly between them, the
-        # cancellations recorded by the fault-tolerant loop
         self.assertTrue(runner._stopped)
         self.assertFalse(db.connection.connected)
-        self.assertEqual(order, ["plugin_data_close", "db_close(stopped=True)"])
+        self.assertEqual(order, [("plugin_data_close", True), ("db_close", True)])
         self.assertTrue(any("cancelled" in f for f in fw.shutdown_failures))
 
     async def test_a_dead_teardown_task_exits_the_join_immediately(self) -> None:
