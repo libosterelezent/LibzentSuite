@@ -426,6 +426,17 @@ class TaskScheduler:
         self._sweeping = False
         self._started = True
 
+    @property
+    def halted(self) -> bool:
+        """The dispatch barrier: an estop sweep in flight, a faulted
+        stop, or a stopped scheduler — no new send may start.
+
+        The workspace dispatch guard's framework-safety fact reads this
+        (policy check 1: fail closed, always first) — the guard's own
+        ``scheduler_halted`` parameter was wired nowhere before (audit
+        M3, 2026-12-09), so the check was reachable only from tests."""
+        return self._sweeping or self._stop_failed or self._stopped
+
     def set_dispatch_guard(self, guard: Callable[[Task], Awaitable[Any]] | None) -> None:
         """Attach/replace/clear the dispatch guard (the workspace gate).
 

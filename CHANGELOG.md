@@ -528,6 +528,18 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The workspace dispatch guard reads live facts: both its
+  framework-safety and connectivity facts were hardcoded True (with two
+  comments claiming the opposite of each other), so policy checks 1 and
+  3 were reachable only from tests — a STOPPED workspace member passed
+  the gate and burned send retries and pacing budget against a policy
+  that believed it connected. The guard now takes a connectivity reader
+  (wired to the account manager's new cheap ``is_connected`` probe) and
+  the scheduler's halt state (a new public ``halted`` property over the
+  estop-sweep/faulted-stop/stopped barrier), wired in bootstrap after
+  the account manager exists per the setter's own late-binding contract.
+  A stopped member's sends now park at the gate with the honest reason
+  instead of failing at the send hook.
 - A redelivered signal no longer re-fires its chain: signal delivery is
   at-least-once (a failed delivery counts an attempt and retries), and
   ``ChainRuntime.on_signal``'s contract claimed redelivery was deduped by

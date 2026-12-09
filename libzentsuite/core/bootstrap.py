@@ -1206,9 +1206,6 @@ async def _assemble(
     # definitions are not registered yet BLOCK and resume through the
     # registry observer when the owning plugin activates
     await task_runner.start()
-    # the dispatch guard needs the scheduler (and its halt state) —
-    # wired here, after both sides of the seam exist
-    scheduler.set_dispatch_guard(WorkspaceDispatchGuard(workspaces))
 
     if client_factory is None:
         from libzentsuite.adapters.discord import RealClientFactory
@@ -1245,6 +1242,22 @@ async def _assemble(
     cleanups.append(("accounts", accounts.stop_all))
     await accounts.load()  # restore persisted accounts (attach their plugins)
     sender_box["send"] = accounts.send_hook
+    # the dispatch guard rides LIVE facts now (audit M3, 2026-12-09):
+    # framework safety reads the scheduler's dispatch barrier (estop
+    # sweep, faulted stop, stopped), connectivity reads the account
+    # manager's probe — both facts were hardcoded True before, so
+    # policy checks 1 and 3 were reachable only from tests. Wired
+    # after the account manager exists (set_dispatch_guard's own
+    # late-binding contract); a stopped member's sends now park at
+    # the gate with the honest reason instead of burning send-hook
+    # ConnectionError retries against a policy that believed it.
+    scheduler.set_dispatch_guard(
+        WorkspaceDispatchGuard(
+            workspaces,
+            scheduler_halted=lambda: scheduler.halted,
+            account_connected=accounts.is_connected,
+        )
+    )
     # the accounts manager feeds BOTH the evaluator's adapter and the
     # security monitor's classification source (late-bind: the locals
     # exist from here on)

@@ -2344,6 +2344,16 @@ class AccountManager:
         return message
 
     # -------------------------------------------------------------- details
+    def is_connected(self, name: str) -> bool:
+        """Cheap synchronous connectivity probe: is the account's
+        client live (RUNNING)?
+
+        The workspace dispatch guard's policy fact (check 3: a member
+        that is not connected must not dispatch) — read per dispatch,
+        so it must never build a snapshot."""
+        rt = self._accounts.get(name)
+        return rt is not None and rt.runtime.status == AccountStatus.RUNNING
+
     async def details(self, name: str) -> dict[str, Any]:
         """Account details page (spec §8) — EXACT shape:
 

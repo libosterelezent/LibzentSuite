@@ -433,3 +433,44 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
             await task
         # the nursery's reaper retrieved it: no warning wreckage
         await nursery.aclose()
+
+
+class DispatchGuardLiveFactsTests(RuntimeTestBase):
+    """M3 (audit 2026-12-09): the guard's framework-safety and
+    connectivity facts were hardcoded True — policy checks 1 and 3
+    were reachable only from tests. They read live state now."""
+
+    def _guard(self, **readers: Any) -> Any:
+        from libzentsuite.core.workspace.guard import WorkspaceDispatchGuard
+
+        return WorkspaceDispatchGuard(self.service, **readers)
+
+    async def test_a_disconnected_member_is_denied_the_honest_reason(self) -> None:
+        guard = self._guard(account_connected=lambda name: name == "A")
+        allowed = await guard(NS(account="A", id=1))
+        self.assertTrue(allowed.allowed)
+        denied = await guard(NS(account="B", id=2))
+        self.assertFalse(denied.allowed)
+        self.assertIn("not connected", denied.reason)
+
+    async def test_framework_safety_reads_the_halted_reader(self) -> None:
+        state = {"halted": False}
+        guard = self._guard(scheduler_halted=lambda: state["halted"])
+        self.assertTrue((await guard(NS(account="A", id=1))).allowed)
+        state["halted"] = True
+        decision = await guard(NS(account="A", id=1))
+        self.assertFalse(decision.allowed)
+        self.assertIn("framework safety", decision.reason)
+
+    async def test_an_unwired_reader_stays_permissive(self) -> None:
+        guard = self._guard()
+        decision = await guard(NS(account="B", id=2))
+        self.assertTrue(decision.allowed)
+
+    async def test_a_raising_reader_degrades_permissively(self) -> None:
+        def exploding(name: str) -> bool:
+            raise RuntimeError("probe exploded")
+
+        guard = self._guard(account_connected=exploding)
+        decision = await guard(NS(account="A", id=1))
+        self.assertTrue(decision.allowed)

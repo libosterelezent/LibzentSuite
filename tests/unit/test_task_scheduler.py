@@ -428,6 +428,7 @@ class TestLanes(SchedulerTestBase):
         await self.wait_finished(task)
         self.assertEqual(self.limiter.acquire_calls, [("message", "alpha", "exporter", 0)])
 
+
 class WirePriorityScaleTests(SchedulerTestBase):
     """M3 (audit 2026-12-09): the scheduler's Priority scale (lower
     value = more urgent) fed the runner's queue hint (higher value =
@@ -1821,3 +1822,14 @@ class _StubLogger:
 
     def error(self, *a: Any, **k: Any) -> None:
         pass
+
+
+class HaltedPropertyTests(SchedulerTestBase):
+    """M3 (audit 2026-12-09): the dispatch barrier is readable — the
+    workspace guard's framework-safety fact reads it (policy check 1
+    was reachable only from tests before)."""
+
+    async def test_halted_reads_the_dispatch_barrier(self) -> None:
+        self.assertFalse(self.scheduler.halted)  # started, sweeping, healthy
+        await self.scheduler.stop(drain=False, timeout=1.0)
+        self.assertTrue(self.scheduler.halted)  # stopped: no new send may start

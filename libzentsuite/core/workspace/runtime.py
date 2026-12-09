@@ -365,7 +365,7 @@ class ChainRuntime:
             workspace_paused=bool(state.paused),
             workspace_generation=state.generation,
             member_eligibility=member.eligibility,
-            account_connected=True,  # dispatch-time; the guard owns live reads
+            account_connected=True,  # projection-time view — the send-time guard owns the live read
             cooldowns=tuple(cooldowns),
             now=self._now(),
             account=account,

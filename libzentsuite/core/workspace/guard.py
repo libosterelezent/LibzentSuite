@@ -52,12 +52,19 @@ class WorkspaceDispatchGuard:
         *,
         policy: WorkspacePolicy | None = None,
         scheduler_halted: Callable[[], bool] | None = None,
+        account_connected: Callable[[str], bool] | None = None,
         time_fn: Callable[[], float] | None = None,
     ) -> None:
         self._service = service
         self._repo = service._repo
         self._policy = policy or WorkspacePolicy()
         self._halted = scheduler_halted or (lambda: False)
+        #: the live connectivity reader (the account manager's probe);
+        #: None keeps the clause permissive — the send hook still
+        #: discovers the truth downstream (audit M3: the fact was
+        #: hardcoded True, so policy check 3's connectivity half never
+        #: fired in production)
+        self._account_connected = account_connected
         self._now = time_fn or time.time
 
     async def __call__(self, task: Any) -> PolicyDecision:
@@ -101,13 +108,26 @@ class WorkspaceDispatchGuard:
             workspace_paused=bool(state.paused),
             workspace_generation=state.generation,
             member_eligibility=member.eligibility,
-            account_connected=True,  # the account manager already routed it
+            account_connected=self._read_connected(account),
             cooldowns=tuple(cooldowns),
             now=self._now(),
             account=account,
             task_label=str(getattr(task, "name", "") or getattr(task, "id", "")),
         )
         return self._policy.evaluate(facts)
+
+    def _read_connected(self, account: str) -> bool:
+        """The connectivity fact: the live reader when wired, True
+        otherwise. A raising reader degrades permissively (the send
+        hook still discovers the truth downstream) — the reader-seam
+        discipline the chain runtime's gate documents."""
+        if self._account_connected is None:
+            return True
+        try:
+            return bool(self._account_connected(account))
+        except Exception:
+            LOG.warning("account connectivity probe failed for %r; assuming connected", account)
+            return True
 
 
 class WorkspaceReconciler:
