@@ -62,7 +62,7 @@ import time as _time
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from . import plugin_scopes
-from .errors import DatabaseError, PluginError
+from .errors import DatabaseError, PluginError, ProfileError
 from .rate_limit_manager import (
     KV_FLOOR_KEY,
     KV_LANE_KEY,
@@ -109,6 +109,32 @@ def _validate_profile_name(name: str) -> None:
     """The one profile-name check every account-owned profile entry shares."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("profile name must be a non-empty string")
+
+
+def _validate_account_profile_fields(
+    *,
+    description: str | None,
+    settings: dict[str, Any] | None,
+    schema_version: int | None,
+) -> None:
+    """The account-owned profile body's TYPED fields (the settings
+    payload itself stays opaque — the plugin owns its schema).
+
+    A non-int schema_version used to store verbatim (SQLite keeps the
+    text) and then break EVERY later read of the row — the repo's
+    ``int()`` coercion raised on the whole list endpoint. A non-dict
+    settings write never round-tripped (silently read back as {}).
+    Both die at the boundary now, as ValueError."""
+    if description is not None and not isinstance(description, str):
+        raise ValueError(f"profile description must be a string, got {type(description).__name__}")
+    if settings is not None and not isinstance(settings, dict):
+        raise ValueError(f"profile settings must be a JSON object, got {type(settings).__name__}")
+    if schema_version is not None and (
+        not isinstance(schema_version, int)
+        or isinstance(schema_version, bool)
+        or schema_version < 1
+    ):
+        raise ValueError(f"profile schema_version must be an integer >= 1, got {schema_version!r}")
 
 
 def _account_profile_dict(record: AccountPluginProfileRecord) -> dict[str, Any]:
@@ -680,16 +706,29 @@ class ControlAPI:
         """Create one account-owned profile instance.
 
         Raises:
-            ValueError: unknown account/plugin, or a non-string/empty name.
-            DatabaseError: the (account, plugin, name) triple exists.
+            ValueError: unknown account/plugin, a non-string/empty name,
+                a mistyped field (description/settings/schema_version),
+                or the triple already exists.
         """
         self._validate_account_known(account)
         self._validate_plugins_known([plugin])
         _validate_profile_name(name)
-        repo = self._account_profile_repo()
-        record = await _resolved(
-            repo.create(account, plugin, name, description, settings, schema_version=schema_version)
+        _validate_account_profile_fields(
+            description=description, settings=settings, schema_version=schema_version
         )
+        repo = self._account_profile_repo()
+        try:
+            record = await _resolved(
+                repo.create(
+                    account, plugin, name, description, settings, schema_version=schema_version
+                )
+            )
+        except DatabaseError as exc:
+            # the repo's clear UNIQUE-triple conflict — a client error,
+            # not a 500 (the global plugin_profile_create's conversion)
+            if "already exists" in str(exc):
+                raise ValueError(str(exc)) from exc
+            raise
         self._audit_mgmt(
             account,
             "mgmt:account_plugin_profile.created",
@@ -722,12 +761,18 @@ class ControlAPI:
         """Update named fields of the account's profile (None keeps them).
 
         Raises:
-            ValueError: unknown account/plugin, or bad name.
-            KeyError: the (account, plugin, name) triple does not exist.
+            ValueError: unknown account/plugin, bad name, or a mistyped
+                field (description/settings/schema_version).
+            ProfileError: the (account, plugin, name) triple does not
+                exist (the domain family — the surfaces render it as a
+                clean 4xx, never an opaque KeyError).
         """
         self._validate_account_known(account)
         self._validate_plugins_known([plugin])
         _validate_profile_name(name)
+        _validate_account_profile_fields(
+            description=description, settings=settings, schema_version=schema_version
+        )
         repo = self._account_profile_repo()
         updated = await _resolved(
             repo.update(
@@ -740,7 +785,10 @@ class ControlAPI:
             )
         )
         if updated is None:
-            raise KeyError(f"no profile {name!r} for {plugin!r} on {account!r}")
+            # ProfileError, not KeyError: a domain family the surfaces
+            # render as a clean 4xx — a bare KeyError was an opaque 500
+            # on the REST path and a "KeyError: ..." line on the CLI
+            raise ProfileError(f"no profile {name!r} for {plugin!r} on {account!r}")
         self._audit_mgmt(
             account,
             "mgmt:account_plugin_profile.updated",

@@ -256,6 +256,43 @@ class FacadeSurface(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.api.account_plugin_profile_create("alpha", "exporter", "  ")
 
-    async def test_update_missing_profile_raises_keyerror(self) -> None:
-        with self.assertRaises(KeyError):
+    async def test_update_missing_profile_raises_profile_error(self) -> None:
+        """The domain family, not a bare KeyError (the KeyError was an
+        opaque 500 on the REST surface — audit R1/V2)."""
+        from libzentsuite.core.errors import ProfileError
+
+        with self.assertRaises(ProfileError):
             await self.api.account_plugin_profile_update("alpha", "exporter", "nope", settings={})
+
+    async def test_mistyped_schema_version_is_refused_at_the_boundary(self) -> None:
+        """V2 (audit): a non-int schema_version used to store verbatim
+        (SQLite keeps the text) and then break EVERY later read of the
+        row — the repo's int() coercion raised on the whole list. It
+        dies at the boundary now, on both the create and the update."""
+        for bad in ("abc", 0, -1, True, 1.5, [1]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await self.api.account_plugin_profile_create(
+                    "alpha", "exporter", "typed", schema_version=bad
+                )
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await self.api.account_plugin_profile_update(
+                    "alpha", "exporter", "main", schema_version=bad
+                )
+
+    async def test_mistyped_description_and_settings_are_refused(self) -> None:
+        for bad in (123, ["x"], b"y"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await self.api.account_plugin_profile_create(
+                    "alpha", "exporter", "typed", description=bad
+                )
+        for bad in ("nope", [1, 2], 42):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await self.api.account_plugin_profile_create(
+                    "alpha", "exporter", "typed", settings=bad
+                )
+
+    async def test_duplicate_create_is_a_client_error_not_a_database_error(self) -> None:
+        await self.api.account_plugin_profile_create("alpha", "exporter", "main")
+        with self.assertRaises(ValueError) as ctx:
+            await self.api.account_plugin_profile_create("alpha", "exporter", "main")
+        self.assertIn("already exists", str(ctx.exception))

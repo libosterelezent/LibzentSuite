@@ -528,6 +528,21 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The REST surface implements errors.py's documented contract ("both
+  interfaces render them as plain 'error: ...' lines / 400 responses"):
+  domain errors (unknown account, invalid usage, unknown plugin/task)
+  were opaque 500s with a server traceback — they map to honest 4xx
+  responses now (the CLI's render_error vocabulary as HTTP), while
+  internal failures keep their 500. With that, the profile surface's
+  validation closed: a mistyped ``schema_version`` no longer crashes
+  the create route's ``int()`` into a 500 before the facade sees it,
+  and the PATCH path's raw pass-through no longer stores a poisoned
+  row that broke every later read of the list (the repo's coercion
+  raised on the whole endpoint) — both die at the facade boundary as
+  ValueError, alongside mistyped description/settings, the
+  duplicate-create DatabaseError (now the client error it always
+  was), and the missing-profile update (ProfileError, not a bare
+  KeyError that surfaced as a 500).
 - The workspace dispatch guard reads live facts: both its
   framework-safety and connectivity facts were hardcoded True (with two
   comments claiming the opposite of each other), so policy checks 1 and

@@ -318,5 +318,85 @@ class AuthGateTests(unittest.TestCase):
                 pass
 
 
+class DomainErrorMappingTests(unittest.TestCase):
+    """R1 (audit 2026-12-09): errors.py documents "both interfaces
+    render them as plain 'error: ...' lines / 400 responses" — the CLI
+    implemented it, the REST surface never did: every domain error was
+    an opaque 500 with a server traceback."""
+
+    def _app_raising(self, exc: BaseException) -> Any:
+        async def _accounts_info(name: str) -> dict[str, Any]:
+            raise exc
+
+        async def _status() -> dict[str, Any]:
+            return {}
+
+        return build_app(NS(accounts_info=_accounts_info, status=_status), token="t")  # type: ignore[arg-type]
+
+    def test_account_error_maps_to_404(self) -> None:
+        from libzentsuite.core.errors import AccountError
+
+        client = TestClient(self._app_raising(AccountError("unknown account 'ghost'")))
+        response = client.get("/api/accounts/ghost", headers={"X-API-Token": "t"})
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("unknown account", response.json()["detail"])
+
+    def test_value_error_maps_to_400(self) -> None:
+        client = TestClient(
+            self._app_raising(ValueError("profile schema_version must be an integer >= 1"))
+        )
+        response = client.get("/api/accounts/ghost", headers={"X-API-Token": "t"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("schema_version", response.json()["detail"])
+
+    def test_scheduler_error_maps_to_400(self) -> None:
+        from libzentsuite.core.errors import SchedulerError
+
+        client = TestClient(self._app_raising(SchedulerError("unknown task 999")))
+        response = client.get("/api/accounts/ghost", headers={"X-API-Token": "t"})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("unknown task", response.json()["detail"])
+
+    def test_an_internal_error_stays_a_500(self) -> None:
+        """The mapping covers DOMAIN families only — an internal
+        failure keeps its 500 (masked detail; the logs carry it)."""
+        # raise_server_exceptions=False: the 500 must land as a
+        # RESPONSE here, not re-raise into the test
+        client = TestClient(self._app_raising(RuntimeError("internal bug")), raise_server_exceptions=False)
+        response = client.get("/api/accounts/ghost", headers={"X-API-Token": "t"})
+        self.assertEqual(response.status_code, 500)
+
+    def test_create_profile_with_a_mistyped_schema_version_is_a_client_error(self) -> None:
+        """V1 (audit): the create route's int() coercion crashed the
+        handler into a 500 before the facade ever saw the value; the
+        route passes it through now and the facade's ValueError maps
+        to a 400."""
+
+        async def _create(
+            name: str,
+            plugin: str,
+            profile: str,
+            description: str = "",
+            settings: dict[str, Any] | None = None,
+            schema_version: int = 1,
+            surface: str = "api",
+        ) -> dict[str, Any]:
+            if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+                raise ValueError(
+                    f"profile schema_version must be an integer >= 1, got {schema_version!r}"
+                )
+            return {"name": profile}
+
+        app = build_app(NS(account_plugin_profile_create=_create), token="t")  # type: ignore[arg-type]
+        client = TestClient(app)
+        response = client.post(
+            "/api/accounts/alpha/plugins/exporter/profiles/main",
+            json={"schema_version": "abc"},
+            headers={"X-API-Token": "t"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("schema_version", response.json()["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
