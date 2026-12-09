@@ -217,6 +217,16 @@ class BuildBridgeTests(unittest.TestCase):
         self.assertIn("[otel]", stderr.getvalue())
 
 
+async def _cancel_close_wrapper(close_task: asyncio.Task[Any]) -> None:
+    loop = asyncio.get_running_loop()
+    owner_processed = asyncio.Event()
+    # The owner's wait callback is already registered. It queues the
+    # owner to resume before this callback queues the checkpoint.
+    close_task.add_done_callback(lambda _: loop.call_soon(owner_processed.set))
+    close_task.cancel()
+    await asyncio.wait_for(owner_processed.wait(), timeout=2.0)
+
+
 class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
     """Subscription in, gauge + allow-listed records out, clean teardown."""
 
@@ -964,20 +974,6 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
             logger_entered = asyncio.Event()
             logger_release = threading.Event()
             calls: list[tuple[str, int]] = []
-            # SUBMISSION order, observed on the loop thread (review
-            # round): the final `calls` order cannot distinguish an
-            # early meter submission from a correct one - the worker
-            # thread's appends interleave arbitrarily. The submission
-            # count pins the real invariant: _close_one never submits
-            # the NEXT close while the previous close is pending. (The
-            # seam is run_in_executor - _close_one dispatches the
-            # worker through it, on the loop thread)
-            submissions: list[int] = []
-            real_run_in_executor = loop.run_in_executor
-
-            def recording_run_in_executor(executor, func, /, *args, **kwargs):
-                submissions.append(len(submissions))
-                return real_run_in_executor(executor, func, *args, **kwargs)
 
             def close_logger() -> None:
                 loop.call_soon_threadsafe(logger_entered.set)
@@ -992,36 +988,18 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
             bridge._logger_provider = NS(shutdown=close_logger)
             bridge._meter_provider = NS(shutdown=close_meter)
             existing_tasks = asyncio.all_tasks()
-            with mock.patch.object(loop, "run_in_executor", recording_run_in_executor):
+            with mock.patch.object(loop, "run_in_executor", wraps=loop.run_in_executor) as submit:
                 caller = asyncio.create_task(bridge.aclose())
                 try:
                     await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
-                    # the logger's close is pending: ONLY ONE submission
-                    # so far (the logger's) - an early meter submission
-                    # here is exactly the hazard the round names
-                    self.assertEqual(len(submissions), 1)
+                    self.assertEqual(submit.call_count, 1)
                     (close_task,) = asyncio.all_tasks() - existing_tasks - {caller}
                     if cancel_caller:
                         # Cancel the caller as the provider task becomes terminal.
                         close_task.add_done_callback(lambda _: caller.cancel())
-                    close_task.cancel()
-                    await asyncio.wait((close_task,))
-                    # the wrapper is terminal and the owner has processed
-                    # it: the submission count is checked AFTER the
-                    # cancellation and BEFORE the release (review round:
-                    # the pre-cancellation check alone guards nothing).
-                    # The current _close_one waits for the WORKER (the
-                    # logger is still parked) - the meter is not
-                    # submitted yet
-                    # synchronize on the owner PROCESSING the wrapper
-                    # cancellation (review round: a single tick does not
-                    # order the owner's wakeup against ours - both derive
-                    # from the same done-callback; a bounded spin of
-                    # loop ticks guarantees the owner ran its
-                    # continuation and parked on the WORKER wait)
-                    for _ in range(8):
-                        await asyncio.sleep(0)
-                    self.assertEqual(len(submissions), 1)
+                    await _cancel_close_wrapper(close_task)
+                    # Observe submission on the loop; worker execution can lag behind it.
+                    self.assertEqual(submit.call_count, 1)
                     logger_release.set()
                     expected = asyncio.CancelledError if cancel_caller else RuntimeError
                     with self.assertRaisesRegex(
@@ -1035,7 +1013,7 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
                     logger_release.set()
                     await asyncio.gather(caller, return_exceptions=True)
                 # both closes were submitted, the logger strictly first
-                self.assertEqual(len(submissions), 2)
+                self.assertEqual(submit.call_count, 2)
             self.assertEqual([name for name, _ in calls], ["logger", "meter"])
             self.assertTrue(all(thread != loop_thread for _, thread in calls))
             self.assertIsNone(bridge._logger_provider)
@@ -1068,41 +1046,29 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         bridge._logger_provider = _RaisingLogger()
         bridge._meter_provider = NS(shutdown=meter_closed.set)
 
-        # submission observation (review round: the meter_closed event
-        # proves the WORKER ran, never when it was SUBMITTED - the
-        # executor seam on the loop thread is the submission truth)
-        submissions: list[int] = []
-        real_run_in_executor = loop.run_in_executor
-
-        def recording_run_in_executor(executor, func, /, *args, **kwargs):
-            submissions.append(len(submissions))
-            return real_run_in_executor(executor, func, *args, **kwargs)
-
-        with mock.patch.object(loop, "run_in_executor", recording_run_in_executor):
+        with mock.patch.object(loop, "run_in_executor", wraps=loop.run_in_executor) as submit:
             task = asyncio.ensure_future(bridge.aclose())
             try:
                 await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
-                # only the LOGGER's close is submitted while its worker
-                # is parked (the current _close_one waits for the WORKER
-                # before the next submission - the ordering the
-                # invariant protects): an early meter submission here
-                # is exactly the hazard the round names
-                self.assertEqual(len(submissions), 1)
+                self.assertEqual(submit.call_count, 1)
                 task.cancel()
+                # Direct cancellation queues the owner's wakeup before this yield.
                 await asyncio.sleep(0)
+                self.assertEqual(submit.call_count, 1)
                 self.assertFalse(meter_closed.is_set())
                 logger_release.set()
                 with self.assertRaises(asyncio.CancelledError) as ctx:
                     await task
                 # and only NOW the meter's close was submitted - the
                 # logger's worker finished strictly first
-                self.assertEqual(len(submissions), 2)
+                self.assertEqual(submit.call_count, 2)
                 self.assertIn("logger processor chain failed", str(ctx.exception))
                 self.assertTrue(meter_closed.is_set())
                 self.assertIsNone(bridge._logger_provider)
                 self.assertIsNone(bridge._meter_provider)
             finally:
                 logger_release.set()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_a_force_cancelled_close_waits_for_the_worker_and_reports_failure(self) -> None:
         import threading
@@ -1126,22 +1092,25 @@ class BridgeWiringTests(unittest.IsolatedAsyncioTestCase):
         bridge._meter_provider = NS(shutdown=lambda: closed.append("meter"))
 
         existing_tasks = asyncio.all_tasks()
-        task = asyncio.create_task(bridge.aclose())
-        try:
-            await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
-            (close_task,) = asyncio.all_tasks() - existing_tasks - {task}
-            close_task.cancel()
-            await asyncio.wait({close_task})
-            await asyncio.sleep(0)
-            self.assertEqual(closed, [])
-            self.assertFalse(task.done())
-            logger_release.set()
-            with self.assertRaisesRegex(RuntimeError, "logger provider close was force-cancelled"):
-                await task
-            self.assertEqual(closed, ["logger", "meter"])
-        finally:
-            logger_release.set()
-            await asyncio.gather(task, return_exceptions=True)
+        with mock.patch.object(loop, "run_in_executor", wraps=loop.run_in_executor) as submit:
+            task = asyncio.create_task(bridge.aclose())
+            try:
+                await asyncio.wait_for(logger_entered.wait(), timeout=2.0)
+                (close_task,) = asyncio.all_tasks() - existing_tasks - {task}
+                await _cancel_close_wrapper(close_task)
+                self.assertEqual(submit.call_count, 1)
+                self.assertEqual(closed, [])
+                self.assertFalse(task.done())
+                logger_release.set()
+                with self.assertRaisesRegex(
+                    RuntimeError, "logger provider close was force-cancelled"
+                ):
+                    await task
+                self.assertEqual(submit.call_count, 2)
+                self.assertEqual(closed, ["logger", "meter"])
+            finally:
+                logger_release.set()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_the_gauge_reads_the_registry(self) -> None:
         with mock.patch.dict(os.environ, {"LZ_OTEL_EXPORT": "console"}):
