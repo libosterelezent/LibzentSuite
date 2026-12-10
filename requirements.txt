@@ -26,21 +26,21 @@ cffi==2.1.1
     # via
     #   cryptography
     #   curl-cffi
-cryptography==50.0.2
+cryptography==51.0.1
     # via libzentsuite
-curl-cffi==0.17.0
+curl-cffi==0.17.1
     # via discord-py-self
-discord-protos==1.2.432
+discord-protos==1.2.441
     # via discord-py-self
 discord-py-self @ git+https://github.com/Demonic1594/better.py-self.git@a8873b510ad1eed44cb6f098e8fb417b83afa61f
     # via libzentsuite
-fastapi==0.165.0
+fastapi==0.166.0
     # via libzentsuite
 frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
-idna==3.20
+idna==3.21
     # via
     #   anyio
     #   yarl
@@ -56,7 +56,7 @@ propcache==0.5.4
     # via
     #   aiohttp
     #   yarl
-protobuf==7.36.2
+protobuf==7.37.0
     # via
     #   discord-protos
     #   mypy-protobuf
