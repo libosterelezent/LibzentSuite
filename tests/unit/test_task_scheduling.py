@@ -554,6 +554,89 @@ class DurableScheduleTests(SchedulerTestCase):
         ]
         self.assertEqual(len(schedules), 1)
         self.assertIs(schedules[0].state, TaskScheduleState.ACTIVE)
+class SchedulingRobustnessTests(SchedulerTestCase):
+    """The scheduling audit trio (2026-12-10): an unguarded bus publish
+    killed the timer task; a dying outcome tail wedged the one-active
+    slot forever; and stop() swallowed the CALLER's cancellation
+    together with the inner timer's."""
+
+    async def test_a_raising_bus_never_kills_the_recurrence(self) -> None:
+        """m3: an unguarded publish raise propagated into the timer
+        task — recurrence died for every schedule until a later
+        _ensure_timer respawned it."""
+
+        class RaisingBus(FakeBus):
+            def publish_nowait(self, event: Any) -> asyncio.Task[None] | None:
+                raise RuntimeError("bus publish exploded")
+
+        calls: list[int] = []
+
+        async def collect(ctx: TaskContext, payload: Any) -> Any:
+            calls.append(1)
+            return "done"
+
+        self.bus = RaisingBus()
+        runner = self.make_runner(_definition(callable=collect))
+        submission = await runner.schedule(
+            "example_plugin", "collect_data", payload={}, recurrence=Recurrence(every_s=0.01)
+        )
+        self.assertTrue(submission.accepted)
+        await asyncio.sleep(0.15)
+        self.assertGreaterEqual(len(calls), 2)
+
+    async def test_a_dying_outcome_tail_releases_the_one_active_slot(self) -> None:
+        """m2: a tail whose runner.wait() raised left the schedule
+        holding execution_id with no heap entry and no tail —
+        recurring nothing, forever, in state ACTIVE."""
+        calls: list[int] = []
+
+        async def collect(ctx: TaskContext, payload: Any) -> Any:
+            calls.append(1)
+            return "done"
+
+        class ExplodingWaitRunner(TaskRunner):
+            async def wait(self, execution_id: str, timeout: float | None = None) -> Any:
+                raise RuntimeError("wait exploded")
+
+        self.registry.register(_definition(callable=collect))
+        self.runner = ExplodingWaitRunner(self.registry, self.bus)
+        submission = await self.runner.schedule(
+            "example_plugin", "collect_data", payload={}, recurrence=Recurrence(every_s=0.01)
+        )
+        self.assertTrue(submission.accepted)
+        await asyncio.sleep(0.15)
+        # the slot released on every dead tail: recurrence continued
+        self.assertGreaterEqual(len(calls), 2)
+
+    async def test_stop_propagates_the_callers_cancellation(self) -> None:
+        """m4: the old suppress(CancelledError) ate the CALLER's
+        cancellation together with the inner timer's — a cancelled stop
+        completed as a normal return."""
+        import contextlib
+
+        runner = self.make_runner(_definition())
+        engine = runner._scheduler  # the recurrence engine under test
+
+        async def stubborn_timer() -> None:
+            # ignores ONE cancellation briefly: keeps the stop's join
+            # parked so the caller's cancel lands inside it
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(0.05)
+                raise
+
+        timer = asyncio.get_running_loop().create_task(stubborn_timer(), name="stubborn-timer")
+        engine._timer = timer
+        stop_task = asyncio.get_running_loop().create_task(engine.stop(timeout=5.0))
+        await asyncio.sleep(0.01)  # inside the join window
+        stop_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stop_task
+        # the stubborn timer finishes its slow unwind on its own
+        with contextlib.suppress(asyncio.CancelledError):
+            await timer
 
 
 if __name__ == "__main__":

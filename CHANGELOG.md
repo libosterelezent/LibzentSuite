@@ -528,6 +528,20 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The recurrence engine's failure paths (task-runtime concurrency audit):
+  an unguarded bus publish raised through the timer task — killing
+  recurrence for EVERY schedule until some later event respawned the
+  timer — the publish is guarded like the runner's own now ("a
+  publication failure must never strand a transition"). An outcome tail
+  whose runner.wait() raised wedged the schedule on its one-active slot
+  (no heap entry, no tail — recurring nothing, forever, in state
+  ACTIVE) and its exception surfaced only as a GC-time warning — the
+  slot releases in a finally, the tail failure is retrieved and logged
+  at the task boundary, and the schedule re-arms at its interval. And
+  ``stop()`` no longer swallows the CALLER's cancellation together with
+  the inner timer's — ``outer_cancel_pending`` attributes the source
+  (read-only) and a cancelled stop now propagates as cancelled instead
+  of completing normally.
 - The hot-path efficiency batch (I/O and allocation waste the audit
   measured): single-row persistence batches now ride the same
   one-transaction ``add_many`` (per-row ``add()`` paid

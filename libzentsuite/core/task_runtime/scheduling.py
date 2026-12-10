@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, Protocol
 
+from .._asyncutil import outer_cancel_pending
 from .definitions import TaskReference
 from .events import (
     TaskScheduleBlocked,
@@ -540,8 +541,19 @@ class TaskScheduler:
         timer, self._timer = self._timer, None
         if timer is not None and not timer.done():
             timer.cancel()
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+            try:
                 await asyncio.wait_for(asyncio.shield(timer), timeout=timeout)
+            except TimeoutError:
+                pass  # the timer ignored its cancellation within the budget
+            except asyncio.CancelledError:
+                # the INNER timer's own cancellation arrives through the
+                # shield (expected — we cancelled it above); a
+                # cancellation of THIS coroutine is the CALLER's and
+                # must propagate. The old suppress(CancelledError) ate
+                # both (audit m4, 2026-12-10); outer_cancel_pending
+                # attributes the source, read-only.
+                if outer_cancel_pending():
+                    raise
         # the outcome tails are this engine's bookkeeping; the
         # runner's own stop owns the in-flight executions and their
         # trail (13.2) — cancel the tails within the same budget
@@ -678,6 +690,18 @@ class TaskScheduler:
         )
         self._awaits.add(tail)
         tail.add_done_callback(self._awaits.discard)
+        tail.add_done_callback(self._log_tail_failure)
+
+    @staticmethod
+    def _log_tail_failure(tail: asyncio.Task[None]) -> None:
+        """Retrieve + log a dead outcome tail at the task boundary — an
+        unretrieved failure is invisible except as a GC-time warning
+        (the nursery's reaper discipline; audit m2, 2026-12-10)."""
+        if tail.cancelled():
+            return
+        exc = tail.exception()
+        if exc is not None:
+            LOG.error("schedule outcome tail died: %s", exc, exc_info=exc)
 
     async def _await_outcome(self, live: _LiveSchedule) -> None:
         """The outcome tail of one dispatched occurrence: record the
@@ -693,8 +717,27 @@ class TaskScheduler:
         execution_id = live.execution_id
         if execution_id is None:
             return
-        outcome = await self._runner.wait(execution_id)
-        live.execution_id = None
+        try:
+            outcome = await self._runner.wait(execution_id)
+        except asyncio.CancelledError:
+            # stop() cancels the tails deliberately: the slot releases
+            # below and the persisted state stands — a restart recovers
+            raise
+        except Exception:
+            # the tail's own death — an engine-internal failure, never
+            # the callable's (those arrive as FAILED outcomes). The
+            # re-arm keeps the recurrence alive; the done callback
+            # re-retrieves the exception at the task boundary
+            LOG.exception("schedule outcome tail failed for %s", live.schedule_id)
+            self._release_dead_tail(live)
+            return
+        finally:
+            # the one-active rule: whatever happens to the tail — the
+            # runner's outcome, stop's cancellation, or the tail's own
+            # death — the slot releases. A wedged execution_id meant
+            # no heap entry AND no tail: the schedule recurred nothing,
+            # forever, in state ACTIVE (audit m2, 2026-12-10)
+            live.execution_id = None
         live.last_execution_id = execution_id
         live.last_outcome_state = outcome.state
         if self._stopping or live.state is not TaskScheduleState.ACTIVE:
@@ -757,6 +800,17 @@ class TaskScheduler:
             asyncio.get_running_loop().create_task(_swallow(outcome_write, live.schedule_id))
         self._push(live)
 
+    def _release_dead_tail(self, live: _LiveSchedule) -> None:
+        """Re-arm a schedule whose outcome tail DIED (audit m2,
+        2026-12-10): the slot is released by the caller's finally; the
+        next slot advances at the interval so the recurrence continues
+        instead of idling an ACTIVE schedule that holds no heap entry
+        and no tail — recurring nothing, forever, silently."""
+        if self._stopping or live.state is not TaskScheduleState.ACTIVE:
+            return
+        live.next_run = self._clock() + live.recurrence.every_s
+        self._push(live)
+
     def _on_rejection(self, live: _LiveSchedule, reason: str) -> None:
         """A refused admission (section 6.3): RETRY with bounded
         exponential backoff and the BLOCKED escalation; PAUSE/STOP as
@@ -817,17 +871,26 @@ class TaskScheduler:
 
     def _publish(self, event_type: Any, live: _LiveSchedule, **extra: Any) -> None:
         """Emit one schedule event on the runner's bus seam (15.2's
-        discipline: fire-and-forget, never the payload)."""
-        self._runner._bus.publish_nowait(
-            event_type(
-                schedule_id=live.schedule_id,
-                plugin_id=live.plugin_id,
-                task_id=live.reference.task_id,
-                account_id=live.account_id or "",
-                occurrence_number=live.occurrence_count,
-                **extra,
+        discipline: fire-and-forget, never the payload).
+
+        Guarded like the runner's own _publish_state_event ("a
+        publication failure must never strand a transition"): an
+        unguarded raise propagated _dispatch → _pop_due → the timer
+        task, killing recurrence for EVERY schedule until some later
+        _ensure_timer call respawned it (audit m3, 2026-12-10)."""
+        try:
+            self._runner._bus.publish_nowait(
+                event_type(
+                    schedule_id=live.schedule_id,
+                    plugin_id=live.plugin_id,
+                    task_id=live.reference.task_id,
+                    account_id=live.account_id or "",
+                    occurrence_number=live.occurrence_count,
+                    **extra,
+                )
             )
-        )
+        except Exception:
+            LOG.exception("schedule event publication failed for %s", live.schedule_id)
 
 
 def _dt_from_ts(ts: float) -> datetime:
