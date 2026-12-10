@@ -528,6 +528,18 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The simulation runner reaches production's terminal-trigger parity:
+  its chain-trigger handlers ran INLINE on the bus dispatcher with
+  nothing in teardown ever closing them — during the scheduler's drain
+  stop, completed tasks published terminal events whose triggers then
+  fired chain steps against a scheduler that had already stopped (the
+  exact hazard production's nursery exists to prevent: steps FAILED,
+  their signals acked lost). The runner now spawns terminal triggers
+  through the SAME ``TerminalTriggerNursery`` production uses (moved to
+  ``core/_asyncutil.py`` as the one shared owner of the discipline),
+  closes it FIRST in teardown — mirroring ``Framework.shutdown``'s own
+  first step — and adds the tail bus drain after the accounts stop (the
+  shutdown-narrative events contractually delivered).
 - Plugins see owner ids only: the raw ``.env``-holding ``Credentials``
   object crossed the plugin boundary as ``services.credentials`` — a
   plugin scoped to account A could read account B's legacy

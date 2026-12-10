@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ._asyncutil import TerminalTriggerNursery
 from .account_manager import AccountManager
 from .account_manager.lifecycle import LifecycleGovernor
 from .api import ControlAPI
@@ -272,94 +273,6 @@ def _policy_triple(action: str, spec: dict[str, Any], where: str) -> tuple[float
     return interval, jmin, jmax
 
 
-class _TerminalTriggerNursery:
-    """Owns the independent terminal-trigger tasks (the re-entrancy fix
-    that took chain dispatch off the publisher's stack). PR review
-    2026-11-18: retention without an owner let a suspended trigger
-    resume AFTER its dependencies closed — spawn now refuses new work
-    once teardown begins, and aclose() cancels + awaits everything
-    retained BEFORE the shutdown steps below it run."""
-
-    def __init__(self) -> None:
-        self._tasks: set[asyncio.Task[list[str]]] = set()
-        self._closing = False
-
-    def spawn(self, coro: Any, name: str) -> asyncio.Task[list[str]] | None:
-        """Start one trigger task; None (no work) once closing."""
-        if self._closing:
-            coro.close()  # never-awaited coroutines warn (PR review r5)
-            return None  # teardown: chain triggers stop being accepted
-        task = asyncio.create_task(coro, name=name)
-        self._tasks.add(task)
-        task.add_done_callback(self._reap)
-        return task
-
-    def _reap(self, task: asyncio.Task[list[str]]) -> None:
-        # remove from the retained set AND log the failure at the task
-        # boundary (invisible failures are exactly the "exception was
-        # never retrieved" class this nursery exists to prevent)
-        self._tasks.discard(task)
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is not None:
-            ROOT_LOGGER.warning("terminal trigger task failed: %s", exc, exc_info=exc)
-
-    async def aclose(self) -> None:
-        """Close the gate, then cancel + await every retained task.
-
-        The child awaits suppress CancelledError because every child was
-        cancelled BY THIS METHOD — their cancellation is expected, not
-        the caller's. The CALLER's own cancellation surfaces naturally
-        at the next await point or function exit (Python's guarantee);
-        it cannot be swallowed here because the suppress only catches
-        the child's exception, never the parent task's pending state.
-        """
-        self._closing = True
-        tasks, self._tasks = list(self._tasks), set()
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            # asyncio.wait absorbs each child's outcome. The shield
-            # alone is NOT enough (PR #27 round 7 review): a caller
-            # cancellation surfaces at the shield IMMEDIATELY while
-            # the reap keeps running detached — shutdown would then
-            # march on and close the very dependencies the retained
-            # triggers are still unwinding against. Retain the join
-            # and FINISH it before the cancellation propagates.
-            reap = asyncio.ensure_future(asyncio.wait(tasks))
-            try:
-                # the NORMAL join is bounded too (final pre-push
-                # review): this is shutdown's FIRST step — a cancelled
-                # trigger whose cleanup ignores its cancellation must
-                # not pin it before accounts and database.close() ever
-                # run. The budget cancels the shield, not the reap.
-                await asyncio.wait_for(asyncio.shield(reap), timeout=5.0)
-            except TimeoutError:
-                if not reap.done():
-                    ROOT_LOGGER.warning(
-                        "terminal trigger reap exceeded the 5s join budget; "
-                        "shutdown continues around it"
-                    )
-            except asyncio.CancelledError:
-                # a SECOND cancellation must not cancel the join itself
-                # (a bare await propagates into it); the children were
-                # already cancelled above, so the join is bounded by
-                # their unwind — finish it bounded, then propagate.
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.wait({reap}, timeout=5.0)
-                if not reap.done():
-                    # pathological: a cancelled trigger ignored its
-                    # cancellation for the whole budget. Shutdown MUST
-                    # still terminate — but not silently: the witness
-                    # may outlive the dependencies closing below.
-                    ROOT_LOGGER.warning(
-                        "terminal trigger reap still running after the 5s join "
-                        "budget; shutdown continues around it"
-                    )
-                raise
-
-
 class Framework:
     """The fully wired stack (managers + api), built by :func:`build`."""
 
@@ -384,7 +297,7 @@ class Framework:
         plugin_data: Any = None,
         cooldown_resync_stop: Callable[[], Any] | None = None,
         claims_stderr: bool = False,
-        chain_triggers: _TerminalTriggerNursery | None = None,
+        chain_triggers: TerminalTriggerNursery | None = None,
         overseer: Any = None,
         workspace_reconciler: Any = None,
         otel_bridge: Any = None,
@@ -422,7 +335,7 @@ class Framework:
         #: final outbox sweep cannot race them
         self.workspace_reconciler = workspace_reconciler
         #: owns the terminal-trigger tasks; shutdown closes it FIRST
-        self.chain_triggers = chain_triggers or _TerminalTriggerNursery()
+        self.chain_triggers = chain_triggers or TerminalTriggerNursery()
         #: the OTel bridge (None when export is off): closed during
         #: shutdown AFTER health-event production stops - on the SUCCESS
         #: path only this owner exists (build()'s cleanups list is the
@@ -1060,7 +973,7 @@ async def _assemble(
     # strengthened predicates, 2026-11-17; direct invoke_handler completed
     # fine, isolating the re-entrancy). The NURSERY owns them: shutdown
     # stops acceptance and reaps before dependencies close.
-    chain_triggers = _TerminalTriggerNursery()
+    chain_triggers = TerminalTriggerNursery()
 
     def _spawn_chain_trigger(event: TaskCompleted | TaskFailed, kind: str) -> None:
         chain_triggers.spawn(

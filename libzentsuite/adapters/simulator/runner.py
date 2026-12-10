@@ -373,25 +373,35 @@ class SimulationRunner:
                 invoker=lambda *a, **k: plugins_mgr.invoke_handler(*a, **k),
             )
 
-            async def _on_task_completed(event: TaskCompleted) -> None:
-                await chain_runtime.on_terminal(
-                    TerminalTrigger(
-                        account=event.account,
-                        plugin=event.plugin,
-                        action=str(getattr(event, "action", "") or ""),
-                        kind="task_completed",
-                    )
+            # PRODUCTION PARITY (audit 5.1): terminal triggers run as
+            # INDEPENDENT nursery tasks, never inline in the publisher's
+            # stack — the chain step's paced send awaits the scheduler
+            # loop, which is the very stack the bus dispatch runs on
+            # (inline await deadlocks the run in 'running'; production
+            # found this live 2026-11-17 and shipped the nursery). The
+            # teardown closes the nursery before the scheduler drains.
+            from libzentsuite.core._asyncutil import TerminalTriggerNursery
+
+            chain_triggers = TerminalTriggerNursery()
+
+            def _spawn_chain_trigger(event: TaskCompleted | TaskFailed, kind: str) -> None:
+                chain_triggers.spawn(
+                    chain_runtime.on_terminal(
+                        TerminalTrigger(
+                            account=event.account,
+                            plugin=event.plugin,
+                            action=str(getattr(event, "action", "") or ""),
+                            kind=kind,
+                        )
+                    ),
+                    name=f"chain-trigger-{kind}-{getattr(event, 'task_id', 'x')}",
                 )
 
+            async def _on_task_completed(event: TaskCompleted) -> None:
+                _spawn_chain_trigger(event, "task_completed")
+
             async def _on_task_failed(event: TaskFailed) -> None:
-                await chain_runtime.on_terminal(
-                    TerminalTrigger(
-                        account=event.account,
-                        plugin=event.plugin,
-                        action=str(getattr(event, "action", "") or ""),
-                        kind="task_failed",
-                    )
-                )
+                _spawn_chain_trigger(event, "task_failed")
 
             bus.subscribe(TaskCompleted, _on_task_completed)
             bus.subscribe(TaskFailed, _on_task_failed)
@@ -690,6 +700,14 @@ class SimulationRunner:
 
         finally:
             world.cancel_pending_replies()
+            # PRODUCTION PARITY (audit 5.1): the chain-trigger nursery
+            # closes FIRST — Framework.shutdown's own first step. The
+            # old inline subscriptions ran the triggers on the bus
+            # dispatcher DURING the drain below, against a scheduler
+            # that had already stopped (chain steps FAILED, their
+            # signals acked lost).
+            with contextlib.suppress(Exception):
+                await chain_triggers.aclose()
             # PRODUCTION TEARDOWN ORDER (Framework.shutdown, audit round 3):
             # the scheduler drains FIRST (queued tasks complete while the
             # account can still send), THEN the accounts stop. The old
@@ -712,6 +730,12 @@ class SimulationRunner:
                     await accounts.stop(ACCOUNT_NAME)
                 except Exception as exc:
                     failures.append(f"account stop failed: {exc}")
+            # PRODUCTION PARITY (audit 5.2): the tail drain AFTER the
+            # accounts stop — AccountDisconnected and plugin-teardown
+            # events are contractually delivered, not dropped with the
+            # abandoned dispatcher (bounded; teardown never hangs here)
+            with contextlib.suppress(Exception):
+                await bus.drain()
             # persistence queues stop BEFORE the database closes (agent C
             # contract) — a queued row must never drain into a dead DB
             for label, stopper in (

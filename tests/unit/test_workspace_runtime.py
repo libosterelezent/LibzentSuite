@@ -359,9 +359,9 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
     task's exception is retrieved (never 'was never retrieved')."""
 
     async def test_spawn_refuses_after_close_and_tasks_are_reaped(self) -> None:
-        from libzentsuite.core.bootstrap import _TerminalTriggerNursery
+        from libzentsuite.core._asyncutil import TerminalTriggerNursery
 
-        nursery = _TerminalTriggerNursery()
+        nursery = TerminalTriggerNursery()
         started = asyncio.Event()
 
         async def _slow() -> list[str]:
@@ -384,9 +384,9 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
         was still unwinding against. The join must COMPLETE (children
         terminal, cleanup tails done) before the cancellation
         propagates."""
-        from libzentsuite.core.bootstrap import _TerminalTriggerNursery
+        from libzentsuite.core._asyncutil import TerminalTriggerNursery
 
-        nursery = _TerminalTriggerNursery()
+        nursery = TerminalTriggerNursery()
         started = asyncio.Event()
         cancel_delivered = asyncio.Event()
         unwind_done = asyncio.Event()
@@ -420,9 +420,9 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.done())
 
     async def test_done_task_exception_is_retrieved(self) -> None:
-        from libzentsuite.core.bootstrap import _TerminalTriggerNursery
+        from libzentsuite.core._asyncutil import TerminalTriggerNursery
 
-        nursery = _TerminalTriggerNursery()
+        nursery = TerminalTriggerNursery()
 
         async def _boom() -> list[str]:
             raise RuntimeError("trigger exploded")
