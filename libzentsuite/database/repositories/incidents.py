@@ -328,11 +328,16 @@ class IncidentRepository(BaseRepository):
         await conn.execute(_TRANSITION_SQL, (incident_id, kind, actor, note, at))
 
     async def _prune(self, conn: aiosqlite.Connection) -> None:
-        """Keep-newest retention + orphaned transition sweep (one tx)."""
+        """Keep-newest retention + orphaned transition sweep (one tx).
+
+        The sweep runs ONLY when retention actually removed incidents —
+        at steady state (table at the cap, ~one row per add) it was a
+        ~15k-row NOT IN scan on EVERY insert (audit 6.1, 2026-12-10)."""
         if not self._keep:
             return
-        await self._prune_newest(conn, "overseer_incidents", self._keep)
-        await conn.execute(
-            "DELETE FROM overseer_incident_transitions WHERE incident_id NOT IN"
-            " (SELECT id FROM overseer_incidents)"
-        )
+        removed = await self._prune_newest(conn, "overseer_incidents", self._keep)
+        if removed:
+            await conn.execute(
+                "DELETE FROM overseer_incident_transitions WHERE incident_id NOT IN"
+                " (SELECT id FROM overseer_incidents)"
+            )

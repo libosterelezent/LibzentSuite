@@ -528,6 +528,23 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The hot-path efficiency batch (I/O and allocation waste the audit
+  measured): single-row persistence batches now ride the same
+  one-transaction ``add_many`` (per-row ``add()`` paid
+  BEGIN+INSERT+prune+COMMIT each — with a sub-second drain interval the
+  steady state IS batches of exactly one); the rate engine's waiter
+  prune skips the list copy + heapify when no waiter died (it runs up
+  to three times per waiter iteration on the path every outbound send
+  traverses); the Discord adapter's message cache resolve stopped
+  materializing a ~1000-reference list per action and its per-message
+  ``discord.ext.commands`` import moved to once-per-connect; the
+  incidents repository's orphaned-transition sweep runs only when
+  retention actually removed rows (it was a ~15k-row NOT IN scan on
+  every insert at steady state); ``PersistQueue.put`` reports its own
+  drop (the telemetry recorder took ``stats()`` twice — two lock
+  acquisitions per record); and zero-subscriber audit records skip the
+  subscriber-list copy. ``_prune_newest`` returns its removed-row count
+  (the sweep's gate) and closes its cursor per the layer's own rule.
 - The simulation runner reaches production's terminal-trigger parity:
   its chain-trigger handlers ran INLINE on the bus dispatcher with
   nothing in teardown ever closing them — during the scheduler's drain

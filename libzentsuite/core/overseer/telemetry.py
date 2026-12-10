@@ -109,16 +109,16 @@ class OverseerTelemetry:
         instead).
         """
         stamped = {**entry, "ts": entry.get("ts", self._clock())}
-        before = self._ordinary.stats()["dropped"]
-        self._ordinary.put(stamped)
-        dropped = self._ordinary.stats()["dropped"]
-        if dropped > before:
+        # put() reports the drop itself: the old shape took stats()
+        # twice — two lock acquisitions per record, on the hot path
+        # every component observation pays (audit 7.1, 2026-12-10)
+        if not self._ordinary.put(stamped):
             if len(self._critical) < self._critical_cap - MARKER_RESERVE:
                 self._critical.append(
                     {
                         "source": "overseer",
                         "kind": LOSS_MARKER_KIND,
-                        "payload": {"ordinary_dropped": int(dropped)},
+                        "payload": {"ordinary_dropped": int(self._ordinary.dropped)},
                         "ts": self._clock(),
                     }
                 )

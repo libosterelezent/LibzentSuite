@@ -679,6 +679,12 @@ class RealDiscordClient:
             # once at permanent teardown — see _run/disconnect)
             self._gate_counted = True
 
+        # the command-layer module, imported ONCE per connect and closed
+        # over by the event handlers — the old per-message import inside
+        # on_message was sys.modules-hit overhead on the highest-frequency
+        # handler (audit 4.2, 2026-12-10)
+        from discord.ext import commands as _commands_mod
+
         @self._client.event
         async def on_ready() -> None:
             user = self._client.user if self._client is not None else None
@@ -728,8 +734,6 @@ class RealDiscordClient:
             # This runs BEFORE the self-echo filter: commands and events
             # are SEPARATE paths (a command never becomes a plugin event,
             # and the account's own output never re-triggers plugins).
-            from discord.ext import commands as _commands_mod
-
             client = self._client
             if isinstance(client, _commands_mod.Bot):  # always ours, always a Bot
                 try:
@@ -1443,7 +1447,12 @@ class RealDiscordClient:
         # exist on discord.py channels, so the old guard never matched
         # and every action paid a REST fetch.)
         try:
-            for cached in reversed(list(getattr(client, "cached_messages", ()) or ())):
+            # no list() materialization: reversed() walks the library's
+            # bounded deque directly — the old copy allocated a
+            # ~1000-reference list on EVERY action's cache resolve
+            # (audit 4.1, 2026-12-10)
+            cached_messages = getattr(client, "cached_messages", None) or ()
+            for cached in reversed(cached_messages):
                 if getattr(cached, "id", None) == message_id:
                     return cached
         except Exception:
