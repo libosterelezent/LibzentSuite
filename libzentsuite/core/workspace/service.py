@@ -368,9 +368,7 @@ class WorkspaceService:
         await self._repo.set_account_workspace(account, None)
         await self._fence_member_tasks(account, workspace)
         await self._repo.bump_generation(workspace)
-        member = await self._repo.member(account)
-        if member is not None:  # projection already cleared; nothing more
-            pass
+        # (the member projection is already cleared by the pointer\n        # write above — this dead read fed a pass branch; removed,\n        # audit m7, 2026-12-10)
         self._register_pacing(account, None)
         await self._record(
             "MemberLeft",

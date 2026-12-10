@@ -1401,11 +1401,15 @@ class ControlAPI:
         if account is not None:
             names: list[str] = [account]
         else:
+            # row-shape guard FIRST (R4, audit 2026-12-10): the walrus
+            # used to call row.get before row was known to be a dict —
+            # a non-dict row would have raised AttributeError
             names = [
                 name
                 for row in await self._accounts.accounts()
+                if isinstance(row, dict)
                 if isinstance((name := row.get("name")), str)
-                if isinstance(row, dict) and row.get("name")
+                if name
             ]
         now = _time.time()
         rows: list[dict[str, Any]] = []

@@ -458,7 +458,7 @@ async def _live_log_window(
         # Python re-raises the pending CancelledError once the finally
         # completes — no explicit re-raise needed (and none possible on
         # 3.10 without Task.cancelling(), which is 3.11+)
-    closing = f"--- live log closed ({rendered} lines shown; back on the CLI ---"
+    closing = f"--- live log closed ({rendered} lines shown; back on the CLI) ---"
     if omitted_on_overflow and streamed.empty():
         return f"{closing} [{omitted_on_overflow} row(s) dropped at peak volume]"
     return closing

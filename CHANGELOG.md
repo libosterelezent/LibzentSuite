@@ -528,6 +528,17 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The small-robustness sweep: the telemetry flusher's failure is
+  retrieved and logged at the join (asyncio.wait never raises it — the
+  old except around the wait was unreachable, and a failed flusher
+  surfaced only as a GC-time warning); ``Overseer.status()`` degrades
+  its incidents field on a transient repo hiccup exactly like its
+  cheaper sibling ``health_line()`` instead of failing the whole
+  surface; the workspace leave path dropped a dead repository read
+  whose result fed a ``pass`` branch; ``cooldowns_list`` checks the
+  account row is a dict before the walrus read (a non-dict row would
+  have raised AttributeError on the whole status surface); and the
+  live-log closing banner got its missing closing parenthesis.
 - The Flet UI's client and status page meet their contracts: the
   ApiClient had no timeout and no error handling — a stalled core API
   hung the UI thread's page builder forever, and any non-2xx killed it
