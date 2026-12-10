@@ -483,6 +483,7 @@ class ShutdownTests(RunnerTestCase):
         runner = self.make_runner(_definition())
         await runner.stop(timeout=0.0)
         await runner.stop(timeout=0.0)
+
     async def test_a_submission_landing_after_stop_never_queues_a_zombie(self) -> None:
         """M1 (audit 2026-12-09): the durable create awaited across a
         stop() — the old code enqueued a QUEUED record no teardown step
@@ -496,6 +497,7 @@ class ShutdownTests(RunnerTestCase):
 
             def __init__(self) -> None:
                 self.commands: list[Any] = []
+                self.stopped = False
 
             @property
             def healthy(self) -> bool:
@@ -510,10 +512,13 @@ class ShutdownTests(RunnerTestCase):
                 await release.wait()
 
             def enqueue_nowait(self, command: Any) -> bool:
+                if self.stopped:
+                    return False  # the real writer refuses post-stop
                 self.commands.append(command)
                 return True
 
             async def stop(self, timeout: float) -> bool:
+                self.stopped = True
                 return True
 
         slow = SlowCreatePersistence()
@@ -529,8 +534,15 @@ class ShutdownTests(RunnerTestCase):
         # the record is terminal — wait() returns instead of parking
         outcome = await runner.wait(submission.execution_id or "", timeout=1.0)
         self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
-        # the trail's queued row got its CANCELLED transition command
-        self.assertTrue(any(c.state == "cancelled" for c in slow.commands))
+        # the trail write is BEST-EFFORT at this point (review wave
+        # round, 2026-12-10): the teardown already stopped the writer,
+        # so the CANCELLED transition command is REFUSED (and logged
+        # fail-closed by the runner) — the in-memory terminal landing
+        # (wait() returns, the record evicts) is this fix's guarantee;
+        # the durable row's staleness is bounded to the rare
+        # fully-post-teardown resolution of the create
+        self.assertTrue(slow.stopped)
+        self.assertEqual(slow.commands, [])
 
 
 class DispatchOrderTests(RunnerTestCase):

@@ -442,6 +442,12 @@ class PluginDataStore:
         if not matched:
             await conn.rollback()
             current = await self._fetch_doc(conn, account, plugin, guild_id, channel_id)
+            # close the DIAGNOSTIC read too (review wave round, 2026-12-10):
+            # the fetch after the rollback opened a fresh read
+            # transaction — raising out of the guard with it open would
+            # release the lock mid-transaction (an open WAL read pins
+            # the checkpoint)
+            await conn.rollback()
             if current is None:
                 # the writer READ a document that is now gone (deleted
                 # by a racing writer) — a conflict, not a recreate

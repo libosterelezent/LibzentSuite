@@ -139,6 +139,29 @@ class SignalTriggerTests(RuntimeTestBase):
         self.assertEqual(len(self.invocations), 1)  # the handler ran ONCE
         self.assertEqual(len(await self.db.workspaces.chain_runs()), 1)
 
+    async def test_the_run_insert_is_itself_duplicate_guarded(self) -> None:
+        """Review wave round (2026-12-10): the existence pre-check is
+        the belt; the INSERT's WHERE NOT EXISTS is the braces — two
+        RACING deliveries of one signal cannot both start runs, and
+        terminal triggers (distinct events) never dedupe."""
+        chain_id = await self._chain(on={"signal": "grinder:claim_done"})
+        ok = await self.db.workspaces.insert_chain_run(
+            "run-1", chain_id, "alpha", "{}", triggered_by="signal:s1", dedupe=True
+        )
+        again = await self.db.workspaces.insert_chain_run(
+            "run-2", chain_id, "alpha", "{}", triggered_by="signal:s1", dedupe=True
+        )
+        self.assertTrue(ok)
+        self.assertFalse(again)  # the atomic guard lost the race
+        terminal = await self.db.workspaces.insert_chain_run(
+            "run-3", chain_id, "alpha", "{}", triggered_by="task:A:grinder"
+        )
+        also_terminal = await self.db.workspaces.insert_chain_run(
+            "run-4", chain_id, "alpha", "{}", triggered_by="task:A:grinder"
+        )
+        self.assertTrue(terminal)
+        self.assertTrue(also_terminal)
+
 
 class VisibleSkipTests(RuntimeTestBase):
     async def test_plugin_not_assigned_is_a_visible_skip(self) -> None:

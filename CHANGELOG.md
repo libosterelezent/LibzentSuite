@@ -528,6 +528,25 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The review wave's round over the bugfixes range (11 findings: 6 fixed,
+  1 test hardened, 4 refuted with evidence): the account connectivity
+  probe excludes the mid-stop window (the pinned stop order flips
+  ``stop_requested`` before the status lands STOPPED — a member whose
+  stop is landing passed the gate as connected for that window); a dead
+  recurrence tail re-arms only when the execution is truly gone — a
+  wait() that raised while the record is still live would otherwise let
+  the timer double-dispatch the schedule; the chain-run insert carries
+  its own ``WHERE NOT EXISTS`` duplicate guard (two RACING deliveries
+  of one signal cannot both start runs — the pre-check was the belt,
+  the insert is the braces; terminal triggers never dedupe); the
+  plugin-data conflict path closes its diagnostic read transaction
+  before raising out of the store lock; the UI client maps interrupted
+  response bodies and malformed JSON into ``ApiUnavailable`` (an OSError
+  arm subsumes the socket failures the narrower arms missed); and the
+  submit/stop zombie test's persistence double now refuses post-stop
+  transitions like the real writer — the test pins the honest contract
+  (the in-memory terminal landing is the fix's guarantee; the trail
+  write is best-effort once the writer closed).
 - The small-robustness sweep: the telemetry flusher's failure is
   retrieved and logged at the join (asyncio.wait never raises it — the
   old except around the wait was unreachable, and a failed flusher

@@ -729,7 +729,7 @@ class TaskScheduler:
             # re-arm keeps the recurrence alive; the done callback
             # re-retrieves the exception at the task boundary
             LOG.exception("schedule outcome tail failed for %s", live.schedule_id)
-            self._release_dead_tail(live)
+            self._release_dead_tail(live, execution_id)
             return
         finally:
             # the one-active rule: whatever happens to the tail — the
@@ -800,13 +800,33 @@ class TaskScheduler:
             asyncio.get_running_loop().create_task(_swallow(outcome_write, live.schedule_id))
         self._push(live)
 
-    def _release_dead_tail(self, live: _LiveSchedule) -> None:
+    def _release_dead_tail(self, live: _LiveSchedule, execution_id: str) -> None:
         """Re-arm a schedule whose outcome tail DIED (audit m2,
         2026-12-10): the slot is released by the caller's finally; the
         next slot advances at the interval so the recurrence continues
         instead of idling an ACTIVE schedule that holds no heap entry
-        and no tail — recurring nothing, forever, silently."""
+        and no tail — recurring nothing, forever, silently.
+
+        GUARDED on the execution itself (review wave round, 2026-12-10):
+        the real wait() raises only for records the runner no longer
+        holds (evicted = terminal); a wait that raised while the record
+        is still LIVE is a runner bug, and re-arming then would let the
+        timer dispatch a SECOND occurrence while the first runs — the
+        schedule stays idle instead of double-running the work."""
         if self._stopping or live.state is not TaskScheduleState.ACTIVE:
+            return
+        try:
+            state = self._runner.get_status(execution_id)
+        except Exception:
+            state = None  # unknown: evicted or never issued — gone
+        if state is not None and not state.is_terminal:
+            LOG.warning(
+                "schedule %s: outcome tail died while execution %s is still %s;"
+                " NOT re-arming (a double dispatch would run the work twice)",
+                live.schedule_id,
+                execution_id,
+                state.value,
+            )
             return
         live.next_run = self._clock() + live.recurrence.every_s
         self._push(live)

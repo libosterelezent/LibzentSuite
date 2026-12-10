@@ -2352,7 +2352,15 @@ class AccountManager:
         that is not connected must not dispatch) — read per dispatch,
         so it must never build a snapshot."""
         rt = self._accounts.get(name)
-        return rt is not None and rt.runtime.status == AccountStatus.RUNNING
+        # stop_requested excludes the mid-stop window too (review wave
+        # round, 2026-12-10): the pinned stop order flips the request
+        # flag BEFORE the status lands STOPPED, and a member whose stop
+        # is landing must not pass the gate as connected for that window
+        return (
+            rt is not None
+            and rt.runtime.status == AccountStatus.RUNNING
+            and not rt.runtime.stop_requested
+        )
 
     async def details(self, name: str) -> dict[str, Any]:
         """Account details page (spec §8) — EXACT shape:

@@ -579,15 +579,41 @@ class WorkspaceRepository(BaseRepository):
         definition_json: str,
         *,
         triggered_by: str = "",
-    ) -> None:
-        """Persist the IMMUTABLE snapshot at run creation (decision 14)."""
+        dedupe: bool = False,
+    ) -> bool:
+        """Persist the IMMUTABLE snapshot at run creation (decision 14).
+
+        With ``dedupe`` (the signal-trigger path), the insert itself
+        carries the duplicate guard — ``WHERE NOT EXISTS`` over the same
+        (chain_id, triggered_by) — so two RACING deliveries of one
+        signal cannot both start runs: the loser matches zero rows and
+        gets False (review wave round, 2026-12-10; the runtime's
+        existence pre-check is the belt, this is the braces). Terminal
+        triggers never dedupe: distinct events legitimately re-fire."""
         async with self._tx(f"insert chain run {run_id}") as conn:
-            await conn.execute(
+            sql = (
                 "INSERT INTO chain_runs (id, chain_id, workspace,"
                 " definition_json, status, triggered_by, created_at)"
-                " VALUES (?, ?, ?, ?, 'running', ?, ?)",
-                (run_id, chain_id, workspace, definition_json, triggered_by, time.time()),
+                # INSERT...SELECT (not VALUES): SQLite's conditional
+                # insert carries its WHERE only in the SELECT form
+                " SELECT ?, ?, ?, ?, 'running', ?, ?"
             )
+            params: list[Any] = [
+                run_id,
+                chain_id,
+                workspace,
+                definition_json,
+                triggered_by,
+                time.time(),
+            ]
+            if dedupe:
+                sql += (
+                    " WHERE NOT EXISTS (SELECT 1 FROM chain_runs"
+                    " WHERE chain_id = ? AND triggered_by = ?)"
+                )
+                params.extend([chain_id, triggered_by])
+            async with conn.execute(sql, tuple(params)) as cur:
+                return int(cur.rowcount or 0) > 0
 
     async def chain_run(self, run_id: str) -> dict[str, Any] | None:
         row = await self._fetch_one("SELECT * FROM chain_runs WHERE id = ?", (run_id,))

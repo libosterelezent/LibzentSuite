@@ -596,7 +596,18 @@ class SchedulingRobustnessTests(SchedulerTestCase):
 
         class ExplodingWaitRunner(TaskRunner):
             async def wait(self, execution_id: str, timeout: float | None = None) -> Any:
-                raise RuntimeError("wait exploded")
+                # the REALISTIC dead tail: wait fails AFTER the work
+                # completed — the real wait raises only for records the
+                # runner no longer holds (evicted, terminal)
+                deadline = asyncio.get_running_loop().time() + 2.0
+                while asyncio.get_running_loop().time() < deadline:
+                    try:
+                        if self.get_status(execution_id).is_terminal:
+                            break
+                    except KeyError:
+                        break
+                    await asyncio.sleep(0.001)
+                raise RuntimeError("wait exploded after completion")
 
         self.registry.register(_definition(callable=collect))
         self.runner = ExplodingWaitRunner(self.registry, self.bus)
@@ -608,6 +619,30 @@ class SchedulingRobustnessTests(SchedulerTestCase):
         # the slot released on every dead tail: recurrence continued
         self.assertGreaterEqual(len(calls), 2)
 
+    async def test_a_dead_tail_while_the_execution_is_live_never_re_arms(self) -> None:
+        """Review wave round (2026-12-10): a wait() that raised while
+        the execution still runs must NOT re-arm — the timer would
+        dispatch a second occurrence while the first runs. The schedule
+        stays idle; the runner bug is logged at the source."""
+        calls: list[int] = []
+
+        async def collect(ctx: TaskContext, payload: Any) -> Any:
+            calls.append(1)
+            return "done"
+
+        class LiveExplodingWaitRunner(TaskRunner):
+            async def wait(self, execution_id: str, timeout: float | None = None) -> Any:
+                raise RuntimeError("wait exploded while live")
+
+        self.registry.register(_definition(callable=collect))
+        self.runner = LiveExplodingWaitRunner(self.registry, self.bus)
+        submission = await self.runner.schedule(
+            "example_plugin", "collect_data", payload={}, recurrence=Recurrence(every_s=0.01)
+        )
+        self.assertTrue(submission.accepted)
+        await asyncio.sleep(0.15)
+        # ONE occurrence ran; the dead tail did not double-dispatch
+        self.assertEqual(len(calls), 1)
     async def test_stop_propagates_the_callers_cancellation(self) -> None:
         """m4: the old suppress(CancelledError) ate the CALLER's
         cancellation together with the inner timer's — a cancelled stop

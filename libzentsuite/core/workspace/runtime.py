@@ -211,7 +211,12 @@ class ChainRuntime:
                 int(row["id"]), triggered_by
             ):
                 continue
-            run_id = await self.start_run(row["workspace"], row["id"], triggered_by=triggered_by)
+            # dedupe rides the INSERT too (the atomic braces): the
+            # pre-check above is the cheap skip, the guard below is
+            # what makes two racing deliveries safe
+            run_id = await self.start_run(
+                row["workspace"], row["id"], triggered_by=triggered_by, dedupe=dedupe
+            )
             if run_id is not None:
                 started.append(run_id)
         return started
@@ -219,22 +224,25 @@ class ChainRuntime:
     # -------------------------------------------------------- execution
 
     async def start_run(
-        self, workspace: str, chain_id: int, *, triggered_by: str = ""
+        self, workspace: str, chain_id: int, *, triggered_by: str = "", dedupe: bool = False
     ) -> str | None:
         """Create a run over the IMMUTABLE snapshot, then execute it.
-        None when the chain is unknown or disabled."""
+        None when the chain is unknown or disabled — or when a racing
+        delivery already started the run (``dedupe``)."""
         row = await self._repo.chain(chain_id)
         if row is None or not row.get("enabled"):
             return None
         definition = self.parse_definition(json.loads(row["definition_json"]))
         run_id = self._new_id()
-        await self._repo.insert_chain_run(
+        if not await self._repo.insert_chain_run(
             run_id,
             chain_id,
             workspace,
             row["definition_json"],
             triggered_by=triggered_by,
-        )
+            dedupe=dedupe,
+        ):
+            return None  # the atomic guard lost the race: no second run
         await self._execute_run(run_id, workspace, definition)
         return run_id
 

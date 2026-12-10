@@ -84,6 +84,15 @@ class ApiClient:
             raise ApiUnavailable(f"core API unreachable: {exc.reason}") from exc
         except TimeoutError as exc:
             raise ApiUnavailable(f"core API timed out after {_API_TIMEOUT_S:.0f}s") from exc
+        except OSError as exc:
+            # socket-level failures the narrower arms miss (connection
+            # reset mid-read, refused before HTTP): URLError is an
+            # OSError too, so this arm subsumes it (review wave round,
+            # 2026-12-10 — an interrupted response body used to escape
+            # as a raw exception and kill the page builder)
+            raise ApiUnavailable(f"core API transport failed: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ApiUnavailable(f"core API returned malformed JSON: {exc}") from exc
 
     def get(self, path: str) -> Any:
         return self._request("GET", path)
