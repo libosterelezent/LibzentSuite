@@ -16,11 +16,12 @@ import json
 import logging
 from collections.abc import Callable
 from typing import Any
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 LOG = logging.getLogger("libzent.ui")
 
-__all__ = ["ApiClient", "build_app"]
+__all__ = ["ApiClient", "ApiUnavailable", "build_app"]
 
 #: page modules register into this registry (name -> callable building
 #: the flet controls); the shell iterates it for the sidebar
@@ -37,8 +38,27 @@ def page(name: str) -> Callable[[PageBuilder], PageBuilder]:
     return _register
 
 
+#: how long a UI request waits before declaring the core API
+#: unreachable: the page builders run on the UI thread, and an
+#: unbounded urlopen parks the whole window
+_API_TIMEOUT_S = 5.0
+
+
+class ApiUnavailable(RuntimeError):
+    """The core API is unreachable or answered with an error status.
+
+    Carries the one-line cause ("HTTP 401", "connection refused",
+    "timed out"); the pages render it as their error state — a page
+    builder must never die with a raw traceback (audit R2, 2026-12-10:
+    no timeout, no error handling before)."""
+
+
 class ApiClient:
-    """Thin REST client over the FastAPI core API."""
+    """Thin REST client over the FastAPI core API.
+
+    Every request is bounded by ``_API_TIMEOUT_S`` and every transport
+    failure raises :class:`ApiUnavailable` — a stalled or absent API
+    degrades the page; it never hangs the UI thread."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:8070", token: str = "") -> None:
         self._base = base_url.rstrip("/")
@@ -53,10 +73,17 @@ class ApiClient:
         request = Request(url, data=data, headers=headers, method=method)
         # Bandit B310: the base URL is the operator-configured local API
         # endpoint (never user-supplied HTML input).
-        with urlopen(request) as response:  # nosec B310
-            if response.status == 204:
-                return None
-            return json.loads(response.read())
+        try:
+            with urlopen(request, timeout=_API_TIMEOUT_S) as response:  # nosec B310
+                if response.status == 204:
+                    return None
+                return json.loads(response.read())
+        except HTTPError as exc:
+            raise ApiUnavailable(f"HTTP {exc.code}: {exc.reason}") from exc
+        except URLError as exc:
+            raise ApiUnavailable(f"core API unreachable: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise ApiUnavailable(f"core API timed out after {_API_TIMEOUT_S:.0f}s") from exc
 
     def get(self, path: str) -> Any:
         return self._request("GET", path)
@@ -122,6 +149,22 @@ def build_app(client: ApiClient) -> Callable[[Any], None]:
 # ------------------------------------------------------------------ pages
 
 
+def _error_state(title: str, exc: ApiUnavailable) -> Any:
+    """One page's error state: the API's failure rendered, never a dead
+    page builder (AGENTS.md §6: every component defines its error
+    state)."""
+    import flet as ft
+
+    return ft.Column(
+        [
+            ft.Text(title, size=24, weight=ft.FontWeight.BOLD),
+            ft.Text(f"unavailable: {exc}", color=ft.Colors.ERROR),
+            ft.Text("the core API may be down — retry from the sidebar", size=12),
+        ],
+        spacing=12,
+    )
+
+
 def _register_default_pages() -> None:
     """Register the built-in pages (imported lazily — flet at runtime)."""
 
@@ -129,14 +172,25 @@ def _register_default_pages() -> None:
     def _status_page(page: Any, client: ApiClient) -> Any:
         import flet as ft
 
-        data = client.get("/api/status") or {}
+        try:
+            data = client.get("/api/status") or {}
+        except ApiUnavailable as exc:
+            return _error_state("System", exc)
 
+        # the REAL payload contract (ControlAPI.status): the accounts
+        # are a LIST, the suite health rides the overseer line, and no
+        # 'status'/'plugins' keys ever existed — the old page rendered
+        # the test stub's shape (audit R3, 2026-12-10)
+        overseer = data.get("overseer") or {}
+        accounts = data.get("accounts") or []
+        warnings = data.get("warnings") or []
         return ft.Column(
             [
                 ft.Text("System", size=24, weight=ft.FontWeight.BOLD),
-                ft.Text(f"Status: {data.get('status', 'unknown')}"),
-                ft.Text(f"Accounts: {data.get('accounts', 0)}"),
-                ft.Text(f"Plugins: {data.get('plugins', 0)}"),
+                ft.Text(f"Health: {overseer.get('health', 'unknown')}"),
+                ft.Text(f"Accounts: {len(accounts)}"),
+                ft.Text(f"Open incidents: {overseer.get('incidents_open', 0)}"),
+                ft.Text(f"Warnings: {len(warnings)}"),
                 ft.Text(f"Uptime: {data.get('uptime_s', 0):.0f}s"),
                 ft.ElevatedButton(
                     "Emergency Stop",
@@ -151,7 +205,10 @@ def _register_default_pages() -> None:
     def _accounts_page(page: Any, client: ApiClient) -> Any:
         import flet as ft
 
-        accounts = client.get("/api/accounts") or []
+        try:
+            accounts = client.get("/api/accounts") or []
+        except ApiUnavailable as exc:
+            return _error_state("Accounts", exc)
         rows = [
             ft.DataRow(
                 cells=[
@@ -183,7 +240,10 @@ def _register_default_pages() -> None:
     def _workspaces_page(page: Any, client: ApiClient) -> Any:
         import flet as ft
 
-        workspaces = client.get("/api/workspaces") or []
+        try:
+            workspaces = client.get("/api/workspaces") or []
+        except ApiUnavailable as exc:
+            return _error_state("Workspaces", exc)
         rows = [
             ft.DataRow(
                 cells=[
@@ -215,7 +275,10 @@ def _register_default_pages() -> None:
     def _logs_page(page: Any, client: ApiClient) -> Any:
         import flet as ft
 
-        logs = client.get("/api/logs?limit=50") or []
+        try:
+            logs = client.get("/api/logs?limit=50") or []
+        except ApiUnavailable as exc:
+            return _error_state("Logs", exc)
         return ft.Column(
             [
                 ft.Text("Logs", size=24, weight=ft.FontWeight.BOLD),

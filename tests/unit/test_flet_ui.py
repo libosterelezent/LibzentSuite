@@ -7,7 +7,7 @@ import unittest
 from typing import Any
 from unittest import mock
 
-from libzentsuite.interfaces.ui import PAGES, ApiClient, page
+from libzentsuite.interfaces.ui import PAGES, ApiClient, ApiUnavailable, page
 
 
 class ApiClientTests(unittest.TestCase):
@@ -31,6 +31,41 @@ class ApiClientTests(unittest.TestCase):
             self.assertEqual(request.method, "POST")
             self.assertEqual(request.full_url, "http://x/api/accounts")
             self.assertEqual(request.get_header("X-api-token"), "t")
+
+    def test_a_non_2xx_maps_to_api_unavailable(self) -> None:
+        """R2 (audit 2026-12-10): a non-2xx used to kill the page
+        builder with a raw traceback."""
+        from urllib.error import HTTPError
+
+        client = ApiClient(base_url="http://x")
+        with mock.patch("libzentsuite.interfaces.ui.urlopen") as mock_open:
+            mock_open.side_effect = HTTPError(
+                "http://x/api/status", 401, "invalid token", None, None  # type: ignore[arg-type]
+            )
+            with self.assertRaises(ApiUnavailable) as ctx:
+                client.get("/api/status")
+        self.assertIn("HTTP 401", str(ctx.exception))
+
+    def test_a_connection_failure_maps_to_api_unavailable(self) -> None:
+        from urllib.error import URLError
+
+        client = ApiClient(base_url="http://x")
+        with mock.patch("libzentsuite.interfaces.ui.urlopen") as mock_open:
+            mock_open.side_effect = URLError("connection refused")
+            with self.assertRaises(ApiUnavailable) as ctx:
+                client.get("/api/status")
+        self.assertIn("unreachable", str(ctx.exception))
+
+    def test_every_request_is_bounded_by_a_timeout(self) -> None:
+        """The UI thread must never park on an unbounded urlopen — the
+        page builders run synchronously on it."""
+        client = ApiClient(base_url="http://x")
+        with mock.patch("libzentsuite.interfaces.ui.urlopen") as mock_open:
+            mock_open.return_value.__enter__.return_value = mock.MagicMock(
+                status=200, read=lambda: b"{}"
+            )
+            client.get("/api/status")
+        self.assertEqual(mock_open.call_args[1].get("timeout"), 5.0)
 
 
 class PageRegistryTests(unittest.TestCase):

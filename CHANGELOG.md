@@ -528,6 +528,16 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The Flet UI's client and status page meet their contracts: the
+  ApiClient had no timeout and no error handling — a stalled core API
+  hung the UI thread's page builder forever, and any non-2xx killed it
+  with a raw traceback. Every request is bounded (5s) now and every
+  transport failure raises ``ApiUnavailable``, which each page renders
+  as its error state. And the status page was built against the TEST
+  STUB's payload shape (``status``/``plugins`` keys that never existed,
+  ``accounts`` rendered as the raw list repr) — it renders the real
+  ``ControlAPI.status()`` contract now: suite health and open incidents
+  from the overseer line, the account count, warnings, and uptime.
 - The recurrence engine's failure paths (task-runtime concurrency audit):
   an unguarded bus publish raised through the timer task — killing
   recurrence for EVERY schedule until some later event respawned the
