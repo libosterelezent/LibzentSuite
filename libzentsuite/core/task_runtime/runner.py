@@ -875,7 +875,21 @@ class TaskRunner:
         self._stop_task = asyncio.get_running_loop().create_task(
             self._teardown(timeout), name="task-runner-stop"
         )
-        await asyncio.shield(self._stop_task)
+        # the fault gate (audit m1, 2026-12-10): a teardown that FAILED
+        # left _stop_task holding the stale exception — every later
+        # stop() joined it and re-RAISED it, and submissions rejected
+        # forever: a runner wedged half-torn-down with no recovery. A
+        # failed teardown now clears the latch (a retry stop() runs a
+        # fresh one, like TaskScheduler's own fault gate); the failure
+        # still surfaces once, at the caller that drove it.
+        stop_task = self._stop_task
+
+        def _latch_failure(task: asyncio.Task[None]) -> None:
+            if task.exception() is not None and self._stop_task is task:
+                self._stop_task = None  # retryable: a fresh stop() re-runs
+
+        stop_task.add_done_callback(_latch_failure)
+        await asyncio.shield(stop_task)
 
     # ------------------------------------------------------------- internals
 

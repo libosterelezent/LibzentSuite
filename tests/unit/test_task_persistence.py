@@ -355,6 +355,36 @@ class StartTests(_WriterCase):
         workers = [t for t in asyncio.all_tasks() if t.get_name() == "task-execution-persist"]
         self.assertEqual(len(workers), 1)
 
+    async def test_wait_recovered_respawns_a_dead_drain_worker(self) -> None:
+        """m7 (audit 2026-12-10): an overflowed latch whose drain worker
+        died left every later enqueue refusing BEFORE its own ensure —
+        nothing respawned the drain, the latch was unreachable, and the
+        runner's dispatch parked on wait_recovered forever."""
+        writer, gate = self.make_gated(max_queued=1)
+        self.assertTrue(writer.enqueue_nowait(ExecutionPersistenceCommand("e1", "e1", "running")))
+        await gate.wait_calls(1)  # the worker popped e1 and parks in the gate
+        self.assertTrue(
+            writer.enqueue_nowait(ExecutionPersistenceCommand("e2", "e2", "succeeded"))
+        )
+        # the queue (max 1) is full: the next command trips the latch
+        self.assertFalse(
+            writer.enqueue_nowait(ExecutionPersistenceCommand("e3", "e3", "failed"))
+        )
+        self.assertFalse(writer.healthy)
+        # the worker dies externally (a cancellation the writer cannot see)
+        worker = writer._worker
+        assert worker is not None
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+        # the fix: the recovery wake ENSURES a fresh drain — it pops
+        # e2, the gate lets it through, and the hysteresis clears
+        gate.release(2)
+        await asyncio.wait_for(writer.wait_recovered(), timeout=5.0)
+        self.assertTrue(writer.healthy)
+
 
 if __name__ == "__main__":
     unittest.main()

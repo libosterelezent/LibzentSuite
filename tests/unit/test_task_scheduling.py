@@ -674,5 +674,60 @@ class SchedulingRobustnessTests(SchedulerTestCase):
             await timer
 
 
+class ScheduleRecoveryRobustnessTests(DurableScheduleTests):
+    """m5 + m11 (audit 2026-12-10): an operator transition racing the
+    durable create, and the malformed recovery row."""
+
+    async def test_an_operator_cancel_racing_the_create_stays_durable(self) -> None:
+        """m5: the cancel's fire-and-forget transition fired BEFORE the
+        row existed (swallowed) — the create then committed 'active',
+        and a restart resurrected a cancelled schedule as ACTIVE."""
+        repo = FakeScheduleRepository()
+        in_create = asyncio.Event()
+        release = asyncio.Event()
+        original_create = repo.create
+
+        async def slow_create(entry: dict[str, Any]) -> None:
+            in_create.set()
+            await release.wait()
+            await original_create(entry)
+
+        repo.create = slow_create  # type: ignore[method-assign]
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        schedule_task = asyncio.get_running_loop().create_task(
+            runner.schedule(
+                "example_plugin",
+                "collect_data",
+                payload={},
+                recurrence=Recurrence(every_s=60.0),
+                schedule_id="raced-1",
+            )
+        )
+        await in_create.wait()
+        # the operator cancels WHILE the create is in flight
+        result = runner._scheduler.cancel_schedule("raced-1")
+        self.assertTrue(result.accepted)
+        release.set()
+        submission = await schedule_task
+        self.assertTrue(submission.accepted)
+        # the durable row agrees with the live cancel — a restart will
+        # not resurrect this schedule as ACTIVE
+        self.assertEqual(repo.entries[0]["state"], "cancelled")
+
+    async def test_a_malformed_recovery_row_is_skipped_not_fatal(self) -> None:
+        """m11: one bad row used to raise out of start() — taking the
+        runner's start() and the whole boot down with it."""
+        repo = FakeScheduleRepository()
+        good = _row("good-1", "active")
+        bad = _row("bad-1", "not-a-state")  # TaskScheduleState() raises
+        repo.entries.extend([good, bad])
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        await runner.start()  # must not raise
+        self.assertIsNotNone(runner.get_schedule("good-1"))
+        self.assertIsNone(runner.get_schedule("bad-1"))
+
+
 if __name__ == "__main__":
     unittest.main()

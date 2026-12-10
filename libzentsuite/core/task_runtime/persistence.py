@@ -299,7 +299,14 @@ class TaskExecutionWriter:
     async def wait_recovered(self) -> None:
         """The recovery wake (10.3): parks until the hysteresis latch
         clears — the dispatch worker's pause, event-driven, never a
-        poll. Returns immediately when healthy."""
+        poll. Returns immediately when healthy.
+
+        The drain worker is ENSURED here (audit m7, 2026-12-10): an
+        overflowed latch whose worker died left every later
+        enqueue_nowait refusing BEFORE its own _ensure_worker — nothing
+        respawned the drain, _recover_latch was unreachable, and the
+        runner's dispatch worker parked on THIS wake forever, silently."""
+        self._ensure_worker()  # self-guards once closed
         await self._recovered.wait()
 
     async def start(self) -> None:

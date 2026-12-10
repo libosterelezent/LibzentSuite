@@ -528,6 +528,23 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The Task Runtime's robustness second round (concurrency audit):
+  a FAILED ``stop()`` was permanently wedged — the stop latch held the
+  stale exception, every later stop() re-joined and re-raised it, and
+  submissions rejected forever; the latch now clears on failure (a
+  retry stop() runs a fresh teardown, TaskScheduler's own fault-gate
+  semantics). An operator cancel/pause racing the durable schedule
+  create diverged memory from the row (the transition fired before the
+  row existed and was swallowed; the create then committed the
+  pre-await state, and a restart resurrected a cancelled schedule as
+  ACTIVE) — a post-create repair lands the live state on the row, and
+  the revision counter resyncs. One malformed recovery row killed the
+  whole schedule recovery — and with it the runner's start() and the
+  boot — rows are skipped loudly now, the rest recover. And an
+  overflowed persistence latch with a dead drain worker parked
+  ``wait_recovered()`` forever (every enqueue refused before its own
+  worker-ensure; nothing respawned the drain) — the recovery wake
+  ensures the drain itself.
 - The review wave's round over the bugfixes range (11 findings: 6 fixed,
   1 test hardened, 4 refuted with evidence): the account connectivity
   probe excludes the mid-stop window (the pinned stop order flips

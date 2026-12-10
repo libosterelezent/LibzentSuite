@@ -1693,5 +1693,40 @@ class TaskServicesWiringTests(unittest.IsolatedAsyncioTestCase):
                 runner.get_status(evicted)
 
 
+class StopFaultGateTests(RunnerTestCase):
+    """m1 (audit 2026-12-10): a teardown that failed left the stop latch
+    holding the stale exception — every later stop() re-joined it and
+    re-raised it, and submissions rejected forever: a runner wedged
+    half-torn-down with no recovery."""
+
+    async def test_a_failed_stop_is_retryable_not_wedged(self) -> None:
+        runner = self.make_runner(_definition())
+        calls: list[int] = []
+
+        class FlakyScheduler:
+            """Explodes on the first two stop attempts; heals on the
+            third so the harness's own cleanup runs a clean teardown."""
+
+            def schedule_counts(self) -> tuple[int, int]:
+                return (0, 0)
+
+            async def stop(self, timeout: float) -> None:
+                calls.append(1)
+                if len(calls) < 3:
+                    raise RuntimeError("teardown exploded")
+
+        runner._scheduler = FlakyScheduler()  # type: ignore[assignment]
+        with self.assertRaises(RuntimeError):
+            await runner.stop(timeout=1.0)
+        with self.assertRaises(RuntimeError):
+            await runner.stop(timeout=1.0)
+        # TWO teardowns RAN (a fresh one per retry), not one stale
+        # exception re-raised forever from a single dead task
+        self.assertEqual(len(calls), 2)
+        # the retry heals: a clean teardown completes the stop
+        await runner.stop(timeout=1.0)
+        self.assertEqual(len(calls), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

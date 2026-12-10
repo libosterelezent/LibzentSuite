@@ -337,6 +337,33 @@ class TaskScheduler:
                     next_run_at=None,
                     rejection_reason=f"the schedule could not be persisted: {exc}",
                 )
+            # m5 (audit 2026-12-10): an operator cancel/pause that raced
+            # this await mutated the live state and fired its
+            # fire-and-forget transition BEFORE the row existed (that
+            # write found nothing, swallowed) — the create then
+            # committed the PRE-await snapshot, and a restart
+            # resurrected a cancelled schedule as ACTIVE. The repair:
+            # an AWAITED write lands the live state on the row at the
+            # revision it was created with, and the live counter
+            # resyncs to the row (the raced transitions counted against
+            # a row that never saw them).
+            if live.state.value != entry["state"]:
+                try:
+                    row = await self._repository.get(final_id)
+                    row_revision = int(row.get("revision", 1)) if row is not None else 1
+                    await self._repository.transition_state(
+                        final_id,
+                        live.state.value,
+                        reason="operator transition raced the create",
+                        revision=row_revision,
+                    )
+                    live.revision = row_revision + 1
+                except Exception:
+                    LOG.exception(
+                        "post-create state repair failed for %s — the row"
+                        " may resurrect on restart; reconcile it",
+                        live.schedule_id,
+                    )
         self._publish(TaskScheduleCreated, live)
         self._push(live)  # may complete instantly: a past window ends it
         self._ensure_timer()
@@ -478,7 +505,19 @@ class TaskScheduler:
         self._started = True
         if self._repository is not None:
             for row in await self._repository.list_schedules(limit=10_000):
-                live = _live_from_row(row)
+                try:
+                    live = _live_from_row(row)
+                except Exception:
+                    # m11 (audit 2026-12-10): one malformed row (a bad
+                    # state string, an unexpected field, a bad stamp) must
+                    # never take the whole recovery — and with it the
+                    # runner's start() and the boot — down. Skip the row
+                    # loudly; the rest recover.
+                    LOG.exception(
+                        "schedule recovery skipped a malformed row: %r",
+                        {k: row.get(k) for k in ("schedule_id", "plugin_id", "state")},
+                    )
+                    continue
                 if live.schedule_id in self._schedules:
                     continue  # already live (a schedule() call preceded start)
                 if live.state is TaskScheduleState.ACTIVE:
