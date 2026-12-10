@@ -179,6 +179,13 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- The dependency refresh (issue #45's weekly probe): cryptography
+  50.0.2 → 51.0.1 (the credential-encryption library's major bump —
+  the key-handling, rotation, and decrypt battery re-verified green),
+  protobuf 7.37.0, uvicorn 0.56.0, schemathesis 4.35.3, platformdirs,
+  python-discovery, virtualenv, and the lock's resolution-marker
+  metadata. Lock and requirements.txt regenerated together (the
+  export is derived, never hand-edited).
 - The Discord fork dependency is pinned: the pyproject declaration
   carried the fork's moving default branch while the lock resolved
   one commit — the declaration now pins the locked SHA (a8873b510ad1),
