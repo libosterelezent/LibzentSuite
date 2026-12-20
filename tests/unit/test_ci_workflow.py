@@ -4,9 +4,11 @@ The CI workflow's contracts that nothing online enforces.
 ``.github/workflows/tests.yml`` is read as data. What is pinned here:
 
 * the check names. master's ruleset requires BOTH legs BY NAME
-  (``Tests (3.13, windows)`` and ``Tests (3.13, linux)`` since
-  2026-12-20): a renamed leg never reports, and every pull request to
-  master then waits on a check that does not exist.
+  (``Windows / Tests (Py-3.13)`` and ``Linux / Tests (Py-3.13)`` since
+  the 2026-12-20 rename — each name carried LITERALLY as its leg's
+  matrix ``job_name``): a renamed leg never reports, and every pull
+  request to master then waits on a check that does not exist. The
+  ruleset moved in lockstep with the rename; no open PR was stranded.
 * each required leg runs on the platform its name claims, under bash;
   the suite is green on both (the owner's platform and the Linux proof).
 * the sdist + wheel build rides INSIDE each leg — the standalone build
@@ -47,16 +49,16 @@ CI_PYTHON = "3.13"
 #: failures blocking merges). Re-verify against the live one with
 #: ``LZ_CHECK_RULESET=1`` whenever either side changes.
 RULESET_CONTEXTS = (
-    f"Tests ({CI_PYTHON}, linux)",
-    f"Tests ({CI_PYTHON}, windows)",
+    f"Linux / Tests (Py-{CI_PYTHON})",
+    f"Windows / Tests (Py-{CI_PYTHON})",
     "Lint",
 )
 
 #: The subset of the mirror that must be a LEG of the test matrix (the
 #: ``Lint`` context is the lint workflow's own check, verified there).
 MATRIX_REQUIRED = (
-    f"Tests ({CI_PYTHON}, linux)",
-    f"Tests ({CI_PYTHON}, windows)",
+    f"Linux / Tests (Py-{CI_PYTHON})",
+    f"Windows / Tests (Py-{CI_PYTHON})",
 )
 
 #: ``python3`` as a whole shell word: not part of a path, a version,
@@ -120,7 +122,7 @@ def _load_job() -> tuple[dict[str, Any], list[dict[str, Any]]]:
 
 def _leg_name(job: dict[str, Any], leg: dict[str, Any]) -> str:
     out: str = job["name"]
-    for key in ("python-version", "platform"):
+    for key in leg:  # every matrix key the job name may consume
         out = out.replace("${{ matrix." + key + " }}", str(leg[key]))
     return out
 
@@ -159,15 +161,18 @@ class TestWorkflowMatrix(unittest.TestCase):
         )
 
     def test_each_required_leg_runs_on_its_named_platform(self) -> None:
-        # each ruleset-required leg proves ITS platform: windows-* for
-        # the windows leg, ubuntu-* for the linux one. The suite is green
-        # on both platforms, and the ruleset waits on both (2026-12-20)
+        # each ruleset-required leg proves ITS platform, which rides the
+        # job name's leading word ("Windows / Tests ..." / "Linux / Tests
+        # ..."): windows-* for one, ubuntu-* for the other. The suite is
+        # green on both platforms, and the ruleset waits on both
+        # (2026-12-20)
         expected = {"windows": "windows-", "linux": "ubuntu-"}
         for leg, name in zip(self.legs, self.names):
             if name in MATRIX_REQUIRED:
+                platform = name.split(" / ")[0].lower()
                 self.assertTrue(
-                    leg["os"].startswith(expected[leg["platform"]]),
-                    f"{name!r} must run on {expected[leg['platform']]}*, saw {leg['os']!r}",
+                    leg["os"].startswith(expected[platform]),
+                    f"{name!r} must run on {expected[platform]}*, saw {leg['os']!r}",
                 )
 
     def test_the_lint_gate_is_part_of_the_mirror(self) -> None:
