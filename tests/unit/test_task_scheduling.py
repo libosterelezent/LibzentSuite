@@ -794,6 +794,9 @@ class ScheduleRecoveryRobustnessTests(DurableScheduleTests):
         release.set()
         submission = await schedule_task
         self.assertTrue(submission.accepted)
+        # the response carries the instance's REAL state: the cancel
+        # raced the create, so this schedule was never live
+        self.assertIs(submission.state, TaskScheduleState.CANCELLED)
         # the durable row agrees with the live cancel — a restart will
         # not resurrect this schedule as ACTIVE
         self.assertEqual(repo.entries[0]["state"], "cancelled")
@@ -811,38 +814,57 @@ class ScheduleRecoveryRobustnessTests(DurableScheduleTests):
         self.assertIsNotNone(runner.get_schedule("good-1"))
         self.assertIsNone(runner.get_schedule("bad-1"))
 
-    async def test_a_replacement_owning_the_id_is_never_cancelled_by_the_repair(
+    async def test_a_replaced_instance_neither_writes_nor_dispatches_its_successor(
         self,
     ) -> None:
-        """Review round (2026-12-20): a terminal schedule can be re-created
+        """PR #48 review (2026-12-20): a terminal schedule can be re-created
         under the same id, and its INSERT OR REPLACE resets the row's
         revision. The original's repair, parked on its read, must not
-        write its CANCELLED state onto the replacement's row."""
+        write its CANCELLED state onto the replacement's row — and the
+        original must not enter the heap afterwards: _pop_due resolves an
+        entry to whoever owns the id, so its earlier due time would
+        dispatch the replacement before the replacement's own start."""
         repo = _RevisionedRows()
         repo.create_gate.clear()  # the original's create parks
         repo.read_gate.clear()  # the original's repair read parks
         runner = self.make_repo_runner(repo)
         self.registry.register(_definition())
-        spec = {
+        original_spec = {
             "payload": {},
-            "recurrence": Recurrence(every_s=60.0, starts_at=_utc_after(60)),
+            "recurrence": Recurrence(every_s=60.0),
+            "schedule_id": "twice",
+        }
+        later = _utc_after(3600)
+        replacement_spec = {
+            "payload": {},
+            "recurrence": Recurrence(every_s=60.0, starts_at=later),
             "schedule_id": "twice",
         }
         original = asyncio.get_running_loop().create_task(
-            runner.schedule("example_plugin", "collect_data", **spec)
+            runner.schedule("example_plugin", "collect_data", **original_spec)
         )
         await repo.first_create_started.wait()
         result = runner._scheduler.cancel_schedule("twice")
         self.assertTrue(result.accepted)  # lost: no row exists yet
         repo.create_gate.set()  # the original's row lands: active
         await repo.first_read_started.wait()  # the repair is parked on its read
-        replacement = await runner.schedule("example_plugin", "collect_data", **spec)
+        replacement = await runner.schedule("example_plugin", "collect_data", **replacement_spec)
         self.assertTrue(replacement.accepted)  # it claims the id and replaces the row
         repo.read_gate.set()  # the repair's read returns the REPLACEMENT's row
-        self.assertTrue((await original).accepted)
+        superseded = await original
+        self.assertTrue(superseded.accepted)
+        self.assertIs(superseded.state, TaskScheduleState.CANCELLED)  # its own truth
+        self.assertIsNone(superseded.next_run_at)
         row = repo.rows["twice"]
         self.assertEqual((row["state"], row["revision"]), ("active", 1))
-        self.assertIs(runner.get_schedule("twice").state, TaskScheduleState.ACTIVE)
+        for _ in range(20):  # the timer gets every chance to pop a stale entry
+            await asyncio.sleep(0)
+        live = runner._scheduler._schedules["twice"]
+        self.assertIs(live.state, TaskScheduleState.ACTIVE)
+        self.assertEqual(live.occurrence_count, 0)  # not before its own start
+        self.assertIsNone(live.execution_id)
+        entries = [entry for entry in runner._scheduler._heap if entry[2] == "twice"]
+        self.assertEqual([entry[0] for entry in entries], [later.timestamp()])
 
     async def test_a_resume_racing_the_repair_is_not_lost(self) -> None:
         """Review round (2026-12-20): when the raced pause's write lands

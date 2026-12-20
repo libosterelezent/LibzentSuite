@@ -352,13 +352,30 @@ class TaskScheduler:
             # interleavings (the review round, 2026-12-20).
             if live.state.value != entry["state"]:
                 await self._repair_raced_create(self._repository, final_id, live)
+        # the create awaited: the id may no longer be this instance's. A
+        # terminal schedule is re-created under the same id, and a
+        # replaced instance is history — it must not publish, enter the
+        # heap (its earlier due time would dispatch the replacement
+        # before the replacement's own start, because _pop_due resolves
+        # an entry to whoever owns the id now), or answer as live (PR
+        # #48 review, 2026-12-20).
+        if self._schedules.get(final_id) is not live:
+            return ScheduleSubmission(
+                accepted=True,
+                schedule_id=final_id,
+                state=live.state,
+                next_run_at=None,
+            )
         self._publish(TaskScheduleCreated, live)
-        self._push(live)  # may complete instantly: a past window ends it
+        if live.state is TaskScheduleState.ACTIVE:
+            self._push(live)  # may complete instantly: a past window ends it
         self._ensure_timer()
         return ScheduleSubmission(
             accepted=True,
             schedule_id=final_id,
-            state=TaskScheduleState.ACTIVE,
+            # the instance's real state: an operator transition that
+            # raced the create already moved it (cancel, pause)
+            state=live.state,
             next_run_at=_dt_from_ts(start),
         )
 

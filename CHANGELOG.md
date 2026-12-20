@@ -528,6 +528,14 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- A schedule replaced under its own id no longer reaches the heap: a
+  terminal schedule can be re-created under the same id, and the
+  cancelled original's ``schedule()`` call, resuming after its create
+  awaited, still published and entered the heap at its own earlier due
+  time, which dispatched the replacement before the replacement's
+  start. The continuation now belongs to whoever still owns the id, and
+  a submission answered after an operator transition reports the
+  schedule's real state instead of ACTIVE (PR #48 review).
 - The local gate explains itself: ``scripts/preflight.sh`` exited 1
   without a word whenever pyright reported errors (``set -e`` met
   pyright's exit status on a ``pipefail`` pipeline), discarded the
