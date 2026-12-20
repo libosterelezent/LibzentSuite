@@ -323,9 +323,12 @@ class MigrationV10Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_migration_is_idempotent_and_restart_safe(self) -> None:
         applied = await self._migrate()
-        self.assertEqual(
-            applied, 12
-        )  # v10..v21: fold, drops, profiles, cooldown profile, pointer, legacy fold, preset defs, primary-bot retirement, overseer, task runtime, trail index rebuild, task schedules
+        # v10..v22: fold, drops, profiles, cooldown profile, pointer,
+        # legacy fold, preset defs, primary-bot retirement, overseer, task
+        # runtime, trail index rebuild, task schedules, chain-run trigger
+        # index. Pinned on purpose: a new migration updates this AND the
+        # v4 pin in test_legacy_migration.py
+        self.assertEqual(applied, 13)
         again = await self._migrate()  # re-run: nothing new applies
         self.assertEqual(again, 0)
 

@@ -185,6 +185,12 @@ nothing can ship until that hold is lifted; see
   fails fast before the suite, and the master ruleset requires both
   legs' checks by name — ``Tests (3.13, windows)`` and ``Tests (3.13,
   linux)`` — alongside ``Lint``.
+- Schema head is v22: a non-unique index on
+  ``chain_runs(chain_id, triggered_by)``. A matched signal consults
+  that pair twice (the redelivery pre-check and the guarded INSERT), and
+  ``chain_runs`` only grows; without the index both were full scans
+  (PR #48 review). The integration contract's stated head, which still
+  read v16, is corrected.
 - The dependency refresh (issue #45's weekly probe): cryptography
   50.0.2 → 51.0.1 (the credential-encryption library's major bump —
   the key-handling, rotation, and decrypt battery re-verified green),
@@ -541,6 +547,250 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- A retried message task is no longer dropped from the outbound audit
+  trail when only its last attempt failed before the wire. The scheduler
+  classified "never sent" from the terminal exception alone, so a retry
+  that failed in the sender's pre-flight (for example after the account
+  was removed) erased the record of an earlier attempt whose
+  ``ConnectionError`` left it unknown whether Discord received the
+  message. The classification now applies to a task's first attempt
+  only; after a retry the task stays audited (PR #48 review).
+- A message task that targets an unknown account no longer leaves a
+  phantom row in the outbound audit trail. The scheduler classifies a
+  failure as never-sent by exact class name, and the sender's raise had
+  become ``AccountNotFound`` (a subclass of the listed ``AccountError``)
+  earlier in this release, so it fell out of that set: a row was written
+  for a message that never left, and the pacing checks read its
+  timestamp as a real send (PR #48 review).
+- The Flet status page no longer shows an unmeasured incident count as
+  zero: with monitoring unwired ``ControlAPI.status()`` carries
+  ``"overseer": null``, and the page read "Open incidents: 0". Health
+  and incident count read ``unknown`` there now, while an explicitly
+  reported zero stays 0; the lines come from a plain function the tests
+  can run without flet (PR #48 review).
+- On the REST surface, 404 now means the account is missing: every
+  ``AccountError`` used to answer 404, including invalid names,
+  duplicates, and invalid states such as starting an account that is
+  already running. "No such account" raises ``AccountNotFound`` (a new
+  subclass) and keeps 404; the other account errors answer 409 (PR #48
+  review).
+- An interrupted plugin-data write rolls back before releasing the store
+  lock: a write cancelled mid-statement used to leave SQLite's write
+  transaction open when the task lock went free, so the writer lock
+  blocked every other connection to the file until a later operation
+  happened to commit, and that commit would also have landed whatever the
+  interrupted statement left behind. Every write now rolls back on any
+  exit that is not a commit, cancellation included (PR #48 review).
+- A schedule replaced under its own id no longer reaches the heap: a
+  terminal schedule can be re-created under the same id, and the
+  cancelled original's ``schedule()`` call, resuming after its create
+  awaited, still published and entered the heap at its own earlier due
+  time, which dispatched the replacement before the replacement's
+  start. The continuation now belongs to whoever still owns the id, and
+  a submission answered after an operator transition reports the
+  schedule's real state instead of ACTIVE (PR #48 review).
+- The local gate explains itself: ``scripts/preflight.sh`` exited 1
+  without a word whenever pyright reported errors (``set -e`` met
+  pyright's exit status on a ``pipefail`` pipeline), discarded the
+  diagnostics, could never have passed against a non-zero baseline, and
+  did not read pyright's singular "1 error" as a count. It now prints
+  the count against the baseline and the failing lines, and a crashing
+  pyright is named with its exit status. Pinned by tests that run the
+  gate against a fake ``uv``.
+- The review round over the task-runtime robustness batch (2 findings,
+  both in the create-race repair): the repair no longer writes once a
+  replacement schedule has claimed the id (its ``INSERT OR REPLACE``
+  resets the row, and the original's CANCELLED state landed on the
+  replacement's row), and it stands down when an engine write has
+  already moved the row. It used to reserve the revision only after its
+  write returned, so a resume firing mid-write reused that revision and
+  was refused.
+- The Task Runtime's robustness second round (concurrency audit):
+  a FAILED ``stop()`` was permanently wedged — the stop latch held the
+  stale exception, every later stop() re-joined and re-raised it, and
+  submissions rejected forever; the latch now clears on failure (a
+  retry stop() runs a fresh teardown, TaskScheduler's own fault-gate
+  semantics). An operator cancel/pause racing the durable schedule
+  create diverged memory from the row (the transition fired before the
+  row existed and was swallowed; the create then committed the
+  pre-await state, and a restart resurrected a cancelled schedule as
+  ACTIVE) — a post-create repair lands the live state on the row, and
+  the revision counter resyncs. One malformed recovery row killed the
+  whole schedule recovery — and with it the runner's start() and the
+  boot — rows are skipped loudly now, the rest recover. And an
+  overflowed persistence latch with a dead drain worker parked
+  ``wait_recovered()`` forever (every enqueue refused before its own
+  worker-ensure; nothing respawned the drain) — the recovery wake
+  ensures the drain itself.
+- The review wave's round over the bugfixes range (11 findings: 6 fixed,
+  1 test hardened, 4 refuted with evidence): the account connectivity
+  probe excludes the mid-stop window (the pinned stop order flips
+  ``stop_requested`` before the status lands STOPPED — a member whose
+  stop is landing passed the gate as connected for that window); a dead
+  recurrence tail re-arms only when the execution is truly gone — a
+  wait() that raised while the record is still live would otherwise let
+  the timer double-dispatch the schedule; the chain-run insert carries
+  its own ``WHERE NOT EXISTS`` duplicate guard (two RACING deliveries
+  of one signal cannot both start runs — the pre-check was the belt,
+  the insert is the braces; terminal triggers never dedupe); the
+  plugin-data conflict path closes its diagnostic read transaction
+  before raising out of the store lock; the UI client maps interrupted
+  response bodies and malformed JSON into ``ApiUnavailable`` (an OSError
+  arm subsumes the socket failures the narrower arms missed); and the
+  submit/stop zombie test's persistence double now refuses post-stop
+  transitions like the real writer — the test pins the honest contract
+  (the in-memory terminal landing is the fix's guarantee; the trail
+  write is best-effort once the writer closed).
+- The small-robustness sweep: the telemetry flusher's failure is
+  retrieved and logged at the join (asyncio.wait never raises it — the
+  old except around the wait was unreachable, and a failed flusher
+  surfaced only as a GC-time warning); ``Overseer.status()`` degrades
+  its incidents field on a transient repo hiccup exactly like its
+  cheaper sibling ``health_line()`` instead of failing the whole
+  surface; the workspace leave path dropped a dead repository read
+  whose result fed a ``pass`` branch; ``cooldowns_list`` checks the
+  account row is a dict before the walrus read (a non-dict row would
+  have raised AttributeError on the whole status surface); and the
+  live-log closing banner got its missing closing parenthesis.
+- The Flet UI's client and status page meet their contracts: the
+  ApiClient had no timeout and no error handling — a stalled core API
+  hung the UI thread's page builder forever, and any non-2xx killed it
+  with a raw traceback. Every request is bounded (5s) now and every
+  transport failure raises ``ApiUnavailable``, which each page renders
+  as its error state. And the status page was built against the TEST
+  STUB's payload shape (``status``/``plugins`` keys that never existed,
+  ``accounts`` rendered as the raw list repr) — it renders the real
+  ``ControlAPI.status()`` contract now: suite health and open incidents
+  from the overseer line, the account count, warnings, and uptime.
+- The recurrence engine's failure paths (task-runtime concurrency audit):
+  an unguarded bus publish raised through the timer task — killing
+  recurrence for EVERY schedule until some later event respawned the
+  timer — the publish is guarded like the runner's own now ("a
+  publication failure must never strand a transition"). An outcome tail
+  whose runner.wait() raised wedged the schedule on its one-active slot
+  (no heap entry, no tail — recurring nothing, forever, in state
+  ACTIVE) and its exception surfaced only as a GC-time warning — the
+  slot releases in a finally, the tail failure is retrieved and logged
+  at the task boundary, and the schedule re-arms at its interval. And
+  ``stop()`` no longer swallows the CALLER's cancellation together with
+  the inner timer's — ``outer_cancel_pending`` attributes the source
+  (read-only) and a cancelled stop now propagates as cancelled instead
+  of completing normally.
+- The hot-path efficiency batch (I/O and allocation waste the audit
+  measured): single-row persistence batches now ride the same
+  one-transaction ``add_many`` (per-row ``add()`` paid
+  BEGIN+INSERT+prune+COMMIT each — with a sub-second drain interval the
+  steady state IS batches of exactly one); the rate engine's waiter
+  prune skips the list copy + heapify when no waiter died (it runs up
+  to three times per waiter iteration on the path every outbound send
+  traverses); the Discord adapter's message cache resolve stopped
+  materializing a ~1000-reference list per action and its per-message
+  ``discord.ext.commands`` import moved to once-per-connect; the
+  incidents repository's orphaned-transition sweep runs only when
+  retention actually removed rows (it was a ~15k-row NOT IN scan on
+  every insert at steady state); ``PersistQueue.put`` reports its own
+  drop (the telemetry recorder took ``stats()`` twice — two lock
+  acquisitions per record); and zero-subscriber audit records skip the
+  subscriber-list copy. ``_prune_newest`` returns its removed-row count
+  (the sweep's gate) and closes its cursor per the layer's own rule.
+- The simulation runner reaches production's terminal-trigger parity:
+  its chain-trigger handlers ran INLINE on the bus dispatcher with
+  nothing in teardown ever closing them — during the scheduler's drain
+  stop, completed tasks published terminal events whose triggers then
+  fired chain steps against a scheduler that had already stopped (the
+  exact hazard production's nursery exists to prevent: steps FAILED,
+  their signals acked lost). The runner now spawns terminal triggers
+  through the SAME ``TerminalTriggerNursery`` production uses (moved to
+  ``core/_asyncutil.py`` as the one shared owner of the discipline),
+  closes it FIRST in teardown — mirroring ``Framework.shutdown``'s own
+  first step — and adds the tail bus drain after the accounts stop (the
+  shutdown-narrative events contractually delivered).
+- Plugins see owner ids only: the raw ``.env``-holding ``Credentials``
+  object crossed the plugin boundary as ``services.credentials`` — a
+  plugin scoped to account A could read account B's legacy
+  ``DISCORD_TOKEN_<NAME>``, the dashboard token, and the full env
+  snapshot, while the contract advertised "fleet credentials (owner
+  ids)". Plugins now get a frozen ``PluginCredentialsView`` (owner
+  ids, nothing else); the module docstring's promised-but-never-built
+  view class exists at last.
+- The REST surface implements errors.py's documented contract ("both
+  interfaces render them as plain 'error: ...' lines / 400 responses"):
+  domain errors (unknown account, invalid usage, unknown plugin/task)
+  were opaque 500s with a server traceback — they map to honest 4xx
+  responses now (the CLI's render_error vocabulary as HTTP), while
+  internal failures keep their 500. With that, the profile surface's
+  validation closed: a mistyped ``schema_version`` no longer crashes
+  the create route's ``int()`` into a 500 before the facade sees it,
+  and the PATCH path's raw pass-through no longer stores a poisoned
+  row that broke every later read of the list (the repo's coercion
+  raised on the whole endpoint) — both die at the facade boundary as
+  ValueError, alongside mistyped description/settings, the
+  duplicate-create DatabaseError (now the client error it always
+  was), and the missing-profile update (ProfileError, not a bare
+  KeyError that surfaced as a 500).
+- The workspace dispatch guard reads live facts: both its
+  framework-safety and connectivity facts were hardcoded True (with two
+  comments claiming the opposite of each other), so policy checks 1 and
+  3 were reachable only from tests — a STOPPED workspace member passed
+  the gate and burned send retries and pacing budget against a policy
+  that believed it connected. The guard now takes a connectivity reader
+  (wired to the account manager's new cheap ``is_connected`` probe) and
+  the scheduler's halt state (a new public ``halted`` property over the
+  estop-sweep/faulted-stop/stopped barrier), wired in bootstrap after
+  the account manager exists per the setter's own late-binding contract.
+  A stopped member's sends now park at the gate with the honest reason
+  instead of failing at the send hook.
+- A redelivered signal no longer re-fires its chain: signal delivery is
+  at-least-once (a failed delivery counts an attempt and retries), and
+  ``ChainRuntime.on_signal``'s contract claimed redelivery was deduped by
+  the started run's existence — the code never implemented the check, so
+  every retry started a brand-new run and re-executed every step's paced
+  send. The fire path now probes for an existing run of the chain with
+  the same ``triggered_by`` and starts nothing on a redelivery; an
+  interrupted run is left for the reconciler's repair, never blindly
+  replayed.
+- The Task Runtime audit trio (concurrency audit): a submission whose
+  durable create awaited across ``stop()`` used to enqueue a QUEUED
+  zombie no teardown step ever touched — its ``wait()`` parked forever,
+  the record never evicted, and the scheduler's admission chain wedged
+  on it; it now lands CANCELLED (the trail row never reads "queued"
+  forever) and answers REJECTED, and an abandoned submission whose row
+  already committed lands CANCELLED too. The health snapshot's
+  oldest-queued/oldest-running ages kept the NEWEST record's age (the
+  comparisons were inverted), so a genuine dispatch stall with
+  continued submissions read young — the exact incident the Overseer's
+  dispatch-stall derivation exists to catch could never fire. And the
+  scheduler→runner wire seam fed the scheduler's lower-value-first
+  Priority scale into the runner's higher-value-first queue hint
+  untranslated, so a LOW send outranked every HIGH one in the dispatch
+  queue — the seam now translates, and the facade's urgency survives
+  the handover.
+- The workspace reconciler's first sweep runs on a fully-wired boot: it
+  used to fire before the plugin manager existed, the send hook was
+  wired, and the scheduler started — so a crash-recovered pending
+  signal was consumed by a chain execution whose invoker failed on an
+  unbound seam, the step recorded FAILED, and the signal was acked
+  delivered: the durable trigger permanently lost on the ordinary
+  recovery path. The sweep now runs after ``scheduler.start()`` — the
+  mirror of the shutdown order (which stops the reconciler before the
+  scheduler drains) — and a failed build rolls the reconciler back
+  before the services its passes drive. A two-life integration test
+  (boot, crash, recover over the same durable state) pins the fix and
+  fails on the old order with the exact unbound-variable error.
+- The plugin-data store inherits the main database's full discipline: its
+  ``put`` version guard is atomic IN the SQL (the read-then-write window
+  that let two concurrent writers both pass the check and double-bump —
+  silently clobbering one — is closed; a racing creator now surfaces as
+  VersionConflict, never a raw IntegrityError), every operation
+  serializes through a task lock (one aiosqlite connection is one shared
+  transaction — interleaved statements cross-committed other tasks'
+  partial writes), cursors close per the layer's own rule, a failed
+  ``connect()`` closes the connection instead of leaking the
+  interpreter-keeping worker thread (and a retry starts clean, not a
+  false success over a half-configured connection), and ``close()``
+  waits bounded for an in-flight write before closing anyway. The
+  concurrent-writer race, the create-expectation, and the connect
+  failure path are pinned by new regression tests.
 - OpenTelemetry shutdown waits for each provider to finish flushing, even when
   its close task is cancelled. Flush failures remain in the framework shutdown
   record and warning when the caller cancels teardown.

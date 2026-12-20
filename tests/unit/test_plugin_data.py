@@ -9,6 +9,8 @@ plugins reach the store ONLY through the (account, plugin) facade.
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +25,59 @@ from libzentsuite.core.errors import PluginError
 from libzentsuite.database.plugin_data import PLUGIN_GLOBAL, PluginDataStore, VersionConflict
 
 TOKEN = "MTMxNzg1MDk2MTY4Mjg5NDkxOA.GmW8Wg.qG4vmMjd"
+
+
+class _PausedStatement:
+    """What the real ``conn.execute(...)`` returns — an async context
+    manager that can also be awaited — with the pause sitting right
+    AFTER the statement ran."""
+
+    def __init__(self, owner: "_PausingConn", sql: str, params: Any) -> None:
+        self._owner = owner
+        self._sql = sql
+        self._params = params
+        self._cursor: Any = None
+
+    async def _run(self) -> Any:
+        self._cursor = await self._owner._conn.execute(self._sql, self._params)
+        await self._owner._pause_after(self._sql, self._cursor)
+        return self._cursor
+
+    def __await__(self) -> Any:
+        return self._run().__await__()
+
+    async def __aenter__(self) -> Any:
+        return await self._run()
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        if self._cursor is not None:  # the real cursor's own exit
+            await self._cursor.close()
+
+
+class _PausingConn:
+    """The real connection, delegated — except that the FIRST statement
+    carrying ``marker`` runs and then parks until released: a write
+    interrupted at a chosen point."""
+
+    def __init__(self, conn: Any, marker: str) -> None:
+        self._conn = conn
+        self._marker = marker
+        self.at_marker = asyncio.Event()
+        self.release = asyncio.Event()
+        self._paused = False
+
+    def execute(self, sql: str, params: Any = ()) -> _PausedStatement:
+        return _PausedStatement(self, sql, params)
+
+    async def _pause_after(self, sql: str, cursor: Any) -> None:
+        if not self._paused and self._marker in sql:
+            self._paused = True
+            await cursor.close()
+            self.at_marker.set()
+            await self.release.wait()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
 
 
 class PluginDataStoreTests(unittest.IsolatedAsyncioTestCase):
@@ -148,6 +203,118 @@ class PluginDataStoreTests(unittest.IsolatedAsyncioTestCase):
         assert row is not None
         mode = row[0]
         self.assertEqual(mode.lower(), "wal")
+
+    async def test_concurrent_guarded_writers_exactly_one_wins(self) -> None:
+        """The version guard is atomic IN the statement: two writers
+        holding the same expected version race, exactly one bump
+        lands, the loser gets VersionConflict — never the silent
+        double-bump the read-then-write check allowed."""
+        first = await self.store.put("a", "p", "1", "1", {"v": 1})
+        results = await asyncio.gather(
+            self.store.put("a", "p", "1", "1", {"w": "left"}, expected_version=first["version"]),
+            self.store.put("a", "p", "1", "1", {"w": "right"}, expected_version=first["version"]),
+            return_exceptions=True,
+        )
+        winners = [r for r in results if not isinstance(r, BaseException)]
+        conflicts = [r for r in results if isinstance(r, VersionConflict)]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(conflicts), 1)
+        kept = await self.store.get("a", "p", guild_id="1", channel_id="1")
+        assert kept is not None
+        self.assertEqual(kept["version"], 2)
+        self.assertEqual(kept["data"], winners[0]["data"])
+
+    async def test_concurrent_last_write_wins_writes_serialize(self) -> None:
+        docs = await asyncio.gather(
+            self.store.put("a", "p", "1", "1", {"w": 1}),
+            self.store.put("a", "p", "1", "1", {"w": 2}),
+        )
+        kept = await self.store.get("a", "p", guild_id="1", channel_id="1")
+        assert kept is not None
+        self.assertEqual(kept["version"], 2)
+        self.assertEqual({d["version"] for d in docs}, {1, 2})
+
+    async def test_expected_version_zero_is_the_create_expectation(self) -> None:
+        await self.store.put("a", "p", "1", "1", {"v": 1})
+        with self.assertRaises(VersionConflict):
+            await self.store.put("a", "p", "1", "1", {"v": 2}, expected_version=0)
+        fresh = await self.store.put("a", "p", "2", "2", {"v": 1}, expected_version=0)
+        self.assertEqual(fresh["version"], 1)
+
+    async def test_expected_version_type_is_validated(self) -> None:
+        stale: Any = "1"
+        with self.assertRaises(PluginError):
+            await self.store.put("a", "p", "1", "1", {}, expected_version=stale)
+
+    async def test_connect_failure_never_leaks_the_connection(self) -> None:
+        """A setup failure closes the connection before raising (the
+        worker thread would otherwise keep the interpreter alive at
+        exit) and a later retry starts clean — never a false success
+        over a half-configured connection."""
+        from libzentsuite.database import plugin_data as plugin_data_module
+
+        class _ExplodingConn:
+            closed = False
+
+            async def execute(self, sql: str, params: Any = ()) -> None:
+                raise sqlite3.OperationalError("pragma failed")
+
+            async def executescript(self, script: str) -> None:
+                raise sqlite3.OperationalError("schema failed")
+
+            async def commit(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                self.closed = True
+
+        fake = _ExplodingConn()
+        original_connect = plugin_data_module.aiosqlite.connect
+
+        async def fake_connect(path: str) -> Any:
+            return fake
+
+        plugin_data_module.aiosqlite.connect = fake_connect
+        try:
+            store = PluginDataStore(str(Path(self.tmp.name) / "leak.db"))
+            with self.assertRaises(sqlite3.OperationalError):
+                await store.connect()
+        finally:
+            plugin_data_module.aiosqlite.connect = original_connect
+        self.assertTrue(fake.closed)
+        self.assertIsNone(store._conn)
+        await store.connect()
+        doc = await store.put("a", "p", "0", "0", {})
+        self.assertEqual(doc["version"], 1)
+        await store.close()
+
+    async def test_an_interrupted_write_rolls_back_before_releasing_the_guard(
+        self,
+    ) -> None:
+        """PR #48 review, major: a write cancelled mid-statement used to
+        release the store lock with SQLite's write transaction still open.
+        The writer lock then blocked every other connection to the file,
+        and the connection's next commit would land whatever the
+        interrupted statement left behind."""
+        conn = self.store._conn
+        assert conn is not None
+        pause = _PausingConn(conn, marker="INSERT INTO plugin_data")
+        self.store._conn = pause  # type: ignore[assignment]
+        write = asyncio.get_running_loop().create_task(self.store.put("a", "p", "1", "1", {"v": 1}))
+        await asyncio.wait_for(pause.at_marker.wait(), timeout=5.0)
+        self.assertTrue(conn.in_transaction)  # the INSERT ran, uncommitted
+        write.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await write
+        # rolled back on the way out: nothing of the interrupted write
+        # survives, on this connection or in the file
+        self.assertFalse(conn.in_transaction)
+        self.store._conn = conn
+        self.assertIsNone(await self.store.get("a", "p", guild_id="1", channel_id="1"))
+        other = PluginDataStore(self.path)
+        await other.connect()
+        await asyncio.wait_for(other.put("a", "p", "2", "2", {"v": 2}), timeout=5.0)
+        await other.close()
 
 
 class FacadeScopeTests(unittest.IsolatedAsyncioTestCase):

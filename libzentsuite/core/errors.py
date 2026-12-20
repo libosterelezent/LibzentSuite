@@ -70,6 +70,13 @@ class AccountError(RuntimeError):
     """Invalid account configuration or invalid account state."""
 
 
+class AccountNotFound(AccountError):
+    """No account is registered under that name. The one AccountError a
+    REST surface maps to 404: every other AccountError is a
+    configuration or state conflict about an account that exists, or a
+    name that cannot be used — never "missing"."""
+
+
 class PluginError(RuntimeError):
     """Plugin loading/lifecycle problem (bad module, duplicate name...)."""
 
@@ -148,6 +155,7 @@ __all__ = [
     "DOMAIN_ERRORS",
     "AccessDenied",
     "AccountError",
+    "AccountNotFound",
     "CacheInvalid",
     "CredentialsError",
     "DatabaseError",

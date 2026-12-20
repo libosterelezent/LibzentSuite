@@ -51,12 +51,14 @@ Access management (admin panel store)
 Credentials views
 -----------------
 .. automodule:: libzentsuite.core.credentials
-   :members: Credentials
+   :members: Credentials, PluginCredentialsView
 
-``AccountPluginServices.credentials`` returns the credentials view the
-account manager was constructed with (the injected ``Credentials``); the
-former ``core.framework_credentials.FrameworkCredentials`` wrapper was
-never constructed anywhere and has been removed.
+``AccountPluginServices.credentials`` returns ``PluginCredentialsView``:
+the owner ids and nothing else. The ``Credentials`` object the account
+manager was constructed with never crosses the plugin boundary (its
+``.env`` view holds every account's legacy token); the former
+``core.framework_credentials.FrameworkCredentials`` wrapper was never
+constructed anywhere and has been removed.
 
 direct account→plugin assignment (``account_plugins`` table; see
 ``ControlAPI.accounts_plugin_assign`` / ``accounts_plugins_set``).

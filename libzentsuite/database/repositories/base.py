@@ -114,12 +114,18 @@ class BaseRepository:
         except Exception as exc:
             raise DatabaseError(f"database {what} failed: {exc}") from exc
 
-    async def _prune_newest(self, conn: aiosqlite.Connection, table: str, keep: int) -> None:
-        """Keep only the newest ``keep`` rows (by id); call inside ``_tx``."""
-        # Bandit B608: table is an internal constant supplied by repo
-        # callers; the OFFSET value is bound as a parameter.
-        await conn.execute(
+    async def _prune_newest(self, conn: aiosqlite.Connection, table: str, keep: int) -> int:
+        """Keep only the newest ``keep`` rows (by id); call inside ``_tx``.
+
+        Returns the rows removed — callers that sweep orphans gate on it
+        (the sweep only ever matters when rows actually left). The
+        cursor closes per the layer's own rule (an unreset DELETE pins
+        nothing, but the discipline is uniform).
+        Bandit B608: table is an internal constant supplied by repo
+        callers; the OFFSET value is bound as a parameter."""
+        async with conn.execute(
             f"DELETE FROM {table} WHERE id <= "  # nosec B608
             f"(SELECT id FROM {table} ORDER BY id DESC LIMIT 1 OFFSET ?)",
             (int(keep),),
-        )
+        ) as cur:
+            return int(cur.rowcount or 0)

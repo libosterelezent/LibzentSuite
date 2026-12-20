@@ -28,7 +28,7 @@ if TYPE_CHECKING:  # runtime duck-typing avoids import cycles / hard deps
     import logging
     from collections.abc import Callable, Sequence
 
-    from .credentials import Credentials as Credentials
+    from .credentials import PluginCredentialsView
     from .event_bus import Event, MessageReceived
     from .expect import ExpectWindow
     from .settings_manager import Setting as Setting
@@ -467,8 +467,9 @@ class PluginServices(Protocol):
         raise NotImplementedError
 
     @property
-    def credentials(self) -> Credentials:
-        """Fleet credentials (owner ids) — never hardcoded."""
+    def credentials(self) -> PluginCredentialsView:
+        """Fleet credentials — the read-only owner-ids view (the raw
+        .env-holding store never crosses the plugin boundary)."""
 
         raise NotImplementedError
 

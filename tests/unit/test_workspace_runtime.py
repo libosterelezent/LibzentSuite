@@ -122,6 +122,46 @@ class SignalTriggerTests(RuntimeTestBase):
         await self._chain(on={"signal": "cleaner:claim_done"})
         self.assertEqual(await self.runtime.on_signal(signal_id), [])
 
+    async def test_a_redelivered_signal_does_not_refire_its_chain(self) -> None:
+        """M2 (audit 2026-12-09): delivery is at-least-once and the
+        runtime's own contract says a redelivered signal finds the
+        runs it started — the old code started a NEW run per delivery,
+        re-executing every step's paced send."""
+        from libzentsuite.core.workspace.signals import SignalOutbox
+
+        outbox = SignalOutbox(self.db.signals)
+        signal_id = await outbox.accept("A", "grinder", "claim_done")
+        await self._chain(on={"signal": "grinder:claim_done"}, plugin="cleaner")
+        first = await self.runtime.on_signal(signal_id)
+        self.assertEqual(len(first), 1)
+        second = await self.runtime.on_signal(signal_id)  # the redelivery
+        self.assertEqual(second, [])
+        self.assertEqual(len(self.invocations), 1)  # the handler ran ONCE
+        self.assertEqual(len(await self.db.workspaces.chain_runs()), 1)
+
+    async def test_the_run_insert_is_itself_duplicate_guarded(self) -> None:
+        """Review wave round (2026-12-10): the existence pre-check is
+        the belt; the INSERT's WHERE NOT EXISTS is the braces — two
+        RACING deliveries of one signal cannot both start runs, and
+        terminal triggers (distinct events) never dedupe."""
+        chain_id = await self._chain(on={"signal": "grinder:claim_done"})
+        ok = await self.db.workspaces.insert_chain_run(
+            "run-1", chain_id, "alpha", "{}", triggered_by="signal:s1", dedupe=True
+        )
+        again = await self.db.workspaces.insert_chain_run(
+            "run-2", chain_id, "alpha", "{}", triggered_by="signal:s1", dedupe=True
+        )
+        self.assertTrue(ok)
+        self.assertFalse(again)  # the atomic guard lost the race
+        terminal = await self.db.workspaces.insert_chain_run(
+            "run-3", chain_id, "alpha", "{}", triggered_by="task:A:grinder"
+        )
+        also_terminal = await self.db.workspaces.insert_chain_run(
+            "run-4", chain_id, "alpha", "{}", triggered_by="task:A:grinder"
+        )
+        self.assertTrue(terminal)
+        self.assertTrue(also_terminal)
+
 
 class VisibleSkipTests(RuntimeTestBase):
     async def test_plugin_not_assigned_is_a_visible_skip(self) -> None:
@@ -342,9 +382,9 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
     task's exception is retrieved (never 'was never retrieved')."""
 
     async def test_spawn_refuses_after_close_and_tasks_are_reaped(self) -> None:
-        from libzentsuite.core.bootstrap import _TerminalTriggerNursery
+        from libzentsuite.core._asyncutil import TerminalTriggerNursery
 
-        nursery = _TerminalTriggerNursery()
+        nursery = TerminalTriggerNursery()
         started = asyncio.Event()
 
         async def _slow() -> list[str]:
@@ -367,9 +407,9 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
         was still unwinding against. The join must COMPLETE (children
         terminal, cleanup tails done) before the cancellation
         propagates."""
-        from libzentsuite.core.bootstrap import _TerminalTriggerNursery
+        from libzentsuite.core._asyncutil import TerminalTriggerNursery
 
-        nursery = _TerminalTriggerNursery()
+        nursery = TerminalTriggerNursery()
         started = asyncio.Event()
         cancel_delivered = asyncio.Event()
         unwind_done = asyncio.Event()
@@ -403,9 +443,9 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(task.done())
 
     async def test_done_task_exception_is_retrieved(self) -> None:
-        from libzentsuite.core.bootstrap import _TerminalTriggerNursery
+        from libzentsuite.core._asyncutil import TerminalTriggerNursery
 
-        nursery = _TerminalTriggerNursery()
+        nursery = TerminalTriggerNursery()
 
         async def _boom() -> list[str]:
             raise RuntimeError("trigger exploded")
@@ -416,3 +456,44 @@ class TerminalTriggerNurseryTests(unittest.IsolatedAsyncioTestCase):
             await task
         # the nursery's reaper retrieved it: no warning wreckage
         await nursery.aclose()
+
+
+class DispatchGuardLiveFactsTests(RuntimeTestBase):
+    """M3 (audit 2026-12-09): the guard's framework-safety and
+    connectivity facts were hardcoded True — policy checks 1 and 3
+    were reachable only from tests. They read live state now."""
+
+    def _guard(self, **readers: Any) -> Any:
+        from libzentsuite.core.workspace.guard import WorkspaceDispatchGuard
+
+        return WorkspaceDispatchGuard(self.service, **readers)
+
+    async def test_a_disconnected_member_is_denied_the_honest_reason(self) -> None:
+        guard = self._guard(account_connected=lambda name: name == "A")
+        allowed = await guard(NS(account="A", id=1))
+        self.assertTrue(allowed.allowed)
+        denied = await guard(NS(account="B", id=2))
+        self.assertFalse(denied.allowed)
+        self.assertIn("not connected", denied.reason)
+
+    async def test_framework_safety_reads_the_halted_reader(self) -> None:
+        state = {"halted": False}
+        guard = self._guard(scheduler_halted=lambda: state["halted"])
+        self.assertTrue((await guard(NS(account="A", id=1))).allowed)
+        state["halted"] = True
+        decision = await guard(NS(account="A", id=1))
+        self.assertFalse(decision.allowed)
+        self.assertIn("framework safety", decision.reason)
+
+    async def test_an_unwired_reader_stays_permissive(self) -> None:
+        guard = self._guard()
+        decision = await guard(NS(account="B", id=2))
+        self.assertTrue(decision.allowed)
+
+    async def test_a_raising_reader_degrades_permissively(self) -> None:
+        def exploding(name: str) -> bool:
+            raise RuntimeError("probe exploded")
+
+        guard = self._guard(account_connected=exploding)
+        decision = await guard(NS(account="A", id=1))
+        self.assertTrue(decision.allowed)

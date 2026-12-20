@@ -41,14 +41,20 @@ class LegacyMigrationTests(unittest.IsolatedAsyncioTestCase):
             await db.close()
 
         db = Database(self.path)
+        # a failed assertion below must not leave the connection (and
+        # its worker thread) alive: an unclosed aiosqlite connection
+        # keeps the whole test process from exiting
+        self.addAsyncCleanup(db.close)
         applied = await db.connect()
         # migrations 5..14: backfill, assignments, profiles, legacy
         # drop, fleet state, the v10 fold, the v11 drops, the two-level
         # model's v12 store + v13 cooldown profile + v14 active pointer
         # (+ v15/v16, v17's primary-bot-id retirement, v18's overseer
         # incidents+telemetry, v19 task runtime, v20's trail index
-        # rebuild, and v21's task schedules = 17 total)
-        self.assertEqual(applied, 17)
+        # rebuild, v21's task schedules, and v22's chain-run trigger
+        # index = 18 total). Pinned on purpose: a new migration updates
+        # this AND the v9 pin in test_workspace_migration.py
+        self.assertEqual(applied, 18)
         # the fold carried the pointer + projection
         account_a = await db.accounts.get("a")
         assert account_a is not None

@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, Protocol
 
+from .._asyncutil import outer_cancel_pending
 from .definitions import TaskReference
 from .events import (
     TaskScheduleBlocked,
@@ -130,6 +131,12 @@ class _ScheduleRepository(Protocol):
     ) -> None: ...
 
 
+#: the revision a schedule row is born with — the table default, and
+#: ``_LiveSchedule.revision``'s start. While a row still carries it, no
+#: engine write has ever landed on that row.
+_BIRTH_REVISION = 1
+
+
 @dataclass
 class _LiveSchedule:
     """The scheduler's private record of one schedule — every mutable
@@ -156,7 +163,7 @@ class _LiveSchedule:
     execution_id: str | None = None
     #: the optimistic-concurrency revision (every persisted write
     #: carries it; a mismatch means another writer moved first)
-    revision: int = 1
+    revision: int = _BIRTH_REVISION
 
     def snapshot(self) -> TaskSchedule:
         """The frozen domain view of this schedule's current state."""
@@ -336,15 +343,112 @@ class TaskScheduler:
                     next_run_at=None,
                     rejection_reason=f"the schedule could not be persisted: {exc}",
                 )
+            # m5 (audit 2026-12-10): an operator cancel/pause that raced
+            # the create await above fired its fire-and-forget transition
+            # BEFORE the row existed — that write found nothing, and the
+            # create then committed the PRE-await snapshot: a restart
+            # resurrected a cancelled schedule as ACTIVE. The repair lands
+            # the live state on the row; _repair_raced_create owns its two
+            # interleavings (the review round, 2026-12-20).
+            if live.state.value != entry["state"]:
+                await self._repair_raced_create(self._repository, final_id, live)
+        # the create awaited: the id may no longer be this instance's. A
+        # terminal schedule is re-created under the same id, and a
+        # replaced instance is history — it must not publish, enter the
+        # heap (its earlier due time would dispatch the replacement
+        # before the replacement's own start, because _pop_due resolves
+        # an entry to whoever owns the id now), or answer as live (PR
+        # #48 review, 2026-12-20).
+        if self._schedules.get(final_id) is not live:
+            return ScheduleSubmission(
+                accepted=True,
+                schedule_id=final_id,
+                state=live.state,
+                next_run_at=None,
+            )
         self._publish(TaskScheduleCreated, live)
-        self._push(live)  # may complete instantly: a past window ends it
+        if live.state is TaskScheduleState.ACTIVE:
+            self._push(live)  # may complete instantly: a past window ends it
         self._ensure_timer()
         return ScheduleSubmission(
             accepted=True,
             schedule_id=final_id,
-            state=TaskScheduleState.ACTIVE,
+            # the instance's real state: an operator transition that
+            # raced the create already moved it (cancel, pause)
+            state=live.state,
             next_run_at=_dt_from_ts(start),
         )
+
+    async def _repair_raced_create(
+        self, repository: _ScheduleRepository, schedule_id: str, live: _LiveSchedule
+    ) -> None:
+        """Land a raced operator transition on the row its create outran
+        (m5, audit 2026-12-10) — and nothing else.
+
+        A transition that fired before the row existed is lost for good:
+        its revision sits ahead of the row forever, so every later write
+        of the schedule misses the revision guard too. This is the one
+        place the counter is rewound. Two interleavings, found by the
+        review round of 2026-12-20, shape the method:
+
+        * A REPLACEMENT may have claimed the id meanwhile: a terminal
+          schedule is re-created under the same id, and its
+          ``INSERT OR REPLACE`` resets the row. This live instance no
+          longer owns the id, so it must not write at all.
+        * The decision and the reservation share one synchronous
+          section. ``live.revision`` is reserved BEFORE the write is
+          awaited (the engine's own ``_transition`` discipline), so a
+          transition firing while the write is in flight queues behind
+          it at the next revision instead of racing it.
+
+        The row is read once. A row still at its birth revision has
+        never been written, so every raced transition was lost and the
+        repair is needed. A row past it already tracks memory through
+        the engine's own writes (the raced transition's write landed
+        after the create): it is left alone, because rewinding a working
+        counter is what loses the next transition.
+        """
+        try:
+            row = await repository.get(schedule_id)
+        except Exception as exc:
+            LOG.warning(
+                "post-create state repair could not read %s (%s: %s) — the row"
+                " is the recovery truth; reconcile it",
+                schedule_id,
+                type(exc).__name__,
+                exc,
+            )
+            return
+        # the synchronous section: no transition, replacement claim, or
+        # competing write can interleave between these checks and the
+        # reservation
+        if self._schedules.get(schedule_id) is not live:
+            return  # a replacement owns the id: the row is its own
+        row_revision = (
+            int(row.get("revision", _BIRTH_REVISION)) if row is not None else _BIRTH_REVISION
+        )
+        if row_revision != _BIRTH_REVISION:
+            return  # an engine write already landed: the accounting is intact
+        live.revision = row_revision + 1  # reserved before the write is awaited
+        try:
+            await repository.transition_state(
+                schedule_id,
+                live.state.value,
+                reason="operator transition raced the create",
+                revision=row_revision,
+            )
+        except Exception as exc:
+            # a transition whose own write landed between the read and
+            # this one moved the row past the revision read here: the
+            # guard refuses, correctly, and the row already tracks memory
+            LOG.warning(
+                "post-create state repair for %s did not land (%s: %s) — another"
+                " writer moved the row first, or the write failed; the row is the"
+                " recovery truth, reconcile it if it disagrees",
+                schedule_id,
+                type(exc).__name__,
+                exc,
+            )
 
     def cancel_schedule(
         self, schedule_id: str, *, cancel_running: bool = False
@@ -477,7 +581,19 @@ class TaskScheduler:
         self._started = True
         if self._repository is not None:
             for row in await self._repository.list_schedules(limit=10_000):
-                live = _live_from_row(row)
+                try:
+                    live = _live_from_row(row)
+                except Exception:
+                    # m11 (audit 2026-12-10): one malformed row (a bad
+                    # state string, an unexpected field, a bad stamp) must
+                    # never take the whole recovery — and with it the
+                    # runner's start() and the boot — down. Skip the row
+                    # loudly; the rest recover.
+                    LOG.exception(
+                        "schedule recovery skipped a malformed row: %r",
+                        {k: row.get(k) for k in ("schedule_id", "plugin_id", "state")},
+                    )
+                    continue
                 if live.schedule_id in self._schedules:
                     continue  # already live (a schedule() call preceded start)
                 if live.state is TaskScheduleState.ACTIVE:
@@ -540,8 +656,19 @@ class TaskScheduler:
         timer, self._timer = self._timer, None
         if timer is not None and not timer.done():
             timer.cancel()
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+            try:
                 await asyncio.wait_for(asyncio.shield(timer), timeout=timeout)
+            except TimeoutError:
+                pass  # the timer ignored its cancellation within the budget
+            except asyncio.CancelledError:
+                # the INNER timer's own cancellation arrives through the
+                # shield (expected — we cancelled it above); a
+                # cancellation of THIS coroutine is the CALLER's and
+                # must propagate. The old suppress(CancelledError) ate
+                # both (audit m4, 2026-12-10); outer_cancel_pending
+                # attributes the source, read-only.
+                if outer_cancel_pending():
+                    raise
         # the outcome tails are this engine's bookkeeping; the
         # runner's own stop owns the in-flight executions and their
         # trail (13.2) — cancel the tails within the same budget
@@ -678,6 +805,18 @@ class TaskScheduler:
         )
         self._awaits.add(tail)
         tail.add_done_callback(self._awaits.discard)
+        tail.add_done_callback(self._log_tail_failure)
+
+    @staticmethod
+    def _log_tail_failure(tail: asyncio.Task[None]) -> None:
+        """Retrieve + log a dead outcome tail at the task boundary — an
+        unretrieved failure is invisible except as a GC-time warning
+        (the nursery's reaper discipline; audit m2, 2026-12-10)."""
+        if tail.cancelled():
+            return
+        exc = tail.exception()
+        if exc is not None:
+            LOG.error("schedule outcome tail died: %s", exc, exc_info=exc)
 
     async def _await_outcome(self, live: _LiveSchedule) -> None:
         """The outcome tail of one dispatched occurrence: record the
@@ -693,8 +832,27 @@ class TaskScheduler:
         execution_id = live.execution_id
         if execution_id is None:
             return
-        outcome = await self._runner.wait(execution_id)
-        live.execution_id = None
+        try:
+            outcome = await self._runner.wait(execution_id)
+        except asyncio.CancelledError:
+            # stop() cancels the tails deliberately: the slot releases
+            # below and the persisted state stands — a restart recovers
+            raise
+        except Exception:
+            # the tail's own death — an engine-internal failure, never
+            # the callable's (those arrive as FAILED outcomes). The
+            # re-arm keeps the recurrence alive; the done callback
+            # re-retrieves the exception at the task boundary
+            LOG.exception("schedule outcome tail failed for %s", live.schedule_id)
+            self._release_dead_tail(live, execution_id)
+            return
+        finally:
+            # the one-active rule: whatever happens to the tail — the
+            # runner's outcome, stop's cancellation, or the tail's own
+            # death — the slot releases. A wedged execution_id meant
+            # no heap entry AND no tail: the schedule recurred nothing,
+            # forever, in state ACTIVE (audit m2, 2026-12-10)
+            live.execution_id = None
         live.last_execution_id = execution_id
         live.last_outcome_state = outcome.state
         if self._stopping or live.state is not TaskScheduleState.ACTIVE:
@@ -757,6 +915,37 @@ class TaskScheduler:
             asyncio.get_running_loop().create_task(_swallow(outcome_write, live.schedule_id))
         self._push(live)
 
+    def _release_dead_tail(self, live: _LiveSchedule, execution_id: str) -> None:
+        """Re-arm a schedule whose outcome tail DIED (audit m2,
+        2026-12-10): the slot is released by the caller's finally; the
+        next slot advances at the interval so the recurrence continues
+        instead of idling an ACTIVE schedule that holds no heap entry
+        and no tail — recurring nothing, forever, silently.
+
+        GUARDED on the execution itself (review wave round, 2026-12-10):
+        the real wait() raises only for records the runner no longer
+        holds (evicted = terminal); a wait that raised while the record
+        is still LIVE is a runner bug, and re-arming then would let the
+        timer dispatch a SECOND occurrence while the first runs — the
+        schedule stays idle instead of double-running the work."""
+        if self._stopping or live.state is not TaskScheduleState.ACTIVE:
+            return
+        try:
+            state = self._runner.get_status(execution_id)
+        except Exception:
+            state = None  # unknown: evicted or never issued — gone
+        if state is not None and not state.is_terminal:
+            LOG.warning(
+                "schedule %s: outcome tail died while execution %s is still %s;"
+                " NOT re-arming (a double dispatch would run the work twice)",
+                live.schedule_id,
+                execution_id,
+                state.value,
+            )
+            return
+        live.next_run = self._clock() + live.recurrence.every_s
+        self._push(live)
+
     def _on_rejection(self, live: _LiveSchedule, reason: str) -> None:
         """A refused admission (section 6.3): RETRY with bounded
         exponential backoff and the BLOCKED escalation; PAUSE/STOP as
@@ -817,17 +1006,26 @@ class TaskScheduler:
 
     def _publish(self, event_type: Any, live: _LiveSchedule, **extra: Any) -> None:
         """Emit one schedule event on the runner's bus seam (15.2's
-        discipline: fire-and-forget, never the payload)."""
-        self._runner._bus.publish_nowait(
-            event_type(
-                schedule_id=live.schedule_id,
-                plugin_id=live.plugin_id,
-                task_id=live.reference.task_id,
-                account_id=live.account_id or "",
-                occurrence_number=live.occurrence_count,
-                **extra,
+        discipline: fire-and-forget, never the payload).
+
+        Guarded like the runner's own _publish_state_event ("a
+        publication failure must never strand a transition"): an
+        unguarded raise propagated _dispatch → _pop_due → the timer
+        task, killing recurrence for EVERY schedule until some later
+        _ensure_timer call respawned it (audit m3, 2026-12-10)."""
+        try:
+            self._runner._bus.publish_nowait(
+                event_type(
+                    schedule_id=live.schedule_id,
+                    plugin_id=live.plugin_id,
+                    task_id=live.reference.task_id,
+                    account_id=live.account_id or "",
+                    occurrence_number=live.occurrence_count,
+                    **extra,
+                )
             )
-        )
+        except Exception:
+            LOG.exception("schedule event publication failed for %s", live.schedule_id)
 
 
 def _dt_from_ts(ts: float) -> datetime:

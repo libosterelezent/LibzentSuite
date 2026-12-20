@@ -1,9 +1,11 @@
 LibzentSuite — Integration Contract
 ===================================
 
-**Revision:** 3.1 (2026-11-17 — RST conversion; schema head corrected
-to v16. Rev 3.0 verified against the post-unification codebase; the
-workspace layer is the single orchestration owner)
+**Revision:** 3.2 (2026-12-20 — schema head corrected to v22, the
+chain-run trigger index; no other clause changed. Rev 3.1, 2026-11-17:
+RST conversion, schema head corrected to v16. Rev 3.0 verified against
+the post-unification codebase; the workspace layer is the single
+orchestration owner)
 
 1. Authority, scope, and conflict resolution
 --------------------------------------------
@@ -181,7 +183,7 @@ Workspace (the single orchestration owner)
 - Applied migrations are append-only. The runner serializes each
   migration under the write lock (parallel first boots cannot
   interleave between versions); a new schema change is a new
-  migration. Current head: **v16**.
+  migration. Current head: **v22**.
 - Presets are the two-level model's coordination wing — they REFERENCE
   profiles (apply activates in place; drift fails closed) — distinct
   from AccountPluginData (``state/plugin-data.db``): operational

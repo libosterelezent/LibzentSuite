@@ -242,11 +242,12 @@ class AuditRecorder:
             # losses are visible in stats, not silent. A never-started sink
             # stays fully inert (sim/headless boots).
             self._persist.put(payload)
-        for callback in list(self._subscribers):
-            try:
-                callback(entry)
-            except Exception:
-                LOG.debug("audit subscriber failed", exc_info=True)
+        if self._subscribers:  # zero-subscriber records skip the copy
+            for callback in list(self._subscribers):
+                try:
+                    callback(entry)
+                except Exception:
+                    LOG.debug("audit subscriber failed", exc_info=True)
         return payload
 
     def tail(self, n: int = 50, account: str | None = None) -> list[dict[str, Any]]:

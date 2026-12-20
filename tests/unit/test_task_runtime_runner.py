@@ -484,6 +484,66 @@ class ShutdownTests(RunnerTestCase):
         await runner.stop(timeout=0.0)
         await runner.stop(timeout=0.0)
 
+    async def test_a_submission_landing_after_stop_never_queues_a_zombie(self) -> None:
+        """M1 (audit 2026-12-09): the durable create awaited across a
+        stop() — the old code enqueued a QUEUED record no teardown step
+        ever touched (the queue drain had already run), so wait()
+        parked forever and the record never evicted."""
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowCreatePersistence:
+            """Parks the durable create until released — the race window."""
+
+            def __init__(self) -> None:
+                self.commands: list[Any] = []
+                self.stopped = False
+
+            @property
+            def healthy(self) -> bool:
+                return True
+
+            @property
+            def queue_depth(self) -> int:
+                return 0
+
+            async def create(self, entry: dict[str, Any]) -> None:
+                entered.set()
+                await release.wait()
+
+            def enqueue_nowait(self, command: Any) -> bool:
+                if self.stopped:
+                    return False  # the real writer refuses post-stop
+                self.commands.append(command)
+                return True
+
+            async def stop(self, timeout: float) -> bool:
+                self.stopped = True
+                return True
+
+        slow = SlowCreatePersistence()
+        runner = self.make_runner(_definition(), persistence=slow)
+        submit_task = asyncio.get_running_loop().create_task(
+            runner.submit("example_plugin", "collect_data", account_id="a")
+        )
+        await entered.wait()  # the durable create is in flight
+        await runner.stop(timeout=1.0)  # the whole teardown runs first
+        release.set()  # ... and the create resolves AFTER it
+        submission = await submit_task
+        self.assertIs(submission.status, TaskExecutionState.REJECTED)
+        # the record is terminal — wait() returns instead of parking
+        outcome = await runner.wait(submission.execution_id or "", timeout=1.0)
+        self.assertIs(outcome.state, TaskExecutionState.CANCELLED)
+        # the trail write is BEST-EFFORT at this point (review wave
+        # round, 2026-12-10): the teardown already stopped the writer,
+        # so the CANCELLED transition command is REFUSED (and logged
+        # fail-closed by the runner) — the in-memory terminal landing
+        # (wait() returns, the record evicts) is this fix's guarantee;
+        # the durable row's staleness is bounded to the rare
+        # fully-post-teardown resolution of the create
+        self.assertTrue(slow.stopped)
+        self.assertEqual(slow.commands, [])
+
 
 class DispatchOrderTests(RunnerTestCase):
     """Sections 8.1/8.3/15: admission order and bounded concurrency."""
@@ -1631,6 +1691,41 @@ class TaskServicesWiringTests(unittest.IsolatedAsyncioTestCase):
         for evicted in ids[:2]:
             with self.assertRaises(KeyError):
                 runner.get_status(evicted)
+
+
+class StopFaultGateTests(RunnerTestCase):
+    """m1 (audit 2026-12-10): a teardown that failed left the stop latch
+    holding the stale exception — every later stop() re-joined it and
+    re-raised it, and submissions rejected forever: a runner wedged
+    half-torn-down with no recovery."""
+
+    async def test_a_failed_stop_is_retryable_not_wedged(self) -> None:
+        runner = self.make_runner(_definition())
+        calls: list[int] = []
+
+        class FlakyScheduler:
+            """Explodes on the first two stop attempts; heals on the
+            third so the harness's own cleanup runs a clean teardown."""
+
+            def schedule_counts(self) -> tuple[int, int]:
+                return (0, 0)
+
+            async def stop(self, timeout: float) -> None:
+                calls.append(1)
+                if len(calls) < 3:
+                    raise RuntimeError("teardown exploded")
+
+        runner._scheduler = FlakyScheduler()  # type: ignore[assignment]
+        with self.assertRaises(RuntimeError):
+            await runner.stop(timeout=1.0)
+        with self.assertRaises(RuntimeError):
+            await runner.stop(timeout=1.0)
+        # TWO teardowns RAN (a fresh one per retry), not one stale
+        # exception re-raised forever from a single dead task
+        self.assertEqual(len(calls), 2)
+        # the retry heals: a clean teardown completes the stop
+        await runner.stop(timeout=1.0)
+        self.assertEqual(len(calls), 3)
 
 
 if __name__ == "__main__":

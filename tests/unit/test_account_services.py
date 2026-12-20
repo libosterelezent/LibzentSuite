@@ -1043,3 +1043,52 @@ class TrackALifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ConnectionError) as ctx:
             await services.channel_pins(100)
         self.assertIn("changed sessions", str(ctx.exception))
+
+
+class PluginCredentialsViewTests(unittest.IsolatedAsyncioTestCase):
+    """S4 (audit 2026-12-09): the raw .env-holding Credentials object
+    crossed the plugin boundary — a plugin scoped to account A could
+    read account B's DISCORD_TOKEN and the dashboard token. Plugins
+    get the frozen owner-ids view now."""
+
+    def _services(self, env: dict[str, str]) -> AccountPluginServices:
+        cache = DiscordCache("alpha")
+        cache.ingest_snapshot(default_snapshot())
+        return AccountPluginServices(
+            "alpha",
+            "exporter",
+            bus=EventBus(),
+            scheduler=FakeScheduler(),
+            credentials=Credentials.from_values(env),
+            cache=cache,
+            settings_dict={},
+        )
+
+    async def test_plugins_see_owner_ids_only(self) -> None:
+        services = self._services(
+            {
+                "OWNER_USER_IDS": "111,222",
+                "DISCORD_TOKEN_ALPHA": "alpha-token",
+                "DISCORD_TOKEN_BETA": "beta-token",
+                "DASHBOARD_TOKEN": "dashboard-token",
+            }
+        )
+        view = services.credentials
+        self.assertEqual(view.owner_user_ids, frozenset({111, 222}))
+        # the raw .env surface does NOT cross the boundary
+        for absent in ("token_for", "snapshot", "get", "_values"):
+            self.assertFalse(hasattr(view, absent), absent)
+        # the view is cached: one object, stable identity
+        self.assertIs(services.credentials, view)
+
+    async def test_an_unwired_credentials_stays_none(self) -> None:
+        services = AccountPluginServices(
+            "alpha",
+            "exporter",
+            bus=EventBus(),
+            scheduler=FakeScheduler(),
+            credentials=None,
+            cache=DiscordCache("alpha"),
+            settings_dict={},
+        )
+        self.assertIsNone(services.credentials)
