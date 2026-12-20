@@ -52,7 +52,8 @@ class LegacyMigrationTests(unittest.IsolatedAsyncioTestCase):
         # (+ v15/v16, v17's primary-bot-id retirement, v18's overseer
         # incidents+telemetry, v19 task runtime, v20's trail index
         # rebuild, v21's task schedules, and v22's chain-run trigger
-        # index = 18 total)
+        # index = 18 total). Pinned on purpose: a new migration updates
+        # this AND the v9 pin in test_workspace_migration.py
         self.assertEqual(applied, 18)
         # the fold carried the pointer + projection
         account_a = await db.accounts.get("a")
