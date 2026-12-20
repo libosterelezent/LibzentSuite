@@ -11,6 +11,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from libzentsuite.database.db import Database
 from libzentsuite.database.models import WorkspaceMemberRecord, WorkspaceTaskRecord
@@ -223,6 +224,40 @@ class PluginDataDropAccountTests(unittest.IsolatedAsyncioTestCase):
                 await store.drop_account("")  # refuses an empty name
         finally:
             await store.close()
+
+
+class ChainRunTriggerIndexTests(unittest.IsolatedAsyncioTestCase):
+    """PR #48 review: a matched signal consults (chain_id, triggered_by)
+    twice — the redelivery pre-check and the guarded INSERT — and
+    chain_runs only grows. Without an index both were full scans of it."""
+
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="lz-chain-run-idx-")
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(Path(tmp.name) / "test.db")
+        await self.db.connect()
+        self.addAsyncCleanup(self.db.close)
+
+    async def _plan(self, sql: str, params: tuple[Any, ...]) -> str:
+        rows = await self.db.connection.fetch_all(f"EXPLAIN QUERY PLAN {sql}", params)
+        return " ".join(str(row["detail"]) for row in rows)
+
+    async def test_both_trigger_lookups_use_the_index(self) -> None:
+        precheck = await self._plan(
+            "SELECT 1 FROM chain_runs WHERE chain_id = ? AND triggered_by = ? LIMIT 1",
+            (1, "signal:x"),
+        )
+        guarded_insert = await self._plan(
+            "INSERT INTO chain_runs (id, chain_id, workspace, definition_json,"
+            " status, triggered_by, created_at)"
+            " SELECT ?, ?, ?, ?, 'running', ?, ? WHERE NOT EXISTS"
+            " (SELECT 1 FROM chain_runs WHERE chain_id = ? AND triggered_by = ?)",
+            ("r", 1, "alpha", "{}", "signal:x", 0.0, 1, "signal:x"),
+        )
+        for plan in (precheck, guarded_insert):
+            # the planner may call it a covering index; what matters is
+            # that it is used and the table is not scanned
+            self.assertRegex(plan, r"USING (COVERING )?INDEX chain_runs_trigger")
 
 
 if __name__ == "__main__":

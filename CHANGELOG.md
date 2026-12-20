@@ -179,6 +179,12 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- Schema head is v22: a non-unique index on
+  ``chain_runs(chain_id, triggered_by)``. A matched signal consults
+  that pair twice (the redelivery pre-check and the guarded INSERT), and
+  ``chain_runs`` only grows; without the index both were full scans
+  (PR #48 review). The integration contract's stated head, which still
+  read v16, is corrected.
 - The Discord fork dependency is pinned: the pyproject declaration
   carried the fork's moving default branch while the lock resolved
   one commit — the declaration now pins the locked SHA (a8873b510ad1),
