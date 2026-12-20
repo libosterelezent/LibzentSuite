@@ -14,37 +14,14 @@ defaults:
     shell: bash
 
 jobs:
-  build:
-    name: Build sdist + wheel
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7.1.0
-        with:
-          # the .python-version pin: uv (only-system) must find the pinned
-          # interpreter provisioned — the runner default is not it
-          python-version: "3.13"
-      - name: Install uv
-        run: python -m pip install uv==0.13.5
-      - name: Build (the pyproject inventory contract)
-        env:
-          UV_PYTHON_PREFERENCE: only-system
-        run: |
-          uv build
-          ls -1 dist/
-
-  # The WINDOWS leg's name is load-bearing. master's ruleset requires
-  # the context BY NAME — with the 2026-12-07 re-naming, that context is
-  # "Tests (3.13, windows)": the leg carries its name LITERALLY in the
-  # matrix, no expression logic between the matrix and the name a
-  # ruleset depends on. THE RULESET ITSELF still names the pre-rename
-  # context ("unittest (3.13)") until the owner updates it in repo
-  # settings — until then, merges to master wait on a check that no
-  # longer reports. The Linux leg carries the platform proof; names
-  # stay unique (the suite runs green on both platforms).
+  # Both legs' names are load-bearing. master's ruleset requires EACH
+  # context BY NAME — "Tests (3.13, windows)" and "Tests (3.13, linux)":
+  # the legs carry their names LITERALLY in the matrix, no expression
+  # logic between the matrix and the names a ruleset depends on. The
+  # sdist + wheel build (the pyproject inventory contract) runs INSIDE
+  # each leg, so the packaging proof rides the same per-platform checks
+  # the ruleset waits on — the standalone build job ran on Windows only
+  # and Linux never built the artifacts.
   unittest:
     name: Tests (${{ matrix.python-version }}, ${{ matrix.platform }})
     strategy:
@@ -80,6 +57,12 @@ jobs:
         env:
           UV_PYTHON_PREFERENCE: only-system
         run: uv sync --locked
+      - name: Build sdist + wheel (the pyproject inventory contract)
+        env:
+          UV_PYTHON_PREFERENCE: only-system
+        run: |
+          uv build
+          ls -1 dist/
       - name: Unit / integration / simulation / stress tests (coverage)
         # one -q: pyproject's addopts already carry one, and a second hides
         # the "N passed" summary line from the log

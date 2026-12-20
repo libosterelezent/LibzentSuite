@@ -179,6 +179,12 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- The sdist + wheel build rides both CI test legs now: the standalone
+  build job ran on Windows only, so Linux never built the artifacts.
+  Each platform leg builds them (the pyproject inventory contract) and
+  fails fast before the suite, and the master ruleset requires both
+  legs' checks by name — ``Tests (3.13, windows)`` and ``Tests (3.13,
+  linux)`` — alongside ``Lint``.
 - Schema head is v22: a non-unique index on
   ``chain_runs(chain_id, triggered_by)``. A matched signal consults
   that pair twice (the redelivery pre-check and the guarded INSERT), and

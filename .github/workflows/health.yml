@@ -1,7 +1,7 @@
 name: health
 
 # The weekly keep-the-repo-healthy sweep (owner decision 2026-11-15).
-# Per-push health gates live in tests.yml (incl. the build job); this
+# Per-push health gates live in tests.yml (incl. the per-platform build); this
 # catches the drift no PR would surface: runner-image bitrot, stale
 # action pins, and dependency staleness. Runs after security.yml's
 # Monday 04:17 UTC pass so the week opens with the full picture.
