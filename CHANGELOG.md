@@ -528,6 +528,14 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The local gate explains itself: ``scripts/preflight.sh`` exited 1
+  without a word whenever pyright reported errors (``set -e`` met
+  pyright's exit status on a ``pipefail`` pipeline), discarded the
+  diagnostics, could never have passed against a non-zero baseline, and
+  did not read pyright's singular "1 error" as a count. It now prints
+  the count against the baseline and the failing lines, and a crashing
+  pyright is named with its exit status. Pinned by tests that run the
+  gate against a fake ``uv``.
 - The review round over the task-runtime robustness batch (2 findings,
   both in the create-race repair): the repair no longer writes once a
   replacement schedule has claimed the id (its ``INSERT OR REPLACE``
