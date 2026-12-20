@@ -3,13 +3,15 @@ The CI workflow's contracts that nothing online enforces.
 
 ``.github/workflows/tests.yml`` is read as data. What is pinned here:
 
-* the check name. master's ruleset requires it BY NAME
-  (``Tests (3.13, windows)`` since the 2026-12-07 re-naming): a renamed
-  leg never reports, and every pull request to master then waits on a
-  check that does not exist. THE RULESET itself must be updated in repo
-  settings to the new context before the next merge to master.
-* the required (Windows) leg runs on the owner's platform under bash; the
-  Linux leg carries the platform proof, distinct by its platform name.
+* the check names. master's ruleset requires BOTH legs BY NAME
+  (``Tests (3.13, windows)`` and ``Tests (3.13, linux)`` since
+  2026-12-20): a renamed leg never reports, and every pull request to
+  master then waits on a check that does not exist.
+* each required leg runs on the platform its name claims, under bash;
+  the suite is green on both (the owner's platform and the Linux proof).
+* the sdist + wheel build rides INSIDE each leg — the standalone build
+  job ran on Windows only, and no standalone build check may return: a
+  ruleset waiting on it would block every merge to master.
 * one step per name, and no bare ``python3``. A duplicated step ran pyright
   twice per leg, and ``python3`` is whichever interpreter the runner has.
 
@@ -39,16 +41,23 @@ RULESET_BRANCH = "master"
 #: classifiers match it).
 CI_PYTHON = "3.13"
 
-#: A mirror of master's ruleset (``required_status_checks``) — BOTH
-#: contexts: the required Windows test leg AND the lint gate (a separate
+#: A mirror of master's ruleset (``required_status_checks``) — ALL
+#: THREE contexts: both platform test legs AND the lint gate (a separate
 #: workflow's check since the 2026-12-07 split; requiring it keeps lint
 #: failures blocking merges). Re-verify against the live one with
 #: ``LZ_CHECK_RULESET=1`` whenever either side changes.
-RULESET_CONTEXTS = (f"Tests ({CI_PYTHON}, windows)", "Lint")
+RULESET_CONTEXTS = (
+    f"Tests ({CI_PYTHON}, linux)",
+    f"Tests ({CI_PYTHON}, windows)",
+    "Lint",
+)
 
 #: The subset of the mirror that must be a LEG of the test matrix (the
 #: ``Lint`` context is the lint workflow's own check, verified there).
-MATRIX_REQUIRED = (f"Tests ({CI_PYTHON}, windows)",)
+MATRIX_REQUIRED = (
+    f"Tests ({CI_PYTHON}, linux)",
+    f"Tests ({CI_PYTHON}, windows)",
+)
 
 #: ``python3`` as a whole shell word: not part of a path, a version,
 #: another name or a ``#``-joined word (``/usr/bin/python3``, ``python3.10``,
@@ -149,14 +158,17 @@ class TestWorkflowMatrix(unittest.TestCase):
             {CI_PYTHON},
         )
 
-    def test_the_required_leg_runs_on_windows(self) -> None:
-        # the owner's platform coverage rides the REQUIRED leg (the one
-        # the ruleset waits on); other legs may run anywhere
-        required = [leg for leg, name in zip(self.legs, self.names) if name in MATRIX_REQUIRED]
-        self.assertTrue(
-            required and all(leg["os"].startswith("windows") for leg in required),
-            f"the required leg on windows, saw: {[leg['os'] for leg in required]}",
-        )
+    def test_each_required_leg_runs_on_its_named_platform(self) -> None:
+        # each ruleset-required leg proves ITS platform: windows-* for
+        # the windows leg, ubuntu-* for the linux one. The suite is green
+        # on both platforms, and the ruleset waits on both (2026-12-20)
+        expected = {"windows": "windows-", "linux": "ubuntu-"}
+        for leg, name in zip(self.legs, self.names):
+            if name in MATRIX_REQUIRED:
+                self.assertTrue(
+                    leg["os"].startswith(expected[leg["platform"]]),
+                    f"{name!r} must run on {expected[leg['platform']]}*, saw {leg['os']!r}",
+                )
 
     def test_the_lint_gate_is_part_of_the_mirror(self) -> None:
         """Offline: the mirrored Lint context is the lint workflow's own
@@ -224,6 +236,17 @@ class TestWorkflowMatrix(unittest.TestCase):
                 f"the live ruleset does not require the mirrored {context!r}",
             )
 
+    def test_no_standalone_build_check_remains(self) -> None:
+        """The sdist + wheel build rides INSIDE each Tests leg
+        (2026-12-20): the standalone job ran on Windows only, so Linux
+        never built the artifacts. No job may carry the old check's name
+        — a ruleset waiting on "Build sdist + wheel" would block every
+        merge, because nothing reports it anymore."""
+        doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertNotIn("build", doc["jobs"])
+        job_names = [job.get("name") for job in doc["jobs"].values()]
+        self.assertNotIn("Build sdist + wheel", job_names)
+
 
 class TestWorkflowSteps(unittest.TestCase):
     """How the job's steps run."""
@@ -244,6 +267,21 @@ class TestWorkflowSteps(unittest.TestCase):
         # identified by its action — it carries no name)
         names = [s.get("name") or s["uses"] for s in self.steps]
         self.assertEqual(sorted(names), sorted(set(names)))
+
+    def test_the_build_rides_every_leg(self) -> None:
+        """One build step in the job every matrix leg shares: both
+        platforms build the sdist + wheel (the pyproject inventory
+        contract) — after the exact-lock install, before the suite, so a
+        packaging break fails fast (2026-12-20)."""
+        runs = [str(step.get("run", "")) for step in self.steps]
+        builds = [r for r in runs if "uv build" in r]
+        self.assertEqual(len(builds), 1, "exactly one build step, shared by every leg")
+        names = [step.get("name") for step in self.steps]
+        build_name = "Build sdist + wheel (the pyproject inventory contract)"
+        install_name = "Install dependencies (exact lock; fails on pyproject/lock drift)"
+        suite_name = "Unit / integration / simulation / stress tests (coverage)"
+        self.assertLess(names.index(install_name), names.index(build_name))
+        self.assertLess(names.index(build_name), names.index(suite_name))
 
     def test_no_step_invokes_a_bare_python3(self) -> None:
         # `python3` is whichever interpreter the runner has on PATH, not
