@@ -174,6 +174,30 @@ def _error_state(title: str, exc: ApiUnavailable) -> Any:
     )
 
 
+def _status_facts(data: dict[str, Any]) -> list[tuple[str, str]]:
+    """The status page's (label, value) lines from ``ControlAPI.status()``.
+
+    The REAL payload contract: the accounts are a LIST, the suite
+    health rides the overseer line, and no 'status'/'plugins' keys ever
+    existed (the old page rendered a test stub's shape). An unmeasured
+    count is never rendered as a measured zero: with monitoring unwired
+    the payload carries ``"overseer": null``, and both the health and
+    the incident count read ``unknown`` (PR #48 review)."""
+    overseer = data.get("overseer")
+    if not isinstance(overseer, dict):
+        overseer = None
+    health = str(overseer.get("health", "unknown")) if overseer else "unknown"
+    incidents = overseer.get("incidents_open") if overseer else None
+    measured = isinstance(incidents, int) and not isinstance(incidents, bool)
+    return [
+        ("Health", health),
+        ("Accounts", str(len(data.get("accounts") or []))),
+        ("Open incidents", str(incidents) if measured else "unknown"),
+        ("Warnings", str(len(data.get("warnings") or []))),
+        ("Uptime", f"{data.get('uptime_s', 0):.0f}s"),
+    ]
+
+
 def _register_default_pages() -> None:
     """Register the built-in pages (imported lazily — flet at runtime)."""
 
@@ -186,21 +210,10 @@ def _register_default_pages() -> None:
         except ApiUnavailable as exc:
             return _error_state("System", exc)
 
-        # the REAL payload contract (ControlAPI.status): the accounts
-        # are a LIST, the suite health rides the overseer line, and no
-        # 'status'/'plugins' keys ever existed — the old page rendered
-        # the test stub's shape (audit R3, 2026-12-10)
-        overseer = data.get("overseer") or {}
-        accounts = data.get("accounts") or []
-        warnings = data.get("warnings") or []
         return ft.Column(
             [
                 ft.Text("System", size=24, weight=ft.FontWeight.BOLD),
-                ft.Text(f"Health: {overseer.get('health', 'unknown')}"),
-                ft.Text(f"Accounts: {len(accounts)}"),
-                ft.Text(f"Open incidents: {overseer.get('incidents_open', 0)}"),
-                ft.Text(f"Warnings: {len(warnings)}"),
-                ft.Text(f"Uptime: {data.get('uptime_s', 0):.0f}s"),
+                *(ft.Text(f"{label}: {value}") for label, value in _status_facts(data)),
                 ft.ElevatedButton(
                     "Emergency Stop",
                     icon=ft.Icons.STOP_CIRCLE,

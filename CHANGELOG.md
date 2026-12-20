@@ -528,6 +528,12 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The Flet status page no longer shows an unmeasured incident count as
+  zero: with monitoring unwired ``ControlAPI.status()`` carries
+  ``"overseer": null``, and the page read "Open incidents: 0". Health
+  and incident count read ``unknown`` there now, while an explicitly
+  reported zero stays 0; the lines come from a plain function the tests
+  can run without flet (PR #48 review).
 - On the REST surface, 404 now means the account is missing: every
   ``AccountError`` used to answer 404, including invalid names,
   duplicates, and invalid states such as starting an account that is

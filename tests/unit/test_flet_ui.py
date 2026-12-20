@@ -40,7 +40,11 @@ class ApiClientTests(unittest.TestCase):
         client = ApiClient(base_url="http://x")
         with mock.patch("libzentsuite.interfaces.ui.urlopen") as mock_open:
             mock_open.side_effect = HTTPError(
-                "http://x/api/status", 401, "invalid token", None, None  # type: ignore[arg-type]
+                "http://x/api/status",
+                401,
+                "invalid token",
+                None,
+                None,  # type: ignore[arg-type]
             )
             with self.assertRaises(ApiUnavailable) as ctx:
                 client.get("/api/status")
@@ -80,6 +84,47 @@ class PageRegistryTests(unittest.TestCase):
 
         self.assertIn("custom", PAGES)
         del PAGES["custom"]  # cleanup
+
+
+class StatusFactsTests(unittest.TestCase):
+    """The status page's lines are computed without flet, so they are
+    testable here. PR #48 review: with monitoring unwired the page read
+    "Open incidents: 0" for a count nobody measured."""
+
+    def test_unwired_monitoring_reads_unknown_never_zero(self) -> None:
+        from libzentsuite.interfaces.ui import _status_facts
+
+        facts = dict(
+            _status_facts({"overseer": None, "accounts": [], "warnings": [], "uptime_s": 1.0})
+        )
+        self.assertEqual(facts["Health"], "unknown")
+        self.assertEqual(facts["Open incidents"], "unknown")
+
+    def test_a_measured_zero_stays_zero(self) -> None:
+        from libzentsuite.interfaces.ui import _status_facts
+
+        facts = dict(
+            _status_facts(
+                {
+                    "overseer": {"health": "healthy", "incidents_open": 0},
+                    "accounts": [{"name": "a"}],
+                    "warnings": ["w"],
+                    "uptime_s": 61.4,
+                }
+            )
+        )
+        self.assertEqual(facts["Health"], "healthy")
+        self.assertEqual(facts["Open incidents"], "0")
+        self.assertEqual(facts["Accounts"], "1")
+        self.assertEqual(facts["Warnings"], "1")
+        self.assertEqual(facts["Uptime"], "61s")
+
+    def test_a_missing_count_is_unknown(self) -> None:
+        from libzentsuite.interfaces.ui import _status_facts
+
+        facts = dict(_status_facts({"overseer": {"health": "degraded"}}))
+        self.assertEqual(facts["Health"], "degraded")
+        self.assertEqual(facts["Open incidents"], "unknown")
 
 
 if __name__ == "__main__":
