@@ -4,7 +4,7 @@ The CI workflow's contracts that nothing online enforces.
 ``.github/workflows/tests.yml`` is read as data. What is pinned here:
 
 * the check names. master's ruleset requires each context BY NAME —
-  ``Tests / Windows (py-3.13)``, ``Tests / Linux (py-3.13)`` and
+  ``Windows (py-3.13)``, ``Linux (py-3.13)`` and
   ``Build docs`` — carried LITERALLY in the matrix template: a renamed
   leg never reports, and every pull request to master then waits on a
   check that does not exist.
@@ -53,15 +53,15 @@ CI_PYTHON = "3.13"
 #: either side changes.
 RULESET_CONTEXTS = (
     "Build docs",
-    f"Tests / Windows (py-{CI_PYTHON})",
-    f"Tests / Linux (py-{CI_PYTHON})",
+    f"Windows (py-{CI_PYTHON})",
+    f"Linux (py-{CI_PYTHON})",
 )
 
 #: The subset of the mirror that must be a LEG of the test matrix (the
 #: docs context is that check's own name, verified there).
 MATRIX_REQUIRED = (
-    f"Tests / Windows (py-{CI_PYTHON})",
-    f"Tests / Linux (py-{CI_PYTHON})",
+    f"Windows (py-{CI_PYTHON})",
+    f"Linux (py-{CI_PYTHON})",
 )
 
 #: ``python3`` as a whole shell word: not part of a path, a version,
@@ -295,7 +295,7 @@ class TestWorkflowSteps(unittest.TestCase):
         builds = [r for r in runs if "uv build" in r]
         self.assertEqual(len(builds), 1, "exactly one build step, shared by every leg")
         names = [step.get("name") for step in self.steps]
-        build_name = "Build sdist + wheel (the pyproject inventory contract)"
+        build_name = "Build sdist + wheel"
         install_name = "Install dependencies (exact lock; fails on pyproject/lock drift)"
         suite_name = "Unit / integration / simulation / stress tests (coverage)"
         self.assertLess(names.index(install_name), names.index(build_name))

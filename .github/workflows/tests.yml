@@ -15,12 +15,12 @@ defaults:
 
 jobs:
   # The leg names are load-bearing: master's ruleset requires each
-  # context BY NAME — "Tests / Windows (py-3.13)" and "Tests / Linux
-  # (py-3.13)" — carried LITERALLY in the matrix template, no logic a
-  # ruleset cannot follow. Lint runs INSIDE each leg (owner decision
-  # 2026-12-20): ruff, the export sync and the pyright ratchet are
-  # steps of the tests, not a separate check. The sdist + wheel build
-  # (the pyproject inventory contract) rides each leg too.
+  # context BY NAME — "Windows (py-3.13)" and "Linux (py-3.13)" —
+  # carried LITERALLY in the matrix template, no logic a ruleset cannot
+  # follow. Lint runs INSIDE each leg (owner decision 2026-12-20): ruff,
+  # the export sync and the pyright ratchet are steps of the tests, not
+  # a separate check. The sdist + wheel build (the pyproject inventory
+  # contract) rides each leg too.
   tests:
     name: "${{ matrix.platform }} (py-3.13)"
     strategy:
