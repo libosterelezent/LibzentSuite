@@ -1,4 +1,4 @@
-name: build
+name: Release
 
 # The release pipeline: a pushed v* tag builds the sdist + wheel from
 # the exact tag and attaches them to a GitHub release (notes pulled
