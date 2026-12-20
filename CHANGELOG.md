@@ -185,6 +185,13 @@ nothing can ship until that hold is lifted; see
   ``chain_runs`` only grows; without the index both were full scans
   (PR #48 review). The integration contract's stated head, which still
   read v16, is corrected.
+- The dependency refresh (issue #45's weekly probe): cryptography
+  50.0.2 → 51.0.1 (the credential-encryption library's major bump —
+  the key-handling, rotation, and decrypt battery re-verified green),
+  protobuf 7.37.0, uvicorn 0.56.0, schemathesis 4.35.3, platformdirs,
+  python-discovery, virtualenv, and the lock's resolution-marker
+  metadata. Lock and requirements.txt regenerated together (the
+  export is derived, never hand-edited).
 - The Discord fork dependency is pinned: the pyproject declaration
   carried the fork's moving default branch while the lock resolved
   one commit — the declaration now pins the locked SHA (a8873b510ad1),
