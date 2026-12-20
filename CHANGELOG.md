@@ -179,6 +179,14 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
+- The CI gate is the ``Tests`` workflow reading as three checks —
+  ``Build docs`` and the two platform legs ``Windows (py-3.13)`` and
+  ``Linux (py-3.13)`` — and the master ruleset requires exactly those
+  three, in that order. Lint is no longer a check of its own (its
+  workflow is gone): ruff, the requirements.txt export sync and the
+  pyright ratchet run as steps inside each leg, so a lint failure fails
+  the leg's check on both platforms — lint used to run on Linux only.
+  The sdist + wheel build rides each leg as before.
 - The sdist + wheel build rides both CI test legs now: the standalone
   build job ran on Windows only, so Linux never built the artifacts.
   Each platform leg builds them (the pyproject inventory contract) and

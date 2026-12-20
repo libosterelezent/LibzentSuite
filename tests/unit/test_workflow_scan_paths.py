@@ -29,9 +29,11 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 #: ruff check / ruff format). Step names are pinned by name: a renamed
 #: step must carry this module's contract with it.
 SCAN_TOOLS: dict[tuple[str, str], tuple[str, bool]] = {
-    ("lint.yml", "Ruff lint (production tree)"): ("ruff", True),
-    ("lint.yml", "Ruff format check (production tree)"): ("ruff", True),
-    ("lint.yml", "Pyright ratchet (.github/pyright-baseline)"): ("pyright", False),
+    # the lint surfaces moved from lint.yml into each Tests leg when
+    # lint became a step (2026-12-20); the step names traveled unchanged
+    ("tests.yml", "Ruff lint (production tree)"): ("ruff", True),
+    ("tests.yml", "Ruff format check (production tree)"): ("ruff", True),
+    ("tests.yml", "Pyright ratchet (.github/pyright-baseline)"): ("pyright", False),
     ("tests.yml", "Unit / integration / simulation / stress tests (coverage)"): (
         "pytest",
         False,

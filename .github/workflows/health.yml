@@ -16,14 +16,11 @@ permissions:
 jobs:
   suite-bitrot:
     name: Full gate on a fresh runner
-    # Reuses the entire tests.yml gate (the test matrix, docs, build) —
-    # one source of truth, zero duplication. The lint gate rides its
-    # own reusable workflow (suite-lint below), split out 2026-12-07.
+    # Reuses the entire tests.yml gate (both platform legs with lint
+    # and the build, plus docs) — one source of truth, zero
+    # duplication. Lint rode its own reusable workflow from the
+    # 2026-12-07 split until 2026-12-20; it is a step of each leg now.
     uses: ./.github/workflows/tests.yml
-
-  suite-lint:
-    name: Lint gate on a fresh runner
-    uses: ./.github/workflows/lint.yml
 
   action-pins:
     name: Action pins still valid
