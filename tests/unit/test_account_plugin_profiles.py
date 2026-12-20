@@ -269,6 +269,12 @@ class FacadeSurface(unittest.IsolatedAsyncioTestCase):
         (SQLite keeps the text) and then break EVERY later read of the
         row — the repo's int() coercion raised on the whole list. It
         dies at the boundary now, on both the create and the update."""
+        # the update half needs a real row (PR #48 review): without one,
+        # a missing profile raises the same ValueError family, and the
+        # rejection assertions would keep passing with the validation
+        # removed
+        made = await self.api.account_plugin_profile_create("alpha", "exporter", "main")
+        self.assertEqual(made["schema_version"], 1)
         for bad in ("abc", 0, -1, True, 1.5, [1]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 await self.api.account_plugin_profile_create(
@@ -278,6 +284,12 @@ class FacadeSurface(unittest.IsolatedAsyncioTestCase):
                 await self.api.account_plugin_profile_update(
                     "alpha", "exporter", "main", schema_version=bad
                 )
+            kept = await self.api.account_plugin_profile_get("alpha", "exporter", "main")
+            assert kept is not None
+            self.assertEqual(kept["schema_version"], 1)  # the row never moved
+            self.assertIsNone(
+                await self.api.account_plugin_profile_get("alpha", "exporter", "typed")
+            )  # and the refused create stored nothing
 
     async def test_mistyped_description_and_settings_are_refused(self) -> None:
         for bad in (123, ["x"], b"y"):

@@ -19,10 +19,8 @@ plugin-state kind, never the framework's own wiring).
 
 from __future__ import annotations
 
-import asyncio
 import shutil
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -87,18 +85,14 @@ class CrashRecoverySweepOrderTests(unittest.IsolatedAsyncioTestCase):
         # --- life two: the crash recovery ---
         fw2 = await self._boot()
         try:
-            # the FIRST sweep delivered during boot — no periodic tick
-            # can fire this early, so this pins the boot sweep itself:
-            # the signal is neither pending forever nor silently lost
-            deadline = time.monotonic() + 5.0
-            runs: list[dict[str, Any]] = []
-            while time.monotonic() < deadline:
-                pending = await fw2.database.signals.pending(limit=10)
-                runs = await fw2.database.workspaces.chain_runs(workspace="ws")
-                if not pending and runs:
-                    break
-                await asyncio.sleep(0.02)
-            self.assertEqual(await fw2.database.signals.pending(limit=10), [])
+            # build() awaits the recovery sweep before it returns, so AT
+            # THE BOOT BOUNDARY the recovered signal is already delivered.
+            # Queried directly, with no polling: a loop would also pass if
+            # the sweep moved into a background task and finished later
+            # (PR #48 review)
+            pending = await fw2.database.signals.pending(limit=10)
+            runs = await fw2.database.workspaces.chain_runs(workspace="ws")
+            self.assertEqual(pending, [], "the recovered signal is still pending after boot")
             self.assertEqual(len(runs), 1, "the recovered signal never fired its chain")
 
             # the step's failure (the account never started, so its
