@@ -131,6 +131,12 @@ class _ScheduleRepository(Protocol):
     ) -> None: ...
 
 
+#: the revision a schedule row is born with — the table default, and
+#: ``_LiveSchedule.revision``'s start. While a row still carries it, no
+#: engine write has ever landed on that row.
+_BIRTH_REVISION = 1
+
+
 @dataclass
 class _LiveSchedule:
     """The scheduler's private record of one schedule — every mutable
@@ -157,7 +163,7 @@ class _LiveSchedule:
     execution_id: str | None = None
     #: the optimistic-concurrency revision (every persisted write
     #: carries it; a mismatch means another writer moved first)
-    revision: int = 1
+    revision: int = _BIRTH_REVISION
 
     def snapshot(self) -> TaskSchedule:
         """The frozen domain view of this schedule's current state."""
@@ -338,32 +344,14 @@ class TaskScheduler:
                     rejection_reason=f"the schedule could not be persisted: {exc}",
                 )
             # m5 (audit 2026-12-10): an operator cancel/pause that raced
-            # this await mutated the live state and fired its
-            # fire-and-forget transition BEFORE the row existed (that
-            # write found nothing, swallowed) — the create then
-            # committed the PRE-await snapshot, and a restart
-            # resurrected a cancelled schedule as ACTIVE. The repair:
-            # an AWAITED write lands the live state on the row at the
-            # revision it was created with, and the live counter
-            # resyncs to the row (the raced transitions counted against
-            # a row that never saw them).
+            # the create await above fired its fire-and-forget transition
+            # BEFORE the row existed — that write found nothing, and the
+            # create then committed the PRE-await snapshot: a restart
+            # resurrected a cancelled schedule as ACTIVE. The repair lands
+            # the live state on the row; _repair_raced_create owns its two
+            # interleavings (the review round, 2026-12-20).
             if live.state.value != entry["state"]:
-                try:
-                    row = await self._repository.get(final_id)
-                    row_revision = int(row.get("revision", 1)) if row is not None else 1
-                    await self._repository.transition_state(
-                        final_id,
-                        live.state.value,
-                        reason="operator transition raced the create",
-                        revision=row_revision,
-                    )
-                    live.revision = row_revision + 1
-                except Exception:
-                    LOG.exception(
-                        "post-create state repair failed for %s — the row"
-                        " may resurrect on restart; reconcile it",
-                        live.schedule_id,
-                    )
+                await self._repair_raced_create(self._repository, final_id, live)
         self._publish(TaskScheduleCreated, live)
         self._push(live)  # may complete instantly: a past window ends it
         self._ensure_timer()
@@ -373,6 +361,77 @@ class TaskScheduler:
             state=TaskScheduleState.ACTIVE,
             next_run_at=_dt_from_ts(start),
         )
+
+    async def _repair_raced_create(
+        self, repository: _ScheduleRepository, schedule_id: str, live: _LiveSchedule
+    ) -> None:
+        """Land a raced operator transition on the row its create outran
+        (m5, audit 2026-12-10) — and nothing else.
+
+        A transition that fired before the row existed is lost for good:
+        its revision sits ahead of the row forever, so every later write
+        of the schedule misses the revision guard too. This is the one
+        place the counter is rewound. Two interleavings, found by the
+        review round of 2026-12-20, shape the method:
+
+        * A REPLACEMENT may have claimed the id meanwhile: a terminal
+          schedule is re-created under the same id, and its
+          ``INSERT OR REPLACE`` resets the row. This live instance no
+          longer owns the id, so it must not write at all.
+        * The decision and the reservation share one synchronous
+          section. ``live.revision`` is reserved BEFORE the write is
+          awaited (the engine's own ``_transition`` discipline), so a
+          transition firing while the write is in flight queues behind
+          it at the next revision instead of racing it.
+
+        The row is read once. A row still at its birth revision has
+        never been written, so every raced transition was lost and the
+        repair is needed. A row past it already tracks memory through
+        the engine's own writes (the raced transition's write landed
+        after the create): it is left alone, because rewinding a working
+        counter is what loses the next transition.
+        """
+        try:
+            row = await repository.get(schedule_id)
+        except Exception as exc:
+            LOG.warning(
+                "post-create state repair could not read %s (%s: %s) — the row"
+                " is the recovery truth; reconcile it",
+                schedule_id,
+                type(exc).__name__,
+                exc,
+            )
+            return
+        # the synchronous section: no transition, replacement claim, or
+        # competing write can interleave between these checks and the
+        # reservation
+        if self._schedules.get(schedule_id) is not live:
+            return  # a replacement owns the id: the row is its own
+        row_revision = (
+            int(row.get("revision", _BIRTH_REVISION)) if row is not None else _BIRTH_REVISION
+        )
+        if row_revision != _BIRTH_REVISION:
+            return  # an engine write already landed: the accounting is intact
+        live.revision = row_revision + 1  # reserved before the write is awaited
+        try:
+            await repository.transition_state(
+                schedule_id,
+                live.state.value,
+                reason="operator transition raced the create",
+                revision=row_revision,
+            )
+        except Exception as exc:
+            # a transition whose own write landed between the read and
+            # this one moved the row past the revision read here: the
+            # guard refuses, correctly, and the row already tracks memory
+            LOG.warning(
+                "post-create state repair for %s did not land (%s: %s) — another"
+                " writer moved the row first, or the write failed; the row is the"
+                " recovery truth, reconcile it if it disagrees",
+                schedule_id,
+                type(exc).__name__,
+                exc,
+            )
 
     def cancel_schedule(
         self, schedule_id: str, *, cancel_running: bool = False

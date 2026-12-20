@@ -528,6 +528,14 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- The review round over the task-runtime robustness batch (2 findings,
+  both in the create-race repair): the repair no longer writes once a
+  replacement schedule has claimed the id (its ``INSERT OR REPLACE``
+  resets the row, and the original's CANCELLED state landed on the
+  replacement's row), and it stands down when an engine write has
+  already moved the row. It used to reserve the revision only after its
+  write returned, so a resume firing mid-write reused that revision and
+  was refused.
 - The Task Runtime's robustness second round (concurrency audit):
   a FAILED ``stop()`` was permanently wedged — the stop latch held the
   stale exception, every later stop() re-joined and re-raised it, and

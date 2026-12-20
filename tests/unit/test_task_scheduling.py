@@ -554,6 +554,8 @@ class DurableScheduleTests(SchedulerTestCase):
         ]
         self.assertEqual(len(schedules), 1)
         self.assertIs(schedules[0].state, TaskScheduleState.ACTIVE)
+
+
 class SchedulingRobustnessTests(SchedulerTestCase):
     """The scheduling audit trio (2026-12-10): an unguarded bus publish
     killed the timer task; a dying outcome tail wedged the one-active
@@ -643,6 +645,7 @@ class SchedulingRobustnessTests(SchedulerTestCase):
         await asyncio.sleep(0.15)
         # ONE occurrence ran; the dead tail did not double-dispatch
         self.assertEqual(len(calls), 1)
+
     async def test_stop_propagates_the_callers_cancellation(self) -> None:
         """m4: the old suppress(CancelledError) ate the CALLER's
         cancellation together with the inner timer's — a cancelled stop
@@ -672,6 +675,86 @@ class SchedulingRobustnessTests(SchedulerTestCase):
         # the stubborn timer finishes its slow unwind on its own
         with contextlib.suppress(asyncio.CancelledError):
             await timer
+
+
+_REPAIR_REASON = "operator transition raced the create"
+
+
+class _RevisionedRows:
+    """The schedule repository's write contract, in memory: one row per
+    id (a create REPLACES the row and resets its revision to its birth
+    value) and revision-guarded transitions that raise on a missing row
+    or a stale revision. The gates park the first create, the first
+    transition write, the first read, and the repair's own write, so a
+    test can sequence the interleavings the review round found."""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.create_gate = asyncio.Event()
+        self.create_gate.set()
+        self.first_create_started = asyncio.Event()
+        self.first_write_gate = asyncio.Event()
+        self.first_write_gate.set()
+        self.read_gate = asyncio.Event()
+        self.read_gate.set()
+        self.first_read_started = asyncio.Event()
+        self.first_read_done = asyncio.Event()
+        self.repair_write_started = asyncio.Event()
+        self.repair_write_gate = asyncio.Event()
+        self.repair_write_gate.set()
+        self.repair_write_done = asyncio.Event()
+        self._creates = 0
+        self._writes = 0
+        self._reads = 0
+
+    async def create(self, entry: dict[str, Any]) -> None:
+        self._creates += 1
+        if self._creates == 1:
+            self.first_create_started.set()
+            await self.create_gate.wait()
+        self.rows[entry["schedule_id"]] = {**entry, "revision": 1}
+
+    async def get(self, schedule_id: str) -> dict[str, Any] | None:
+        self._reads += 1
+        if self._reads == 1:
+            self.first_read_started.set()
+            await self.read_gate.wait()
+        self.first_read_done.set()
+        row = self.rows.get(schedule_id)
+        return dict(row) if row is not None else None
+
+    async def transition_state(
+        self, schedule_id: str, state: str, *, reason: str = "", revision: int
+    ) -> None:
+        if reason == _REPAIR_REASON:
+            self.repair_write_started.set()
+            await self.repair_write_gate.wait()
+        else:
+            self._writes += 1
+            if self._writes == 1:
+                await self.first_write_gate.wait()
+            # one connection runs writes in issue order: a transition
+            # issued while the repair's write is in flight queues behind it
+            while self.repair_write_started.is_set() and not self.repair_write_done.is_set():
+                await asyncio.sleep(0)
+        row = self.rows.get(schedule_id)
+        if row is None:
+            raise RuntimeError(f"unknown schedule row {schedule_id!r}")
+        if row["revision"] != revision:
+            raise RuntimeError(f"stale revision {revision} for {schedule_id!r}")
+        row["state"] = state
+        row["revision"] = revision + 1
+        if reason == _REPAIR_REASON:
+            self.repair_write_done.set()
+
+    async def record_dispatch(self, _schedule_id: str, **_kwargs: Any) -> None:
+        return None
+
+    async def record_outcome(self, _schedule_id: str, **_kwargs: Any) -> None:
+        return None
+
+    async def list_schedules(self, **_kwargs: Any) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.rows.values()]
 
 
 class ScheduleRecoveryRobustnessTests(DurableScheduleTests):
@@ -727,6 +810,83 @@ class ScheduleRecoveryRobustnessTests(DurableScheduleTests):
         await runner.start()  # must not raise
         self.assertIsNotNone(runner.get_schedule("good-1"))
         self.assertIsNone(runner.get_schedule("bad-1"))
+
+    async def test_a_replacement_owning_the_id_is_never_cancelled_by_the_repair(
+        self,
+    ) -> None:
+        """Review round (2026-12-20): a terminal schedule can be re-created
+        under the same id, and its INSERT OR REPLACE resets the row's
+        revision. The original's repair, parked on its read, must not
+        write its CANCELLED state onto the replacement's row."""
+        repo = _RevisionedRows()
+        repo.create_gate.clear()  # the original's create parks
+        repo.read_gate.clear()  # the original's repair read parks
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        spec = {
+            "payload": {},
+            "recurrence": Recurrence(every_s=60.0, starts_at=_utc_after(60)),
+            "schedule_id": "twice",
+        }
+        original = asyncio.get_running_loop().create_task(
+            runner.schedule("example_plugin", "collect_data", **spec)
+        )
+        await repo.first_create_started.wait()
+        result = runner._scheduler.cancel_schedule("twice")
+        self.assertTrue(result.accepted)  # lost: no row exists yet
+        repo.create_gate.set()  # the original's row lands: active
+        await repo.first_read_started.wait()  # the repair is parked on its read
+        replacement = await runner.schedule("example_plugin", "collect_data", **spec)
+        self.assertTrue(replacement.accepted)  # it claims the id and replaces the row
+        repo.read_gate.set()  # the repair's read returns the REPLACEMENT's row
+        self.assertTrue((await original).accepted)
+        row = repo.rows["twice"]
+        self.assertEqual((row["state"], row["revision"]), ("active", 1))
+        self.assertIs(runner.get_schedule("twice").state, TaskScheduleState.ACTIVE)
+
+    async def test_a_resume_racing_the_repair_is_not_lost(self) -> None:
+        """Review round (2026-12-20): when the raced pause's write lands
+        after the create, the row already tracks memory and the repair
+        must stand down. It used to write at the row's revision and
+        reserve the live counter only afterwards, so a resume firing
+        mid-write reused that revision and was refused."""
+        repo = _RevisionedRows()
+        repo.create_gate.clear()
+        repo.first_write_gate.clear()  # the pause's write lands AFTER the create
+        repo.read_gate.clear()
+        repo.repair_write_gate.clear()
+        runner = self.make_repo_runner(repo)
+        self.registry.register(_definition())
+        first = asyncio.get_running_loop().create_task(
+            runner.schedule(
+                "example_plugin",
+                "collect_data",
+                payload={},
+                recurrence=Recurrence(every_s=60.0, starts_at=_utc_after(60)),
+                schedule_id="late",
+            )
+        )
+        await repo.first_create_started.wait()
+        self.assertTrue(runner._scheduler.pause_schedule("late").accepted)
+        repo.create_gate.set()  # the row lands: active
+        await repo.first_read_started.wait()  # the repair is parked on its read
+        repo.first_write_gate.set()  # NOW the pause's write lands: paused, revision 2
+        for _ in range(10):
+            await asyncio.sleep(0)
+        repo.read_gate.set()  # the repair reads the row the pause already moved
+        await repo.first_read_done.wait()
+        for _ in range(20):
+            await asyncio.sleep(0)  # the repair decides; the old code parks in its write
+        self.assertTrue(runner._scheduler.resume_schedule("late").accepted)
+        repo.repair_write_gate.set()  # only the old code ever waited here
+        self.assertTrue((await first).accepted)
+        for _ in range(20):
+            await asyncio.sleep(0)  # the writes settle
+        row = repo.rows["late"]
+        live = runner._scheduler._schedules["late"]
+        self.assertEqual(row["state"], "active")  # the resume was not lost
+        self.assertEqual(row["revision"], live.revision)  # the counter tracks the row
+        self.assertIs(live.state, TaskScheduleState.ACTIVE)
 
 
 if __name__ == "__main__":
