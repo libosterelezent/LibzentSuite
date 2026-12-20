@@ -181,10 +181,13 @@ nothing can ship until that hold is lifted; see
 ### Changed
 - The CI test jobs carry their check names literally as matrix
   ``job_name`` entries — ``Windows / Tests (Py-3.13)`` and ``Linux /
-  Tests (Py-3.13)`` — and the master ruleset follows in lockstep: those
-  two and ``Lint`` are the required checks now. Same floor (both
-  platforms plus lint), renamed from ``Tests (3.13, windows/linux)``;
-  no pull request was open during the rename, so nothing was stranded
+  Tests (Py-3.13)`` — and the master ruleset follows in lockstep: the
+  required checks are now the four gate checks in reading order —
+  ``Docs build (Sphinx, warnings as errors)``, ``Lint``,
+  ``Linux / Tests (Py-3.13)``, ``Windows / Tests (Py-3.13)`` (the
+  platform-first naming makes the four sort adjacently in the Checks
+  tab, and the docs build joining the required set raises the floor).
+  No pull request was open during the rename, so nothing was stranded
   waiting on a check that no longer reports.
 - The sdist + wheel build rides both CI test legs now: the standalone
   build job ran on Windows only, so Linux never built the artifacts.
