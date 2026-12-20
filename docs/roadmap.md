@@ -28,8 +28,8 @@ orchestration. Plugins stay independent of the interface layer.
 **1,715 tests green, CI green, pyright ZERO** (equality ratchet at
 `.github/pyright-baseline`). The project is platform-independent: one
 suite, no platform-only modules, green on Linux and native Windows.
-CI runs it on Windows (the owner's platform, the required leg) and
-Linux on 3.13; the local
+CI runs it on Windows (the owner's platform) and Linux on 3.13 — both
+legs required by the master ruleset; the local
 (`scripts/preflight.sh`, bash) proves the fast checks on any machine.
 pytest + xdist owns the runner (`-n auto --dist loadscope`); mypy
 retired with both its trees at ZERO, its pyproject section removed.
