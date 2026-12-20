@@ -187,6 +187,9 @@ nothing can ship until that hold is lifted; see
   ``Linux / Tests (Py-3.13)``, ``Windows / Tests (Py-3.13)`` (the
   platform-first naming makes the four sort adjacently in the Checks
   tab, and the docs build joining the required set raises the floor).
+  The workflow's own name is ``Gate`` now: the Checks tab used to group
+  every check under a literal ``Tests`` header, writing the word twice
+  for each leg.
   No pull request was open during the rename, so nothing was stranded
   waiting on a check that no longer reports.
 - The sdist + wheel build rides both CI test legs now: the standalone
