@@ -528,6 +528,13 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- An interrupted plugin-data write rolls back before releasing the store
+  lock: a write cancelled mid-statement used to leave SQLite's write
+  transaction open when the task lock went free, so the writer lock
+  blocked every other connection to the file until a later operation
+  happened to commit, and that commit would also have landed whatever the
+  interrupted statement left behind. Every write now rolls back on any
+  exit that is not a commit, cancellation included (PR #48 review).
 - A schedule replaced under its own id no longer reaches the heap: a
   terminal schedule can be re-created under the same id, and the
   cancelled original's ``schedule()`` call, resuming after its create

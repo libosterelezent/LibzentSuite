@@ -27,6 +27,59 @@ from libzentsuite.database.plugin_data import PLUGIN_GLOBAL, PluginDataStore, Ve
 TOKEN = "MTMxNzg1MDk2MTY4Mjg5NDkxOA.GmW8Wg.qG4vmMjd"
 
 
+class _PausedStatement:
+    """What the real ``conn.execute(...)`` returns — an async context
+    manager that can also be awaited — with the pause sitting right
+    AFTER the statement ran."""
+
+    def __init__(self, owner: "_PausingConn", sql: str, params: Any) -> None:
+        self._owner = owner
+        self._sql = sql
+        self._params = params
+        self._cursor: Any = None
+
+    async def _run(self) -> Any:
+        self._cursor = await self._owner._conn.execute(self._sql, self._params)
+        await self._owner._pause_after(self._sql, self._cursor)
+        return self._cursor
+
+    def __await__(self) -> Any:
+        return self._run().__await__()
+
+    async def __aenter__(self) -> Any:
+        return await self._run()
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        if self._cursor is not None:  # the real cursor's own exit
+            await self._cursor.close()
+
+
+class _PausingConn:
+    """The real connection, delegated — except that the FIRST statement
+    carrying ``marker`` runs and then parks until released: a write
+    interrupted at a chosen point."""
+
+    def __init__(self, conn: Any, marker: str) -> None:
+        self._conn = conn
+        self._marker = marker
+        self.at_marker = asyncio.Event()
+        self.release = asyncio.Event()
+        self._paused = False
+
+    def execute(self, sql: str, params: Any = ()) -> _PausedStatement:
+        return _PausedStatement(self, sql, params)
+
+    async def _pause_after(self, sql: str, cursor: Any) -> None:
+        if not self._paused and self._marker in sql:
+            self._paused = True
+            await cursor.close()
+            self.at_marker.set()
+            await self.release.wait()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
 class PluginDataStoreTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -234,6 +287,34 @@ class PluginDataStoreTests(unittest.IsolatedAsyncioTestCase):
         doc = await store.put("a", "p", "0", "0", {})
         self.assertEqual(doc["version"], 1)
         await store.close()
+
+    async def test_an_interrupted_write_rolls_back_before_releasing_the_guard(
+        self,
+    ) -> None:
+        """PR #48 review, major: a write cancelled mid-statement used to
+        release the store lock with SQLite's write transaction still open.
+        The writer lock then blocked every other connection to the file,
+        and the connection's next commit would land whatever the
+        interrupted statement left behind."""
+        conn = self.store._conn
+        assert conn is not None
+        pause = _PausingConn(conn, marker="INSERT INTO plugin_data")
+        self.store._conn = pause  # type: ignore[assignment]
+        write = asyncio.get_running_loop().create_task(self.store.put("a", "p", "1", "1", {"v": 1}))
+        await asyncio.wait_for(pause.at_marker.wait(), timeout=5.0)
+        self.assertTrue(conn.in_transaction)  # the INSERT ran, uncommitted
+        write.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await write
+        # rolled back on the way out: nothing of the interrupted write
+        # survives, on this connection or in the file
+        self.assertFalse(conn.in_transaction)
+        self.store._conn = conn
+        self.assertIsNone(await self.store.get("a", "p", guild_id="1", channel_id="1"))
+        other = PluginDataStore(self.path)
+        await other.connect()
+        await asyncio.wait_for(other.put("a", "p", "2", "2", {"v": 2}), timeout=5.0)
+        await other.close()
 
 
 class FacadeScopeTests(unittest.IsolatedAsyncioTestCase):

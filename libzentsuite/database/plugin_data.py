@@ -200,6 +200,16 @@ class PluginDataStore:
         return self._conn
 
     @staticmethod
+    async def _rollback_quietly(conn: aiosqlite.Connection) -> None:
+        """Best-effort rollback on the way out of an interrupted write:
+        the exception or cancellation already in flight is the one that
+        matters, so a rollback that itself fails is logged, never raised."""
+        try:
+            await conn.rollback()
+        except Exception:
+            LOG.exception("plugin-data rollback failed after an interrupted write")
+
+    @staticmethod
     def _validate_scope(guild_id: str, channel_id: str) -> None:
         for name, value in (("guild_id", guild_id), ("channel_id", channel_id)):
             if not isinstance(value, str) or not (value == PLUGIN_GLOBAL or value.isdigit()):
@@ -338,22 +348,32 @@ class PluginDataStore:
         conn = self._require_conn()
         now = time.time()
         async with self._guard:
-            if expected_version is None:
-                version = await self._put_last_write_wins(
-                    conn, account, plugin, guild_id, channel_id, payload, now
-                )
-            else:
-                version = await self._put_guarded(
-                    conn,
-                    account,
-                    plugin,
-                    guild_id,
-                    channel_id,
-                    payload,
-                    now,
-                    expected_version,
-                )
-            await conn.commit()
+            try:
+                if expected_version is None:
+                    version = await self._put_last_write_wins(
+                        conn, account, plugin, guild_id, channel_id, payload, now
+                    )
+                else:
+                    version = await self._put_guarded(
+                        conn,
+                        account,
+                        plugin,
+                        guild_id,
+                        channel_id,
+                        payload,
+                        now,
+                        expected_version,
+                    )
+                await conn.commit()
+            except BaseException:
+                # an interrupted write — a cancellation included — must
+                # not release the guard with SQLite's write transaction
+                # still open: the writer lock would then block every other
+                # connection to the file, and this connection's next commit
+                # would land whatever the interrupted statement left behind
+                # (PR #48 review, 2026-12-20)
+                await self._rollback_quietly(conn)
+                raise
         return {
             "account": account,
             "plugin": plugin,
@@ -475,13 +495,17 @@ class PluginDataStore:
         self._validate_scope(guild_id, channel_id)
         async with self._guard:
             conn = self._require_conn()
-            async with conn.execute(
-                "DELETE FROM plugin_data WHERE account=? AND plugin=?"
-                " AND guild_id=? AND channel_id=?",
-                (account, plugin, guild_id, channel_id),
-            ) as cur:
-                removed = cur.rowcount > 0
-            await conn.commit()
+            try:
+                async with conn.execute(
+                    "DELETE FROM plugin_data WHERE account=? AND plugin=?"
+                    " AND guild_id=? AND channel_id=?",
+                    (account, plugin, guild_id, channel_id),
+                ) as cur:
+                    removed = cur.rowcount > 0
+                await conn.commit()
+            except BaseException:
+                await self._rollback_quietly(conn)
+                raise
             return removed
 
     async def drop_account(self, account: str) -> int:
@@ -497,10 +521,14 @@ class PluginDataStore:
             raise PluginError("drop_account needs a non-empty account name")
         async with self._guard:
             conn = self._require_conn()
-            async with conn.execute(
-                "DELETE FROM plugin_data WHERE account=?",
-                (str(account).strip(),),
-            ) as cur:
-                removed = int(cur.rowcount or 0)
-            await conn.commit()
+            try:
+                async with conn.execute(
+                    "DELETE FROM plugin_data WHERE account=?",
+                    (str(account).strip(),),
+                ) as cur:
+                    removed = int(cur.rowcount or 0)
+                await conn.commit()
+            except BaseException:
+                await self._rollback_quietly(conn)
+                raise
             return removed
