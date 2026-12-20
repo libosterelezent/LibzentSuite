@@ -74,7 +74,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from ..errors import AccountError, CredentialsError, SchedulerError
+from ..errors import AccountError, AccountNotFound, CredentialsError, SchedulerError
 from ..event_bus import (
     AccountConnected,
     AccountDisconnected,
@@ -655,7 +655,7 @@ class AccountManager:
         try:
             account = self._accounts.pop(name)
         except KeyError:
-            raise AccountError(f"unknown account {name!r}") from None
+            raise AccountNotFound(f"unknown account {name!r}") from None
         rt = account.runtime
         if rt.status in (
             AccountStatus.RUNNING,
@@ -1927,7 +1927,7 @@ class AccountManager:
         gen = rt.generation
         account = self._accounts.get(name)
         if account is None:
-            raise AccountError(f"unknown account {name!r}")
+            raise AccountNotFound(f"unknown account {name!r}")
         token = await self._resolve_token(account.record)
         if rt.generation != gen:
             raise _StaleGeneration(name, gen)
@@ -2232,7 +2232,7 @@ class AccountManager:
         """
         name = getattr(task, "account", None)
         if not isinstance(name, str) or name not in self._accounts:
-            raise AccountError(f"task targets unknown account {name!r}")
+            raise AccountNotFound(f"task targets unknown account {name!r}")
         account = self._accounts[name]
         rt = account.runtime
         if rt.status != AccountStatus.RUNNING or rt.client is None:
@@ -2849,7 +2849,9 @@ class AccountManager:
         except TypeError as exc:  # unhashable payloads via the dashboard
             raise AccountError(f"account name must be a string, got {name!r}") from exc
         if account is None:
-            raise AccountError(f"unknown account {name!r} (registered: {sorted(self._accounts)})")
+            raise AccountNotFound(
+                f"unknown account {name!r} (registered: {sorted(self._accounts)})"
+            )
         return account
 
     async def _repo_get(self, name: str) -> AccountRecord | None:

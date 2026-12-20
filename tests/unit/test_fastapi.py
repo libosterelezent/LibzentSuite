@@ -333,13 +333,24 @@ class DomainErrorMappingTests(unittest.TestCase):
 
         return build_app(NS(accounts_info=_accounts_info, status=_status), token="t")  # type: ignore[arg-type]
 
-    def test_account_error_maps_to_404(self) -> None:
-        from libzentsuite.core.errors import AccountError
+    def test_a_missing_account_maps_to_404(self) -> None:
+        from libzentsuite.core.errors import AccountNotFound
 
-        client = TestClient(self._app_raising(AccountError("unknown account 'ghost'")))
+        client = TestClient(self._app_raising(AccountNotFound("unknown account 'ghost'")))
         response = client.get("/api/accounts/ghost", headers={"X-API-Token": "t"})
         self.assertEqual(response.status_code, 404)
         self.assertIn("unknown account", response.json()["detail"])
+
+    def test_an_account_state_conflict_is_409_not_404(self) -> None:
+        """PR #48 review: AccountError also covers invalid names, duplicates
+        and invalid states. Starting an account that is already running
+        answered 404 for an account that exists."""
+        from libzentsuite.core.errors import AccountError
+
+        client = TestClient(self._app_raising(AccountError("account 'alpha' is already running")))
+        response = client.get("/api/accounts/alpha", headers={"X-API-Token": "t"})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("already running", response.json()["detail"])
 
     def test_value_error_maps_to_400(self) -> None:
         client = TestClient(
@@ -362,7 +373,9 @@ class DomainErrorMappingTests(unittest.TestCase):
         failure keeps its 500 (masked detail; the logs carry it)."""
         # raise_server_exceptions=False: the 500 must land as a
         # RESPONSE here, not re-raise into the test
-        client = TestClient(self._app_raising(RuntimeError("internal bug")), raise_server_exceptions=False)
+        client = TestClient(
+            self._app_raising(RuntimeError("internal bug")), raise_server_exceptions=False
+        )
         response = client.get("/api/accounts/ghost", headers={"X-API-Token": "t"})
         self.assertEqual(response.status_code, 500)
 

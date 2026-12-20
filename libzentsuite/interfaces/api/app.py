@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 from libzentsuite.core.errors import (
     AccountError,
+    AccountNotFound,
     CredentialsError,
     PluginError,
     SchedulerError,
@@ -273,15 +274,24 @@ def build_app(api: ControlAPI, *, token: str | None = None) -> FastAPI:
     # as plain 'error: ...' lines / 400 responses" — implemented for
     # this surface: the domain families carry safe, human-written
     # messages, so they map to honest 4xx responses (the CLI's
-    # render_error vocabulary as HTTP). AccountError's dominant case
-    # is an unknown account (404); the value-error families
-    # (SettingsValidationError, RatePolicyError, ProfileError...)
-    # are usage errors (400). Everything else keeps FastAPI's 500 —
-    # an internal failure never leaks its traceback, and the logs
-    # carry the detail.
+    # render_error vocabulary as HTTP). A missing account is 404
+    # (AccountNotFound); any other AccountError is a state or
+    # configuration conflict about an account that exists (409); the
+    # value-error families (SettingsValidationError, RatePolicyError,
+    # ProfileError...) are usage errors (400). Everything else keeps
+    # FastAPI's 500 — an internal failure never leaks its traceback, and
+    # the logs carry the detail.
     async def _domain_error_handler(request: Request, exc: Exception) -> JSONResponse:
         detail = " ".join(str(exc).split()) or type(exc).__name__
-        status = 404 if isinstance(exc, AccountError) else 400
+        if isinstance(exc, AccountNotFound):
+            status = 404
+        elif isinstance(exc, AccountError):
+            # "already running", "stop before removing", "already
+            # exists" — the account is there; the request conflicts with
+            # it (PR #48 review: this used to answer 404)
+            status = 409
+        else:
+            status = 400
         return JSONResponse(status_code=status, content={"detail": detail})
 
     for family in (AccountError, ValueError, PluginError, CredentialsError, SchedulerError):

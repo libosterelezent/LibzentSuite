@@ -528,6 +528,12 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- On the REST surface, 404 now means the account is missing: every
+  ``AccountError`` used to answer 404, including invalid names,
+  duplicates, and invalid states such as starting an account that is
+  already running. "No such account" raises ``AccountNotFound`` (a new
+  subclass) and keeps 404; the other account errors answer 409 (PR #48
+  review).
 - An interrupted plugin-data write rolls back before releasing the store
   lock: a write cancelled mid-statement used to leave SQLite's write
   transaction open when the task lock went free, so the writer lock
