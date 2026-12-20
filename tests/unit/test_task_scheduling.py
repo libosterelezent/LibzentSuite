@@ -572,9 +572,12 @@ class SchedulingRobustnessTests(SchedulerTestCase):
                 raise RuntimeError("bus publish exploded")
 
         calls: list[int] = []
+        ran_twice = asyncio.Event()
 
         async def collect(ctx: TaskContext, payload: Any) -> Any:
             calls.append(1)
+            if len(calls) >= 2:
+                ran_twice.set()
             return "done"
 
         self.bus = RaisingBus()
@@ -583,7 +586,11 @@ class SchedulingRobustnessTests(SchedulerTestCase):
             "example_plugin", "collect_data", payload={}, recurrence=Recurrence(every_s=0.01)
         )
         self.assertTrue(submission.accepted)
-        await asyncio.sleep(0.15)
+        # the SECOND occurrence is the proof that the timer survived the
+        # first one's publishing. Awaited as a checkpoint: the bound only
+        # turns a hang into a failure, where a fixed wait assumed that
+        # two 10ms intervals fit inside it (PR #48 review)
+        await asyncio.wait_for(ran_twice.wait(), timeout=5.0)
         self.assertGreaterEqual(len(calls), 2)
 
     async def test_a_dying_outcome_tail_releases_the_one_active_slot(self) -> None:
@@ -591,24 +598,21 @@ class SchedulingRobustnessTests(SchedulerTestCase):
         holding execution_id with no heap entry and no tail —
         recurring nothing, forever, in state ACTIVE."""
         calls: list[int] = []
+        ran_twice = asyncio.Event()
 
         async def collect(ctx: TaskContext, payload: Any) -> Any:
             calls.append(1)
+            if len(calls) >= 2:
+                ran_twice.set()
             return "done"
 
         class ExplodingWaitRunner(TaskRunner):
             async def wait(self, execution_id: str, timeout: float | None = None) -> Any:
                 # the REALISTIC dead tail: wait fails AFTER the work
                 # completed — the real wait raises only for records the
-                # runner no longer holds (evicted, terminal)
-                deadline = asyncio.get_running_loop().time() + 2.0
-                while asyncio.get_running_loop().time() < deadline:
-                    try:
-                        if self.get_status(execution_id).is_terminal:
-                            break
-                    except KeyError:
-                        break
-                    await asyncio.sleep(0.001)
+                # runner no longer holds (evicted, terminal). Parked on
+                # the execution's own completion event, never on a clock
+                await super().wait(execution_id, timeout)
                 raise RuntimeError("wait exploded after completion")
 
         self.registry.register(_definition(callable=collect))
@@ -617,8 +621,8 @@ class SchedulingRobustnessTests(SchedulerTestCase):
             "example_plugin", "collect_data", payload={}, recurrence=Recurrence(every_s=0.01)
         )
         self.assertTrue(submission.accepted)
-        await asyncio.sleep(0.15)
         # the slot released on every dead tail: recurrence continued
+        await asyncio.wait_for(ran_twice.wait(), timeout=5.0)
         self.assertGreaterEqual(len(calls), 2)
 
     async def test_a_dead_tail_while_the_execution_is_live_never_re_arms(self) -> None:
@@ -627,13 +631,21 @@ class SchedulingRobustnessTests(SchedulerTestCase):
         dispatch a second occurrence while the first runs. The schedule
         stays idle; the runner bug is logged at the source."""
         calls: list[int] = []
+        entered = asyncio.Event()
+        finished = asyncio.Event()
+        release = asyncio.Event()  # held by the test: the occurrence stays LIVE
+        tail_died = asyncio.Event()
 
         async def collect(ctx: TaskContext, payload: Any) -> Any:
             calls.append(1)
+            entered.set()
+            await release.wait()
+            finished.set()
             return "done"
 
         class LiveExplodingWaitRunner(TaskRunner):
             async def wait(self, execution_id: str, timeout: float | None = None) -> Any:
+                tail_died.set()
                 raise RuntimeError("wait exploded while live")
 
         self.registry.register(_definition(callable=collect))
@@ -642,9 +654,29 @@ class SchedulingRobustnessTests(SchedulerTestCase):
             "example_plugin", "collect_data", payload={}, recurrence=Recurrence(every_s=0.01)
         )
         self.assertTrue(submission.accepted)
-        await asyncio.sleep(0.15)
-        # ONE occurrence ran; the dead tail did not double-dispatch
+        # a failed assertion must not strand the occurrence on its gate
+        self.addAsyncCleanup(release.set)
+        schedule_id = submission.schedule_id
+        assert schedule_id is not None
+        engine = self.runner._scheduler
+
+        def armed_ids() -> list[str]:
+            return [entry[2] for entry in engine._heap]
+
+        # checkpoints, not a fixed wait: the occurrence is running (live
+        # by construction: it cannot finish while the gate holds) and its
+        # tail has died
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        await asyncio.wait_for(tail_died.wait(), timeout=5.0)
+        self.assertIsNone(engine._schedules[schedule_id].execution_id)  # the slot released...
+        # ...and nothing re-armed. A STATE, not a window: with no heap
+        # entry the timer has nothing to dispatch, however long it runs
+        self.assertNotIn(schedule_id, armed_ids())
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=5.0)
+        # ONE occurrence ran; the dead tail armed no successor
         self.assertEqual(len(calls), 1)
+        self.assertNotIn(schedule_id, armed_ids())
 
     async def test_stop_propagates_the_callers_cancellation(self) -> None:
         """m4: the old suppress(CancelledError) ate the CALLER's
@@ -655,24 +687,31 @@ class SchedulingRobustnessTests(SchedulerTestCase):
         runner = self.make_runner(_definition())
         engine = runner._scheduler  # the recurrence engine under test
 
+        unwinding = asyncio.Event()  # the timer took the stop's cancellation...
+        release = asyncio.Event()  # ...and stays in its handler until released
+        self.addAsyncCleanup(release.set)
+
         async def stubborn_timer() -> None:
-            # ignores ONE cancellation briefly: keeps the stop's join
-            # parked so the caller's cancel lands inside it
+            # ignores ONE cancellation: parks inside its handler for as
+            # long as the test needs, keeping the stop's join parked
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.sleep(0.05)
+                unwinding.set()
+                await release.wait()
                 raise
 
         timer = asyncio.get_running_loop().create_task(stubborn_timer(), name="stubborn-timer")
         engine._timer = timer
         stop_task = asyncio.get_running_loop().create_task(engine.stop(timeout=5.0))
-        await asyncio.sleep(0.01)  # inside the join window
+        # the stop cancelled the timer and is parked joining it: a
+        # checkpoint, not a 10ms guess at where it is inside its budget
+        await asyncio.wait_for(unwinding.wait(), timeout=5.0)
         stop_task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await stop_task
-        # the stubborn timer finishes its slow unwind on its own
+        # the stubborn timer finishes its slow unwind once released
+        release.set()
         with contextlib.suppress(asyncio.CancelledError):
             await timer
 
