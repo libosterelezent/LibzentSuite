@@ -1,4 +1,4 @@
-name: Gate
+name: Tests
 
 on:
   push:
@@ -22,7 +22,7 @@ jobs:
   # steps of the tests, not a separate check. The sdist + wheel build
   # (the pyproject inventory contract) rides each leg too.
   tests:
-    name: "Tests / ${{ matrix.platform }} (py-3.13)"
+    name: "${{ matrix.platform }} (py-3.13)"
     strategy:
       fail-fast: false
       matrix:
@@ -85,7 +85,7 @@ jobs:
             exit 1
           fi
 
-      - name: Build sdist + wheel (the pyproject inventory contract)
+      - name: Build sdist + wheel
         env:
           UV_PYTHON_PREFERENCE: only-system
         run: |
