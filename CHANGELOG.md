@@ -179,19 +179,14 @@ nothing can ship until that hold is lifted; see
 - The framework-level primary-bot id: `AccessManager.primary_bot_id`/`set_primary_bot_id`, the `Credentials.primary_bot_id` env fallback, the `admin_primary_bot_id*` API verbs, and the `PRIMARY_BOT_ID` env key. The suite is game-agnostic — a target-bot id is plugin-schema domain now (the exporter sim fixture declares its own `bot_id` setting). Migration v17 folds the stored `access:primary_bot_id` value into a `access:primary_bot_id.retired` archive row, then deletes the live key — the operator's configured id stays recoverable, not destroyed.
 
 ### Changed
-- The CI test jobs carry their check names literally as matrix
-  ``job_name`` entries — ``Windows / Tests (Py-3.13)`` and ``Linux /
-  Tests (Py-3.13)`` — and the master ruleset follows in lockstep: the
-  required checks are now the four gate checks in reading order —
-  ``Docs build (Sphinx, warnings as errors)``, ``Lint``,
-  ``Linux / Tests (Py-3.13)``, ``Windows / Tests (Py-3.13)`` (the
-  platform-first naming makes the four sort adjacently in the Checks
-  tab, and the docs build joining the required set raises the floor).
-  The workflow's own name is ``Gate`` now: the Checks tab used to group
-  every check under a literal ``Tests`` header, writing the word twice
-  for each leg.
-  No pull request was open during the rename, so nothing was stranded
-  waiting on a check that no longer reports.
+- The CI gate reads as three checks now — ``Build docs`` and the two
+  platform legs ``Tests / Windows (py-3.13)`` and ``Tests / Linux
+  (py-3.13)`` — and the master ruleset requires exactly those three, in
+  that order. Lint is no longer a check of its own (its workflow is
+  gone): ruff, the requirements.txt export sync and the pyright ratchet
+  run as steps inside each leg, so a lint failure fails the leg's check
+  on both platforms — lint used to run on Linux only. The sdist + wheel
+  build rides each leg as before.
 - The sdist + wheel build rides both CI test legs now: the standalone
   build job ran on Windows only, so Linux never built the artifacts.
   Each platform leg builds them (the pyproject inventory contract) and

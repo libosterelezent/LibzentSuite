@@ -26,7 +26,7 @@ with Git for Windows).
 The commit gate (pre-commit) blocks secrets, whitespace drift, and
 lint regressions at ``git commit`` time. Enable it once per clone
 with ``uv run --frozen pre-commit install``; its ruff hooks carry
-the same production-tree scope the CI ruff legs scan.
+the same production-tree scope the CI ruff step scans.
 
 One suite, every platform
 -------------------------

@@ -3,17 +3,18 @@ The CI workflow's contracts that nothing online enforces.
 
 ``.github/workflows/tests.yml`` is read as data. What is pinned here:
 
-* the check names. master's ruleset requires BOTH legs BY NAME
-  (``Windows / Tests (Py-3.13)`` and ``Linux / Tests (Py-3.13)`` since
-  the 2026-12-20 rename — each name carried LITERALLY as its leg's
-  matrix ``job_name``): a renamed leg never reports, and every pull
-  request to master then waits on a check that does not exist. The
-  ruleset moved in lockstep with the rename; no open PR was stranded.
+* the check names. master's ruleset requires each context BY NAME —
+  ``Tests / Windows (py-3.13)``, ``Tests / Linux (py-3.13)`` and
+  ``Build docs`` — carried LITERALLY in the matrix template: a renamed
+  leg never reports, and every pull request to master then waits on a
+  check that does not exist.
 * each required leg runs on the platform its name claims, under bash;
   the suite is green on both (the owner's platform and the Linux proof).
-* the sdist + wheel build rides INSIDE each leg — the standalone build
-  job ran on Windows only, and no standalone build check may return: a
-  ruleset waiting on it would block every merge to master.
+* lint rides INSIDE each leg as steps — ruff, the export sync, the
+  pyright ratchet — so a lint failure fails the leg's check; no
+  workflow may report a separate Lint check, and the sdist + wheel
+  build rides each leg too: a ruleset waiting on a check nothing
+  reports would block every merge to master.
 * one step per name, and no bare ``python3``. A duplicated step ran pyright
   twice per leg, and ``python3`` is whichever interpreter the runner has.
 
@@ -43,26 +44,24 @@ RULESET_BRANCH = "master"
 #: classifiers match it).
 CI_PYTHON = "3.13"
 
-#: A mirror of master's ruleset (``required_status_checks``) — ALL FOUR
-#: contexts, in the ruleset's own order: the docs gate, the lint gate,
-#: and both platform test legs (the naming is platform-first so the four
-#: gate checks sort adjacently — Docs, Lint, Linux, Windows — in the
-#: Checks tab; the lint gate is a separate workflow's check since the
-#: 2026-12-07 split, requiring it keeps lint failures blocking merges).
+#: A mirror of master's ruleset (``required_status_checks``) — ALL THREE
+#: contexts, in the ruleset's own order: the docs gate and both platform
+#: test legs. Lint is no longer a context of its own (owner decision
+#: 2026-12-20): ruff, the export sync and the pyright ratchet run as
+#: steps INSIDE each leg, so a lint failure fails the leg's check.
 #: Re-verify against the live one with ``LZ_CHECK_RULESET=1`` whenever
 #: either side changes.
 RULESET_CONTEXTS = (
-    "Docs build (Sphinx, warnings as errors)",
-    "Lint",
-    f"Linux / Tests (Py-{CI_PYTHON})",
-    f"Windows / Tests (Py-{CI_PYTHON})",
+    "Build docs",
+    f"Tests / Windows (py-{CI_PYTHON})",
+    f"Tests / Linux (py-{CI_PYTHON})",
 )
 
 #: The subset of the mirror that must be a LEG of the test matrix (the
-#: docs and lint contexts are those checks' own names, verified there).
+#: docs context is that check's own name, verified there).
 MATRIX_REQUIRED = (
-    f"Linux / Tests (Py-{CI_PYTHON})",
-    f"Windows / Tests (Py-{CI_PYTHON})",
+    f"Tests / Windows (py-{CI_PYTHON})",
+    f"Tests / Linux (py-{CI_PYTHON})",
 )
 
 #: ``python3`` as a whole shell word: not part of a path, a version,
@@ -119,7 +118,7 @@ def _bare_python3_lines(script: str) -> list[str]:
 
 
 def _load_job() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["unittest"]
+    job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["tests"]
     legs = job["strategy"]["matrix"]["include"]
     return job, legs
 
@@ -158,43 +157,48 @@ class TestWorkflowMatrix(unittest.TestCase):
                 f"master's ruleset requires {context!r} by name",
             )
 
-    def test_the_leg_runs_ci_python(self) -> None:
-        self.assertEqual(
-            {leg["python-version"] for leg in self.legs},
-            {CI_PYTHON},
-        )
+    def test_the_legs_run_ci_python(self) -> None:
+        # the interpreter is pinned once, in the job's setup-python step,
+        # and carried in every leg's name — the legs share the steps
+        for name in self.names:
+            self.assertIn(f"(py-{CI_PYTHON})", name)
+        setup = [s for s in self.job["steps"] if str(s.get("uses", "")).startswith("actions/setup-python")]
+        self.assertEqual([s.get("with", {}).get("python-version") for s in setup], [CI_PYTHON])
 
-    def test_each_required_leg_runs_on_its_named_platform(self) -> None:
-        # each ruleset-required leg proves ITS platform, which rides the
-        # job name's leading word ("Windows / Tests ..." / "Linux / Tests
-        # ..."): windows-* for one, ubuntu-* for the other. The suite is
-        # green on both platforms, and the ruleset waits on both
-        # (2026-12-20)
+        # each ruleset-required leg proves ITS platform: the matrix
+        # platform key (Windows/Linux) maps to windows-*/ubuntu-* — the
+        # suite is green on both platforms, and the ruleset waits on
+        # both (2026-12-20)
         expected = {"windows": "windows-", "linux": "ubuntu-"}
         for leg, name in zip(self.legs, self.names):
             if name in MATRIX_REQUIRED:
-                platform = name.split(" / ")[0].lower()
                 self.assertTrue(
-                    leg["os"].startswith(expected[platform]),
-                    f"{name!r} must run on {expected[platform]}*, saw {leg['os']!r}",
+                    leg["os"].startswith(expected[leg["platform"].lower()]),
+                    f"{name!r} must run on {expected[leg['platform'].lower()]}*,"
+                    f" saw {leg['os']!r}",
                 )
 
-    def test_the_lint_gate_is_part_of_the_mirror(self) -> None:
-        """Offline: the mirrored Lint context is the lint workflow's own
-        check name — a rename on either side drifts the mirror."""
-        lint_doc = yaml.safe_load(
-            (REPO_ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
-        )
-        names = [job.get("name") for job in lint_doc["jobs"].values() if job.get("name")]
-        self.assertIn("Lint", names)
-        self.assertIn("Lint", RULESET_CONTEXTS)
+    def test_lint_rides_each_leg(self) -> None:
+        """Lint is a step of every leg (owner decision 2026-12-20): ruff,
+        the export sync and the pyright ratchet fail the leg's check. No
+        workflow may report a separate Lint check — a ruleset waiting on
+        one would block every merge."""
+        runs = [str(step.get("run", "")) for step in self.job["steps"]]
+        for needle in ("ruff check", "ruff format --check", "uv export --locked", "pyright --outputjson"):
+            self.assertTrue(any(needle in r for r in runs), f"the lint step {needle!r} is missing")
+        for path in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job in (doc.get("jobs") or {}).values():
+                self.assertNotEqual(
+                    job.get("name"), "Lint", f"{path.name} reports a Lint check"
+                )
 
     def test_the_docs_gate_is_part_of_the_mirror(self) -> None:
         """Offline: the mirrored docs context is the tests workflow's own
         docs job name — a rename on either side drifts the mirror."""
         doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         docs_name = doc["jobs"]["docs"].get("name")
-        self.assertEqual(docs_name, "Docs build (Sphinx, warnings as errors)")
+        self.assertEqual(docs_name, "Build docs")
         self.assertIn(docs_name, RULESET_CONTEXTS)
 
     def test_legs_match_the_live_ruleset(self) -> None:
@@ -229,13 +233,6 @@ class TestWorkflowMatrix(unittest.TestCase):
         docs_name = tests_doc["jobs"]["docs"].get("name")
         if docs_name:
             reported.append(docs_name)
-        lint_doc = yaml.safe_load(
-            (REPO_ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
-        )
-        for job in lint_doc["jobs"].values():
-            name = job.get("name")
-            if name:
-                reported.append(name)
         for context in required:
             self.assertIn(
                 context["context"],
@@ -276,7 +273,10 @@ class TestWorkflowSteps(unittest.TestCase):
 
     def test_every_step_runs_under_bash(self) -> None:
         # A Windows runner defaults to pwsh: $(...), && and [ ] all fail there
-        self.assertEqual(self.job["defaults"]["run"]["shell"], "bash")
+        doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(doc["defaults"]["run"]["shell"], "bash")
+        job_default = self.job.get("defaults", {}).get("run", {}).get("shell")
+        self.assertIn(job_default, (None, "bash"))
         overrides = [s["name"] for s in self.steps if s.get("shell") not in (None, "bash")]
         self.assertEqual(overrides, [])
 

@@ -14,39 +14,26 @@ defaults:
     shell: bash
 
 jobs:
-  # Both legs' names are load-bearing. master's ruleset requires each
-  # context BY NAME — "Windows / Tests (Py-3.13)" and "Linux / Tests
-  # (Py-3.13)" — and each leg carries its name LITERALLY as its matrix
-  # job_name, no expression logic between the matrix and the names a
-  # ruleset depends on (renamed 2026-12-20 from the composed
-  # "Tests (3.13, <platform>)"; the ruleset moved in lockstep, no open
-  # PR stranded). The sdist + wheel build (the pyproject inventory
-  # contract) runs INSIDE each leg, so the packaging proof rides the
-  # same per-platform checks the ruleset waits on.
-  unittest:
-    name: ${{ matrix.job_name }}
+  # The leg names are load-bearing: master's ruleset requires each
+  # context BY NAME — "Tests / Windows (py-3.13)" and "Tests / Linux
+  # (py-3.13)" — carried LITERALLY in the matrix template, no logic a
+  # ruleset cannot follow. Lint runs INSIDE each leg (owner decision
+  # 2026-12-20): ruff, the export sync and the pyright ratchet are
+  # steps of the tests, not a separate check. The sdist + wheel build
+  # (the pyproject inventory contract) rides each leg too.
+  tests:
+    name: "Tests / ${{ matrix.platform }} (py-3.13)"
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            python-version: "3.13"
-            job_name: "Windows / Tests (Py-3.13)"
-
-          - os: ubuntu-latest
-            python-version: "3.13"
-            job_name: "Linux / Tests (Py-3.13)"
+          - { os: windows-latest, platform: Windows }
+          - { os: ubuntu-latest, platform: Linux }
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-
     env:
       HYPOTHESIS_PROFILE: ci
-
-    defaults:
-      run:
-        shell: bash
-
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -54,7 +41,7 @@ jobs:
 
       - uses: actions/setup-python@v7.1.0
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
 
       - name: Install uv
         run: python -m pip install uv==0.13.5
@@ -63,6 +50,40 @@ jobs:
         env:
           UV_PYTHON_PREFERENCE: only-system
         run: uv sync --locked
+
+      - name: Ruff lint (production tree)
+        run: |
+          uv run --frozen ruff check libzentsuite scripts plugins \
+            && echo "ruff check clean"
+
+      - name: Ruff format check (production tree)
+        run: |
+          uv run --frozen ruff format --check libzentsuite scripts plugins \
+            && echo "ruff format clean"
+
+      - name: requirements.txt export sync
+        run: |
+          uv export --locked --format requirements-txt --no-hashes --no-dev --no-emit-project -o requirements.txt
+          git diff --exit-code -- requirements.txt
+
+      - name: Pyright ratchet (.github/pyright-baseline)
+        run: |
+          # parsed by the project's locked interpreter and fed on stdin: a
+          # bare `python3` is whatever the runner has on PATH, which is not
+          # necessarily that interpreter
+          ERRORS=$(uv run --frozen pyright --outputjson \
+            libzentsuite scripts plugins \
+            2>/dev/null | uv run --frozen python -c "import json, sys; print(json.load(sys.stdin)['summary']['errorCount'])")
+          BASELINE=$(cat .github/pyright-baseline)
+          echo "pyright errors: $ERRORS (baseline: $BASELINE)"
+          if [ "$ERRORS" -gt "$BASELINE" ]; then
+            echo "::error::The pyright error count grew ($BASELINE -> $ERRORS)."
+            exit 1
+          fi
+          if [ "$ERRORS" -lt "$BASELINE" ]; then
+            echo "::error::pyright improved but the baseline was not lowered — update .github/pyright-baseline to $ERRORS."
+            exit 1
+          fi
 
       - name: Build sdist + wheel (the pyproject inventory contract)
         env:
@@ -81,14 +102,9 @@ jobs:
         run: uv run --frozen coverage report --format=markdown >> "$GITHUB_STEP_SUMMARY"
 
   docs:
-    name: Docs build (Sphinx, warnings as errors)
+    name: Build docs
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
-    defaults:
-      run:
-        shell: bash
-
     steps:
       - uses: actions/checkout@v7.0.1
         with:
