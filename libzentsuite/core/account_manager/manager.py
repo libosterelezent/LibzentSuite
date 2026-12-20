@@ -2223,7 +2223,10 @@ class AccountManager:
         """Scheduler sender: one task -> one validated, audited Discord send.
 
         Raises:
-            AccountError: the task targets an unknown account (no retry).
+            AccountNotFound: the task targets an unknown account — raised
+                before any client call, and never retried. An AccountError;
+                the scheduler classes it as never-sent by that exact
+                class name.
             ConnectionError: the account is not running (scheduler-retryable —
                 it will resolve once the supervisor reconnects).
             core.errors.TargetGone: cached channel no longer exists (NO retry

@@ -534,6 +534,13 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- A message task that targets an unknown account no longer leaves a
+  phantom row in the outbound audit trail. The scheduler classifies a
+  failure as never-sent by exact class name, and the sender's raise had
+  become ``AccountNotFound`` (a subclass of the listed ``AccountError``)
+  earlier in this release, so it fell out of that set: a row was written
+  for a message that never left, and the pacing checks read its
+  timestamp as a real send (PR #48 review).
 - The Flet status page no longer shows an unmeasured incident count as
   zero: with monitoring unwired ``ControlAPI.status()`` carries
   ``"overseer": null``, and the page read "Open incidents: 0". Health

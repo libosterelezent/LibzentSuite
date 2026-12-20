@@ -16,7 +16,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from libzentsuite.adapters.base import DiscordMessage
-from libzentsuite.core.errors import FlowBlocked, SchedulerError, ServerRateLimit
+from libzentsuite.core.errors import (
+    AccountNotFound,
+    FlowBlocked,
+    SchedulerError,
+    ServerRateLimit,
+    TargetGone,
+)
 from libzentsuite.core.event_bus import (
     Event,
     EventBus,
@@ -366,6 +372,33 @@ class TestLifecycle(SchedulerTestBase):
         self.assertEqual(call["jitter_ms"], 100.0)
         self.assertEqual(call["note"], "plugin=p task=1")  # no attempts suffix on first-try success
 
+    async def test_a_pre_wire_failure_writes_no_outbound_audit_row(self) -> None:
+        """AUDIT INTEGRITY (PR #48 review): the sender's pre-flight raises
+        AccountNotFound for an unknown target — an AccountError SUBCLASS,
+        and the classifier matches by exact class name. Unlisted, the
+        failure left wire_sent unknown and a message that never left was
+        written to the outbound trail, where the pacing checks read its
+        timestamp as a real send time."""
+        self.sender.outcomes.append(("raise", AccountNotFound("task targets unknown account 'ghost'")))
+        task = self.scheduler.submit("ghost", "p", "message", channel_id=5, content="x")
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "failed")
+        self.assertIs(task.wire_sent, False)  # provably pre-wire...
+        self.assertEqual(self.audit.calls, [])  # ...so no outbound row
+
+    async def test_an_ambiguous_failure_stays_audited_even_as_a_listed_subclass(self) -> None:
+        """The other side of that contract, and the reason the fix above
+        is one name and not subclass matching: TargetGone subclasses
+        CacheInvalid, a listed pre-wire kind, yet the adapter also raises
+        it AFTER the request reached Discord. It stays UNKNOWN and
+        audited — over-auditing delays the next send, under-auditing
+        paces too fast."""
+        self.sender.outcomes.append(("raise", TargetGone("alpha", "cached channel is gone")))
+        task = self.scheduler.submit("alpha", "p", "message", channel_id=5, content="x")
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "failed")
+        self.assertIsNone(task.wire_sent)
+        self.assertEqual(len(self.audit.calls), 1)
     async def test_default_name_and_get(self) -> None:
         task = self.scheduler.submit("alpha", "exporter", "dm", user_id=42, content="hi")
         self.assertIs(self.scheduler.get(task.id), task)  # live

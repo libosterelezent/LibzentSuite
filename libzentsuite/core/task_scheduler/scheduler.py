@@ -144,6 +144,12 @@ _HEAP_STALE_COMPACT_THRESHOLD = 16
 _PRE_WIRE_ERROR_KINDS = frozenset(
     {
         "AccountError",  # unknown account (sender pre-flight)
+        # send_hook's unknown-target raise is this AccountError SUBCLASS
+        # (REST answers 404 by it). The match below is by exact class
+        # name, on purpose — see TargetGone — so a pre-wire subclass is
+        # listed in its own right: unlisted, a message that never left
+        # was written to the outbound trail (PR #48 review, 2026-12-20)
+        "AccountNotFound",
         "SchedulerError",  # unsupported action (dispatch table miss)
         "FetchRequired",  # DM target unresolvable from cache (pre-wire)
         "CacheInvalid",  # cache validation failed (pre-wire)
