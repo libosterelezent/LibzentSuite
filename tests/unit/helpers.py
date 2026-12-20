@@ -21,6 +21,7 @@ import copy
 import logging
 import shutil
 import stat
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -70,6 +71,33 @@ def enforces_file_modes() -> bool:
         probe.write_text("x")
         probe.chmod(0o600)
         return (stat.S_IMODE(probe.stat().st_mode) & 0o077) == 0
+
+
+def find_bash() -> str | None:
+    """A bash this process can actually run, or None.
+
+    Git's own bash is tried first: on Windows a bare ``bash`` on PATH is
+    often the WSL launcher, which either cannot run the file under test
+    the way Git Bash does or fails outright with no distribution
+    installed. A candidate counts only if it executes ``exit 0``."""
+    candidates: list[str] = []
+    git = shutil.which("git")
+    if git is not None:
+        git_bash = Path(git).resolve().parent.parent / "bin"
+        candidates += [str(git_bash / "bash"), str(git_bash / "bash.exe")]
+    on_path = shutil.which("bash")
+    if on_path is not None:
+        candidates.append(on_path)
+    for candidate in candidates:
+        if not Path(candidate).is_file():
+            continue
+        try:
+            probe = subprocess.run([candidate, "-c", "exit 0"], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            return candidate
+    return None
 
 
 # ------------------------------------------------------------ repositories

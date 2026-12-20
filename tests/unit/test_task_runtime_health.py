@@ -190,6 +190,39 @@ class HealthSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(snap.oldest_queued_age_s or 0.0, 0.0)
         gate.set()
         await runner.wait(second.execution_id or "")
+    async def test_oldest_queued_age_reports_the_oldest_not_the_newest(self) -> None:
+        """M2 (audit 2026-12-09): the guard kept the MINIMUM age, so a
+        genuine dispatch stall with continued submissions read young —
+        the Overseer's dispatch-stall derivation could never fire
+        exactly when it mattered."""
+        gate = asyncio.Event()
+
+        async def gated(ctx: TaskContext, payload: Any) -> Any:
+            await gate.wait()
+            return "done"
+
+        runner = self.make_runner(
+            _definition(
+                callable=gated,
+                policy=TaskExecutionPolicy(max_concurrency=1, requires_account=False),
+            )
+        )
+        first = await runner.submit("example_plugin", "collect_data", payload={})
+        stale = await runner.submit("example_plugin", "collect_data", payload={})
+        fresh = await runner.submit("example_plugin", "collect_data", payload={})
+        await asyncio.sleep(0.05)
+        snap = runner.health_source()
+        self.assertEqual(snap.queue_depth, 2)  # stale + fresh park; first runs
+        # backdate the OLDER parked record by 100s — deterministic, no
+        # wall-clock wait
+        record = runner._records[stale.execution_id or ""]
+        record.queued_monotonic = (record.queued_monotonic or time.monotonic()) - 100.0
+        snap = runner.health_source()
+        self.assertGreater(snap.oldest_queued_age_s or 0.0, 99.0)
+        gate.set()
+        await runner.wait(first.execution_id or "")
+        await runner.wait(stale.execution_id or "")
+        await runner.wait(fresh.execution_id or "")
 
     async def test_rejections_accumulate_and_an_acceptance_resets(self) -> None:
         runner = self.make_runner(_definition())

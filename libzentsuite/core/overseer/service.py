@@ -204,7 +204,17 @@ class Overseer:
                 HEALTH_SEVERITY[status.effective] > HEALTH_SEVERITY[worst]
             ):
                 worst = status.effective
-        incidents = await self._database.incidents.counts()
+        # degrade like health_line() does (audit m5, 2026-12-10): the
+        # FULL status surface must not fail outright on a transient
+        # incidents-repo hiccup its cheaper sibling survives — the
+        # registry view stands, the incidents field reads None
+        incidents: dict[str, Any] | None = None
+        try:
+            incidents = await self._database.incidents.counts()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("status could not read incident counts: %s: %s", type(exc).__name__, exc)
         return {
             "health": worst.value,
             "components": len(statuses),

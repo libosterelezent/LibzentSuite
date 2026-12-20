@@ -109,16 +109,16 @@ class OverseerTelemetry:
         instead).
         """
         stamped = {**entry, "ts": entry.get("ts", self._clock())}
-        before = self._ordinary.stats()["dropped"]
-        self._ordinary.put(stamped)
-        dropped = self._ordinary.stats()["dropped"]
-        if dropped > before:
+        # put() reports the drop itself: the old shape took stats()
+        # twice — two lock acquisitions per record, on the hot path
+        # every component observation pays (audit 7.1, 2026-12-10)
+        if not self._ordinary.put(stamped):
             if len(self._critical) < self._critical_cap - MARKER_RESERVE:
                 self._critical.append(
                     {
                         "source": "overseer",
                         "kind": LOSS_MARKER_KIND,
-                        "payload": {"ordinary_dropped": int(dropped)},
+                        "payload": {"ordinary_dropped": int(self._ordinary.dropped)},
                         "ts": self._clock(),
                     }
                 )
@@ -193,12 +193,20 @@ class OverseerTelemetry:
             if worker is not None and self._stop_evt is not None:
                 self._stop_evt.set()
                 worker.cancel()
-                try:
-                    await asyncio.wait({worker}, timeout=0.5)
-                except Exception as exc:  # the flusher's own failure
-                    LOG.warning(
-                        "telemetry critical flusher failed: %s: %s", type(exc).__name__, exc
-                    )
+                await asyncio.wait({worker}, timeout=0.5)
+                # asyncio.wait never raises the child's exception — the
+                # old except Exception around it was unreachable, and a
+                # failed flusher surfaced only as a GC-time "never
+                # retrieved" warning. Retrieve it here, the evaluator's
+                # join discipline (audit m3, 2026-12-10).
+                if worker.done() and not worker.cancelled():
+                    exc = worker.exception()
+                    if exc is not None:
+                        LOG.warning(
+                            "telemetry critical flusher failed: %s: %s",
+                            type(exc).__name__,
+                            exc,
+                        )
             if self._repo is None:
                 # never started: queued records have no writer — count
                 # them (visible), never pretend they were persisted

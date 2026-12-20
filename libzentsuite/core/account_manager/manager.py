@@ -74,7 +74,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from ..errors import AccountError, CredentialsError, SchedulerError
+from ..errors import AccountError, AccountNotFound, CredentialsError, SchedulerError
 from ..event_bus import (
     AccountConnected,
     AccountDisconnected,
@@ -655,7 +655,7 @@ class AccountManager:
         try:
             account = self._accounts.pop(name)
         except KeyError:
-            raise AccountError(f"unknown account {name!r}") from None
+            raise AccountNotFound(f"unknown account {name!r}") from None
         rt = account.runtime
         if rt.status in (
             AccountStatus.RUNNING,
@@ -1927,7 +1927,7 @@ class AccountManager:
         gen = rt.generation
         account = self._accounts.get(name)
         if account is None:
-            raise AccountError(f"unknown account {name!r}")
+            raise AccountNotFound(f"unknown account {name!r}")
         token = await self._resolve_token(account.record)
         if rt.generation != gen:
             raise _StaleGeneration(name, gen)
@@ -2223,7 +2223,10 @@ class AccountManager:
         """Scheduler sender: one task -> one validated, audited Discord send.
 
         Raises:
-            AccountError: the task targets an unknown account (no retry).
+            AccountNotFound: the task targets an unknown account — raised
+                before any client call, and never retried. An AccountError;
+                the scheduler classes it as never-sent by that exact
+                class name.
             ConnectionError: the account is not running (scheduler-retryable —
                 it will resolve once the supervisor reconnects).
             core.errors.TargetGone: cached channel no longer exists (NO retry
@@ -2232,7 +2235,7 @@ class AccountManager:
         """
         name = getattr(task, "account", None)
         if not isinstance(name, str) or name not in self._accounts:
-            raise AccountError(f"task targets unknown account {name!r}")
+            raise AccountNotFound(f"task targets unknown account {name!r}")
         account = self._accounts[name]
         rt = account.runtime
         if rt.status != AccountStatus.RUNNING or rt.client is None:
@@ -2344,6 +2347,24 @@ class AccountManager:
         return message
 
     # -------------------------------------------------------------- details
+    def is_connected(self, name: str) -> bool:
+        """Cheap synchronous connectivity probe: is the account's
+        client live (RUNNING)?
+
+        The workspace dispatch guard's policy fact (check 3: a member
+        that is not connected must not dispatch) — read per dispatch,
+        so it must never build a snapshot."""
+        rt = self._accounts.get(name)
+        # stop_requested excludes the mid-stop window too (review wave
+        # round, 2026-12-10): the pinned stop order flips the request
+        # flag BEFORE the status lands STOPPED, and a member whose stop
+        # is landing must not pass the gate as connected for that window
+        return (
+            rt is not None
+            and rt.runtime.status == AccountStatus.RUNNING
+            and not rt.runtime.stop_requested
+        )
+
     async def details(self, name: str) -> dict[str, Any]:
         """Account details page (spec §8) — EXACT shape:
 
@@ -2831,7 +2852,9 @@ class AccountManager:
         except TypeError as exc:  # unhashable payloads via the dashboard
             raise AccountError(f"account name must be a string, got {name!r}") from exc
         if account is None:
-            raise AccountError(f"unknown account {name!r} (registered: {sorted(self._accounts)})")
+            raise AccountNotFound(
+                f"unknown account {name!r} (registered: {sorted(self._accounts)})"
+            )
         return account
 
     async def _repo_get(self, name: str) -> AccountRecord | None:

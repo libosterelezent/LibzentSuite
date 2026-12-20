@@ -25,22 +25,33 @@ step "Ruff format"
 "$UV_BIN" run --frozen ruff format --check $PROD && ok "ruff format" || bad "ruff format"
 
 step "Pyright ratchet"
-PYRIGHT_SUMMARY=$("$UV_BIN" run --frozen pyright $PROD 2>&1 | tail -1)
-# strict format match: pyright's summary line is "N errors, N warnings, ..."
-# (starts with a digit, then " errors, "). Rejects anything else — a
-# malformed line like "version 0: errors" must not read as zero.
-case "$PYRIGHT_SUMMARY" in
-  [0-9]*" errors, "*)
-    PYRIGHT_ERRS="${PYRIGHT_SUMMARY%% errors*}"
-    ;;
-  *)
-    echo "pyright produced no valid diagnostic summary: $PYRIGHT_SUMMARY" >&2
-    bad "pyright failed (summary does not match 'N errors, N warnings, ...')"
-    ;;
-esac
+# pyright exits 1 whenever it REPORTS errors — the ordinary red-gate
+# case, not a crash — so its status must stay out of `set -e` and
+# pipefail. The old capture (a pipeline into `tail -1`) let that status
+# kill the script silently: a red gate printed neither the count nor
+# the diagnostics, and could never have passed against a non-zero
+# baseline. The whole report is kept so the gate explains itself.
+PYRIGHT_REPORT="$("$UV_BIN" run --frozen pyright $PROD 2>&1)" && PYRIGHT_STATUS=0 || PYRIGHT_STATUS=$?
+PYRIGHT_SUMMARY="$(tail -n 1 <<< "$PYRIGHT_REPORT")"
+# strict match on pyright's whole summary line, singular or plural
+# ("1 error, 0 warnings, 0 informations"): anything else is a crash or
+# a malformed line, and must not read as a count.
+summary_re='^([0-9]+) errors?, [0-9]+ warnings?, [0-9]+ informations?$'
+if [[ "$PYRIGHT_SUMMARY" =~ $summary_re ]]; then
+  PYRIGHT_ERRS="${BASH_REMATCH[1]}"
+else
+  echo "pyright produced no valid diagnostic summary (exit $PYRIGHT_STATUS): $PYRIGHT_SUMMARY" >&2
+  bad "pyright failed (summary does not match 'N errors, N warnings, ...')"
+fi
 PYRIGHT_BASE=$(cat .github/pyright-baseline 2>/dev/null || echo 0)
 echo "pyright: $PYRIGHT_ERRS (baseline: $PYRIGHT_BASE)"
-[ "$PYRIGHT_ERRS" -eq "$PYRIGHT_BASE" ] && ok "pyright == baseline" || bad "pyright: $PYRIGHT_BASE -> $PYRIGHT_ERRS"
+if [ "$PYRIGHT_ERRS" -ne "$PYRIGHT_BASE" ]; then
+  # the diagnostics themselves: a red gate never needs a second run to
+  # say what failed (a report with no diagnostic lines is printed whole)
+  grep -E ' - (error|warning): ' <<< "$PYRIGHT_REPORT" || sed '$d' <<< "$PYRIGHT_REPORT"
+  bad "pyright: $PYRIGHT_BASE -> $PYRIGHT_ERRS"
+fi
+ok "pyright == baseline"
 
 echo ""
 echo "PREFLIGHT GREEN — the CI runner does the rest"

@@ -1078,6 +1078,18 @@ MIGRATIONS: list[tuple[int, str, str]] = [
             ON task_executions(schedule_id, occurrence_number);
         """,
     ),
+    (
+        22,
+        "chain-run trigger lookups",
+        """
+        -- signal delivery consults (chain_id, triggered_by) twice per
+        -- matched signal: the redelivery pre-check and the guarded
+        -- INSERT. chain_runs only grows, and without this index both
+        -- were full scans of it (PR #48 review)
+        CREATE INDEX IF NOT EXISTS chain_runs_trigger
+            ON chain_runs (chain_id, triggered_by);
+        """,
+    ),
 ]
 
 

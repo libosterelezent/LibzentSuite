@@ -144,6 +144,12 @@ _HEAP_STALE_COMPACT_THRESHOLD = 16
 _PRE_WIRE_ERROR_KINDS = frozenset(
     {
         "AccountError",  # unknown account (sender pre-flight)
+        # send_hook's unknown-target raise is this AccountError SUBCLASS
+        # (REST answers 404 by it). The match below is by exact class
+        # name, on purpose — see TargetGone — so a pre-wire subclass is
+        # listed in its own right: unlisted, a message that never left
+        # was written to the outbound trail (PR #48 review, 2026-12-20)
+        "AccountNotFound",
         "SchedulerError",  # unsupported action (dispatch table miss)
         "FetchRequired",  # DM target unresolvable from cache (pre-wire)
         "CacheInvalid",  # cache validation failed (pre-wire)
@@ -425,6 +431,17 @@ class TaskScheduler:
         self._stop_latch = None  # a fresh arm retires any completed latch
         self._sweeping = False
         self._started = True
+
+    @property
+    def halted(self) -> bool:
+        """The dispatch barrier: an estop sweep in flight, a faulted
+        stop, or a stopped scheduler — no new send may start.
+
+        The workspace dispatch guard's framework-safety fact reads this
+        (policy check 1: fail closed, always first) — the guard's own
+        ``scheduler_halted`` parameter was wired nowhere before (audit
+        M3, 2026-12-09), so the check was reachable only from tests."""
+        return self._sweeping or self._stop_failed or self._stopped
 
     def set_dispatch_guard(self, guard: Callable[[Task], Awaitable[Any]] | None) -> None:
         """Attach/replace/clear the dispatch guard (the workspace gate).
@@ -922,7 +939,14 @@ class TaskScheduler:
             WIRE_TASK_ID,
             account_id=account,
             payload={"scheduler_task_id": task.id, "action": task.action},
-            priority=int(task.priority),
+            # scale translation at the seam: the scheduler's Priority
+            # is lower-value-first (HIGH=0 ... LOW=2 — the account
+            # heap, the grant gate, the limiter's waiters), while the
+            # runner's queue hint is higher-value-first. Untranslated,
+            # a LOW send outranked every HIGH one in the runner's
+            # dispatch queue — the facade's urgency inverted at the
+            # wire (audit M3, 2026-12-09).
+            priority=-int(task.priority),
             requested_by="scheduler",
             correlation_id=task.correlation_id or None,
         )
@@ -1718,7 +1742,15 @@ class TaskScheduler:
         so ``wire_sent=False`` suppresses the phantom outbound audit row.
         Every other outcome stays UNKNOWN (``None``) — audited, the safe
         direction for pacing (see the audit gate in _finish_tail).
+
+        First attempts only. A retry means an earlier attempt ran the
+        sender and failed retryably (a ConnectionError, a 429) with its
+        wire state unknown, and a pre-wire failure on a later attempt
+        cannot un-send that one: the task stays UNKNOWN and audited (PR
+        #48 review, 2026-12-20).
         """
+        if task.attempts:
+            return
         if type(exc).__name__ in _PRE_WIRE_ERROR_KINDS:
             task.wire_sent = False
 

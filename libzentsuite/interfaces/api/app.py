@@ -14,12 +14,21 @@ import secrets
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
-from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from libzentsuite.core.api import ControlAPI
+
+from libzentsuite.core.errors import (
+    AccountError,
+    AccountNotFound,
+    CredentialsError,
+    PluginError,
+    SchedulerError,
+)
 
 __all__ = ["build_app"]
 
@@ -176,7 +185,10 @@ def build_app(api: ControlAPI, *, token: str | None = None) -> FastAPI:
             profile,
             payload.get("description", ""),
             payload.get("settings"),
-            schema_version=int(payload.get("schema_version", 1)),
+            # raw: the facade validates (a non-int used to crash THIS
+            # handler's int() into an opaque 500 before the facade ever
+            # saw it; it is a client error, ValueError → 400)
+            schema_version=payload.get("schema_version", 1),
             surface="api",
         )
 
@@ -257,5 +269,32 @@ def build_app(api: ControlAPI, *, token: str | None = None) -> FastAPI:
         except Exception:
             with suppress(Exception):
                 await ws.close()
+
+    # errors.py's documented contract — "both interfaces render them
+    # as plain 'error: ...' lines / 400 responses" — implemented for
+    # this surface: the domain families carry safe, human-written
+    # messages, so they map to honest 4xx responses (the CLI's
+    # render_error vocabulary as HTTP). A missing account is 404
+    # (AccountNotFound); any other AccountError is a state or
+    # configuration conflict about an account that exists (409); the
+    # value-error families (SettingsValidationError, RatePolicyError,
+    # ProfileError...) are usage errors (400). Everything else keeps
+    # FastAPI's 500 — an internal failure never leaks its traceback, and
+    # the logs carry the detail.
+    async def _domain_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        detail = " ".join(str(exc).split()) or type(exc).__name__
+        if isinstance(exc, AccountNotFound):
+            status = 404
+        elif isinstance(exc, AccountError):
+            # "already running", "stop before removing", "already
+            # exists" — the account is there; the request conflicts with
+            # it (PR #48 review: this used to answer 404)
+            status = 409
+        else:
+            status = 400
+        return JSONResponse(status_code=status, content={"detail": detail})
+
+    for family in (AccountError, ValueError, PluginError, CredentialsError, SchedulerError):
+        app.add_exception_handler(family, _domain_error_handler)
 
     return app

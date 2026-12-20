@@ -16,7 +16,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from libzentsuite.adapters.base import DiscordMessage
-from libzentsuite.core.errors import FlowBlocked, SchedulerError, ServerRateLimit
+from libzentsuite.core.errors import (
+    AccountNotFound,
+    FlowBlocked,
+    SchedulerError,
+    ServerRateLimit,
+    TargetGone,
+)
 from libzentsuite.core.event_bus import (
     Event,
     EventBus,
@@ -366,6 +372,58 @@ class TestLifecycle(SchedulerTestBase):
         self.assertEqual(call["jitter_ms"], 100.0)
         self.assertEqual(call["note"], "plugin=p task=1")  # no attempts suffix on first-try success
 
+    async def test_a_pre_wire_failure_writes_no_outbound_audit_row(self) -> None:
+        """AUDIT INTEGRITY (PR #48 review): the sender's pre-flight raises
+        AccountNotFound for an unknown target — an AccountError SUBCLASS,
+        and the classifier matches by exact class name. Unlisted, the
+        failure left wire_sent unknown and a message that never left was
+        written to the outbound trail, where the pacing checks read its
+        timestamp as a real send time."""
+        self.sender.outcomes.append(
+            ("raise", AccountNotFound("task targets unknown account 'ghost'"))
+        )
+        task = self.scheduler.submit("ghost", "p", "message", channel_id=5, content="x")
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "failed")
+        self.assertIs(task.wire_sent, False)  # provably pre-wire...
+        self.assertEqual(self.audit.calls, [])  # ...so no outbound row
+
+    async def test_an_ambiguous_failure_stays_audited_even_as_a_listed_subclass(self) -> None:
+        """The other side of that contract, and the reason the fix above
+        is one name and not subclass matching: TargetGone subclasses
+        CacheInvalid, a listed pre-wire kind, yet the adapter also raises
+        it AFTER the request reached Discord. It stays UNKNOWN and
+        audited — over-auditing delays the next send, under-auditing
+        paces too fast."""
+        self.sender.outcomes.append(("raise", TargetGone("alpha", "cached channel is gone")))
+        task = self.scheduler.submit("alpha", "p", "message", channel_id=5, content="x")
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "failed")
+        self.assertIsNone(task.wire_sent)
+        self.assertEqual(len(self.audit.calls), 1)
+
+    async def test_a_retried_task_stays_audited_when_only_the_last_attempt_was_pre_wire(
+        self,
+    ) -> None:
+        """AUDIT INTEGRITY (PR #48 review): the classifier reads the
+        TERMINAL exception, which is not the whole story once a retry
+        happened. Attempt one reached the wire and failed with a retryable
+        ConnectionError — whether Discord got it is unknown. The retry
+        failed in the sender's pre-flight (an account removed meanwhile
+        raises AccountNotFound). Classified from the last attempt alone,
+        the task read never-sent and left no outbound row for a message
+        that may have left."""
+        self.sender.outcomes.append(("raise", ConnectionError("connection reset mid-request")))
+        self.sender.outcomes.append(
+            ("raise", AccountNotFound("task targets unknown account 'alpha'"))
+        )
+        task = self.scheduler.submit("alpha", "p", "message", channel_id=5, content="x", retries=1)
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "failed")
+        self.assertEqual(task.attempts, 1)  # the retry happened
+        self.assertIsNone(task.wire_sent)  # UNKNOWN: the first attempt decides
+        self.assertEqual(len(self.audit.calls), 1)
+
     async def test_default_name_and_get(self) -> None:
         task = self.scheduler.submit("alpha", "exporter", "dm", user_id=42, content="hi")
         self.assertIs(self.scheduler.get(task.id), task)  # live
@@ -427,6 +485,65 @@ class TestLanes(SchedulerTestBase):
         task = self.scheduler.submit("alpha", "exporter", "message", priority=Priority.HIGH)
         await self.wait_finished(task)
         self.assertEqual(self.limiter.acquire_calls, [("message", "alpha", "exporter", 0)])
+
+
+class WirePriorityScaleTests(SchedulerTestBase):
+    """M3 (audit 2026-12-09): the scheduler's Priority scale (lower
+    value = more urgent) fed the runner's queue hint (higher value =
+    earlier) untranslated at the wire seam — a LOW send outranked
+    every HIGH one in the runner's dispatch queue."""
+
+    async def test_the_wire_seam_translates_priority_scales(self) -> None:
+        inner = TaskRunner(TaskRegistry(), self.bus)
+        self.addAsyncCleanup(inner.stop, 2.0)
+        wire_priorities: dict[int, int] = {}
+
+        class RecordingRunner:
+            """Forwards to the real runner, recording each wire
+            submission's priority by its scheduler task id — the
+            seam's observable."""
+
+            def resolve_definition(self, plugin: str, task_id: str) -> Any:
+                return inner.resolve_definition(plugin, task_id)
+
+            def register_framework_definition(self, definition: Any) -> None:
+                inner.register_framework_definition(definition)
+
+            async def submit(self, plugin: str, task_id: str, **kwargs: Any) -> Any:
+                if task_id == "wire.send":
+                    payload = kwargs.get("payload") or {}
+                    wire_priorities[int(payload.get("scheduler_task_id", 0) or 0)] = int(
+                        kwargs.get("priority") or 0
+                    )
+                return await inner.submit(plugin, task_id, **kwargs)
+
+            async def wait(self, execution_id: str, *args: Any, **kwargs: Any) -> Any:
+                return await inner.wait(execution_id, *args, **kwargs)
+
+            def cancel(self, execution_id: str, force: bool = False) -> bool:
+                return inner.cancel(execution_id, force=force)
+
+        scheduler = TaskScheduler(
+            self.bus,
+            FakeLogger(),
+            self.limiter,
+            self.sender,
+            self.audit,
+            default_timeout=5.0,
+            retry_backoff=0.5,
+            history_repo=self.repo,
+            task_runner=RecordingRunner(),
+        )
+        scheduler.start()
+        try:
+            low = scheduler.submit("alpha", "p", "message", content="low", priority=Priority.LOW)
+            high = scheduler.submit("beta", "p", "message", content="high", priority=Priority.HIGH)
+            await self.wait_finished(low, high)
+        finally:
+            await scheduler.stop(drain=False, timeout=1.0)
+        # on the runner's higher-value-first scale, HIGH's wire entry
+        # must outrank LOW's — the facade's urgency survives the seam
+        self.assertGreater(wire_priorities[high.id], wire_priorities[low.id])
 
 
 # ------------------------------------------------------------------ cancel
@@ -1763,3 +1880,14 @@ class _StubLogger:
 
     def error(self, *a: Any, **k: Any) -> None:
         pass
+
+
+class HaltedPropertyTests(SchedulerTestBase):
+    """M3 (audit 2026-12-09): the dispatch barrier is readable — the
+    workspace guard's framework-safety fact reads it (policy check 1
+    was reachable only from tests before)."""
+
+    async def test_halted_reads_the_dispatch_barrier(self) -> None:
+        self.assertFalse(self.scheduler.halted)  # started, sweeping, healthy
+        await self.scheduler.stop(drain=False, timeout=1.0)
+        self.assertTrue(self.scheduler.halted)  # stopped: no new send may start

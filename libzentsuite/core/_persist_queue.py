@@ -70,18 +70,24 @@ class PersistQueue:
         """True once a stop() completed: puts are counted dropped from then."""
         return self._stopped
 
-    def put(self, item: dict[str, Any]) -> None:
+    def put(self, item: dict[str, Any]) -> bool:
         """Enqueue one dict; check+put run under the lock so the cap and
-        the stop flag are exact, not advisory."""
+        the stop flag are exact, not advisory.
+
+        Returns True when the item was enqueued, False when it was
+        counted dropped — the drop-detecting callers read this instead
+        of taking stats() twice (one lock acquisition fewer on the
+        recording path; audit 7.1, 2026-12-10)."""
         with self._lock:  # stop() flips _stopped under this lock then sweeps
             # the queue: every item either drains or is counted dropped
             if self._stopped:
                 self.dropped += 1  # post-stop arrivals can never drain
-                return
+                return False
             if self._q.qsize() >= self._max:
                 self.dropped += 1
-                return
+                return False
             self._q.put(item)
+            return True
 
     def stats(self) -> dict[str, int]:
         with self._lock:
@@ -277,7 +283,11 @@ class PersistQueue:
         self._carry = batch  # visible to stop() if we are cancelled mid-write
         try:
             add_many = getattr(repo, "add_many", None)
-            if add_many is not None and len(batch) > 1:
+            # no size gate: a single-row batch rides the same ONE-transaction
+            # add_many — per-row add() paid BEGIN+INSERT+prune+COMMIT each,
+            # and with a sub-second interval the steady state IS batches of
+            # exactly one (audit 3.1, 2026-12-10)
+            if add_many is not None:
                 try:
                     await add_many(batch)
                     self._notified = False  # burst over: next failure logs

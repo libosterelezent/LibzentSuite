@@ -14,7 +14,13 @@ if TYPE_CHECKING:
 
 from libzentsuite.adapters.base import DiscordMessage
 from libzentsuite.core.account_manager import AccountManager, AccountStatus
-from libzentsuite.core.errors import AccountError, CredentialsError, SchedulerError, TargetGone
+from libzentsuite.core.errors import (
+    AccountError,
+    AccountNotFound,
+    CredentialsError,
+    SchedulerError,
+    TargetGone,
+)
 from libzentsuite.core.event_bus import (
     AccountConnected,
     AccountDisconnected,
@@ -127,6 +133,25 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             await h.manager.add_account("alpha")
         self.assertIn("already exists", str(ctx.exception))
         self.assertEqual(len(h.repo.records), 1)
+
+    async def test_unknown_account_errors_are_the_not_found_class(self) -> None:
+        """PR #48 review: the REST surface maps 404 by CLASS, so every
+        "no such account" raise in the manager must be AccountNotFound,
+        while configuration and state conflicts stay plain AccountError.
+        The sender's raise matters twice over: the scheduler classifies a
+        failure as never-sent by that exact class name."""
+
+        h = make_manager()
+        await h.manager.add_account("alpha")
+        with self.assertRaises(AccountNotFound):
+            h.manager.get("ghost")
+        with self.assertRaises(AccountNotFound):
+            await h.manager.remove_account("ghost")
+        with self.assertRaises(AccountNotFound):
+            await h.manager.send_hook(make_task(account="ghost"))  # the sender's pre-flight
+        with self.assertRaises(AccountError) as ctx:
+            await h.manager.add_account("alpha")  # a duplicate is a conflict
+        self.assertNotIsInstance(ctx.exception, AccountNotFound)
 
     async def test_add_persists_before_memory(self) -> None:
         h = make_manager()

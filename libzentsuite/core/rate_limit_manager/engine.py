@@ -1047,6 +1047,12 @@ class RateLimitManager:
         if not heap:
             self._pending.pop(key, None)  # husk left by an earlier prune
             return
+        if not any(e.cancelled or e.future.done() for e in heap):
+            # the overwhelmingly common case (no dead waiters): a fresh
+            # list copy + heapify per call was pure waste on the engine's
+            # hottest loop — prune runs up to three times per waiter
+            # iteration (audit 2.2, 2026-12-10)
+            return
         heap[:] = [e for e in heap if not e.cancelled and not e.future.done()]
         if not heap:
             self._pending.pop(key, None)
