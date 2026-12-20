@@ -43,19 +43,23 @@ RULESET_BRANCH = "master"
 #: classifiers match it).
 CI_PYTHON = "3.13"
 
-#: A mirror of master's ruleset (``required_status_checks``) — ALL
-#: THREE contexts: both platform test legs AND the lint gate (a separate
-#: workflow's check since the 2026-12-07 split; requiring it keeps lint
-#: failures blocking merges). Re-verify against the live one with
-#: ``LZ_CHECK_RULESET=1`` whenever either side changes.
+#: A mirror of master's ruleset (``required_status_checks``) — ALL FOUR
+#: contexts, in the ruleset's own order: the docs gate, the lint gate,
+#: and both platform test legs (the naming is platform-first so the four
+#: gate checks sort adjacently — Docs, Lint, Linux, Windows — in the
+#: Checks tab; the lint gate is a separate workflow's check since the
+#: 2026-12-07 split, requiring it keeps lint failures blocking merges).
+#: Re-verify against the live one with ``LZ_CHECK_RULESET=1`` whenever
+#: either side changes.
 RULESET_CONTEXTS = (
+    "Docs build (Sphinx, warnings as errors)",
+    "Lint",
     f"Linux / Tests (Py-{CI_PYTHON})",
     f"Windows / Tests (Py-{CI_PYTHON})",
-    "Lint",
 )
 
 #: The subset of the mirror that must be a LEG of the test matrix (the
-#: ``Lint`` context is the lint workflow's own check, verified there).
+#: docs and lint contexts are those checks' own names, verified there).
 MATRIX_REQUIRED = (
     f"Linux / Tests (Py-{CI_PYTHON})",
     f"Windows / Tests (Py-{CI_PYTHON})",
@@ -185,6 +189,14 @@ class TestWorkflowMatrix(unittest.TestCase):
         self.assertIn("Lint", names)
         self.assertIn("Lint", RULESET_CONTEXTS)
 
+    def test_the_docs_gate_is_part_of_the_mirror(self) -> None:
+        """Offline: the mirrored docs context is the tests workflow's own
+        docs job name — a rename on either side drifts the mirror."""
+        doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        docs_name = doc["jobs"]["docs"].get("name")
+        self.assertEqual(docs_name, "Docs build (Sphinx, warnings as errors)")
+        self.assertIn(docs_name, RULESET_CONTEXTS)
+
     def test_legs_match_the_live_ruleset(self) -> None:
         """Opt-in: ``LZ_CHECK_RULESET=1`` (needs ``gh`` and the network)."""
         if os.environ.get("LZ_CHECK_RULESET") != "1":
@@ -212,10 +224,11 @@ class TestWorkflowMatrix(unittest.TestCase):
             for rule in json.loads(rules)
             if rule["type"] == "required_status_checks"
         )
-        # every live-required context must be reported by SOMEWHERE in
-        # the CI: a matrix leg or the lint workflow's check — a context
-        # nothing reports blocks every merge to master
         reported = list(self.names)
+        tests_doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        docs_name = tests_doc["jobs"]["docs"].get("name")
+        if docs_name:
+            reported.append(docs_name)
         lint_doc = yaml.safe_load(
             (REPO_ROOT / ".github" / "workflows" / "lint.yml").read_text(encoding="utf-8")
         )
