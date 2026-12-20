@@ -1742,7 +1742,15 @@ class TaskScheduler:
         so ``wire_sent=False`` suppresses the phantom outbound audit row.
         Every other outcome stays UNKNOWN (``None``) — audited, the safe
         direction for pacing (see the audit gate in _finish_tail).
+
+        First attempts only. A retry means an earlier attempt ran the
+        sender and failed retryably (a ConnectionError, a 429) with its
+        wire state unknown, and a pre-wire failure on a later attempt
+        cannot un-send that one: the task stays UNKNOWN and audited (PR
+        #48 review, 2026-12-20).
         """
+        if task.attempts:
+            return
         if type(exc).__name__ in _PRE_WIRE_ERROR_KINDS:
             task.wire_sent = False
 

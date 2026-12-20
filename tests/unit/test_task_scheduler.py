@@ -379,7 +379,9 @@ class TestLifecycle(SchedulerTestBase):
         failure left wire_sent unknown and a message that never left was
         written to the outbound trail, where the pacing checks read its
         timestamp as a real send time."""
-        self.sender.outcomes.append(("raise", AccountNotFound("task targets unknown account 'ghost'")))
+        self.sender.outcomes.append(
+            ("raise", AccountNotFound("task targets unknown account 'ghost'"))
+        )
         task = self.scheduler.submit("ghost", "p", "message", channel_id=5, content="x")
         await self.wait_finished(task)
         self.assertEqual(task.status, "failed")
@@ -399,6 +401,29 @@ class TestLifecycle(SchedulerTestBase):
         self.assertEqual(task.status, "failed")
         self.assertIsNone(task.wire_sent)
         self.assertEqual(len(self.audit.calls), 1)
+
+    async def test_a_retried_task_stays_audited_when_only_the_last_attempt_was_pre_wire(
+        self,
+    ) -> None:
+        """AUDIT INTEGRITY (PR #48 review): the classifier reads the
+        TERMINAL exception, which is not the whole story once a retry
+        happened. Attempt one reached the wire and failed with a retryable
+        ConnectionError — whether Discord got it is unknown. The retry
+        failed in the sender's pre-flight (an account removed meanwhile
+        raises AccountNotFound). Classified from the last attempt alone,
+        the task read never-sent and left no outbound row for a message
+        that may have left."""
+        self.sender.outcomes.append(("raise", ConnectionError("connection reset mid-request")))
+        self.sender.outcomes.append(
+            ("raise", AccountNotFound("task targets unknown account 'alpha'"))
+        )
+        task = self.scheduler.submit("alpha", "p", "message", channel_id=5, content="x", retries=1)
+        await self.wait_finished(task)
+        self.assertEqual(task.status, "failed")
+        self.assertEqual(task.attempts, 1)  # the retry happened
+        self.assertIsNone(task.wire_sent)  # UNKNOWN: the first attempt decides
+        self.assertEqual(len(self.audit.calls), 1)
+
     async def test_default_name_and_get(self) -> None:
         task = self.scheduler.submit("alpha", "exporter", "dm", user_id=42, content="hi")
         self.assertIs(self.scheduler.get(task.id), task)  # live

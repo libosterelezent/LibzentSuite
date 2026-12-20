@@ -534,6 +534,14 @@ nothing can ship until that hold is lifted; see
   (the float cancellation). The runner is the better oracle.
 
 ### Fixed
+- A retried message task is no longer dropped from the outbound audit
+  trail when only its last attempt failed before the wire. The scheduler
+  classified "never sent" from the terminal exception alone, so a retry
+  that failed in the sender's pre-flight (for example after the account
+  was removed) erased the record of an earlier attempt whose
+  ``ConnectionError`` left it unknown whether Discord received the
+  message. The classification now applies to a task's first attempt
+  only; after a retry the task stays audited (PR #48 review).
 - A message task that targets an unknown account no longer leaves a
   phantom row in the outbound audit trail. The scheduler classifies a
   failure as never-sent by exact class name, and the sender's raise had
